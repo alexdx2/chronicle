@@ -1,0 +1,36 @@
+# Impact — contract:topic:tomandjerry:battle-results
+level: impact · domain: tomandjerry · 2 groups · 5 nodes · 4 arrows · 0 hidden
+
+## arena-api (service) — 4 endpoints · 3 components · 1 model · publishes 1
+- ArenaController [controller] exposes GET /arena/history, GET /arena/score, POST /arena/attack, POST /arena/trap
+- ArenaService [provider] uses BattleEvent
+- BattleResultProducer [provider]
+
+## spectators-api (service) — 1 component · consumes 1
+- BattleResultConsumer [provider]
+
+## Free nodes
+- battle-results [topic]
+
+## Arrows
+- ArenaController → ArenaService: injects
+- ArenaService → BattleResultProducer: injects
+- BattleResultConsumer → battle-results: sub (kafka)
+- BattleResultProducer → battle-results: pub (kafka)
+
+---- mermaid ----
+flowchart BT
+%% Impact — contract:topic:tomandjerry:battle-results
+subgraph arena_api["arena-api"]
+  arenacontroller["ArenaController<br/>GET /arena/history, GET /arena/score, +2 more"]
+  arenaservice["ArenaService"]
+  battleresultproducer["BattleResultProducer"]
+end
+subgraph spectators_api["spectators-api"]
+  battleresultconsumer["BattleResultConsumer"]
+end
+battle_results(["battle-results"])
+arenacontroller -.->|"injects"| arenaservice
+arenaservice -.->|"injects"| battleresultproducer
+battleresultconsumer -.->|"sub"| battle_results
+battleresultproducer -.->|"pub"| battle_results

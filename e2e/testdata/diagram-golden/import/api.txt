@@ -1,0 +1,72 @@
+# API Surface — tomandjerry
+note: spectators-api also calls jerry-api ×1 without a resolved endpoint.
+note: spectators-api also calls tom-api ×1 without a resolved endpoint.
+level: api · domain: tomandjerry · 4 groups · 14 nodes · 3 arrows · 31 hidden
+
+## arena-api (service) — 4 endpoints · 2 components · calls 2 services
+- JerryClient [provider]
+- TomClient [provider]
+- GET /arena/history [endpoint]
+- GET /arena/score [endpoint]
+- POST /arena/attack [endpoint]
+- POST /arena/trap [endpoint]
+
+## jerry-api (service) — 3 endpoints
+- GET /jerry/status [endpoint]
+- GET /jerry/traps [endpoint]
+- POST /jerry/set-trap [endpoint]
+
+## spectators-api (service) — 2 endpoints
+- GET /stats/leaderboard [endpoint]
+- GET /stats/recent [endpoint]
+
+## tom-api (service) — 3 endpoints
+- GET /tom/status [endpoint]
+- GET /tom/weapons [endpoint]
+- POST /tom/arm [endpoint]
+
+## Arrows
+- JerryClient → GET /jerry/status: HTTP
+- JerryClient → GET /jerry/traps: HTTP
+- TomClient → GET /tom/status: HTTP
+
+## Hidden
+- 9 provider — filter:layers
+- 5 model — filter:layers
+- 4 controller — filter:layers
+- 4 module — filter:layers
+- 4 repository — filter:layers
+- 4 enum — filter:layers
+- 1 topic — filter:exclude_types: battle-results
+
+---- mermaid ----
+flowchart TB
+%% API Surface — tomandjerry
+%% note: spectators-api also calls jerry-api ×1 without a resolved endpoint.
+%% note: spectators-api also calls tom-api ×1 without a resolved endpoint.
+subgraph arena_api["arena-api"]
+  jerryclient["JerryClient"]
+  tomclient["TomClient"]
+  get_arena_history[/"GET /arena/history"/]
+  get_arena_score[/"GET /arena/score"/]
+  post_arena_attack[/"POST /arena/attack"/]
+  post_arena_trap[/"POST /arena/trap"/]
+end
+subgraph jerry_api["jerry-api"]
+  get_jerry_status[/"GET /jerry/status"/]
+  get_jerry_traps[/"GET /jerry/traps"/]
+  post_jerry_set_trap[/"POST /jerry/set-trap"/]
+end
+subgraph spectators_api["spectators-api"]
+  get_stats_leaderboard[/"GET /stats/leaderboard"/]
+  get_stats_recent[/"GET /stats/recent"/]
+end
+subgraph tom_api["tom-api"]
+  get_tom_status[/"GET /tom/status"/]
+  get_tom_weapons[/"GET /tom/weapons"/]
+  post_tom_arm[/"POST /tom/arm"/]
+end
+jerryclient -.->|"HTTP"| get_jerry_status
+jerryclient -.->|"HTTP"| get_jerry_traps
+tomclient -.->|"HTTP"| get_tom_status
+%% hidden: 9 provider (filter:layers), 5 model (filter:layers), 4 controller (filter:layers), 4 module (filter:layers), 4 repository (filter:layers), 4 enum (filter:layers), 1 topic (filter:exclude_types: battle-results)

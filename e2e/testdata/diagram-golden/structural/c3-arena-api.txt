@@ -1,0 +1,67 @@
+# C3 — arena-api
+level: c3 · domain: tom-and-jerry · 2 groups · 11 nodes · 11 arrows · 0 hidden
+
+## arena.module (module) — 5 endpoints · 8 components · 1 model
+- arena.controller [controller] exposes GET /arena/history, GET /arena/score, POST /arena/attack, POST /arena/trap
+- arena.service [provider] uses BattleEvent
+- battle.gateway [provider] exposes WS /watch-battle
+- battle.guard [provider]
+- battle-result.producer [provider]
+- jerry.client [provider]
+- tom.client [provider]
+- prisma.service [provider]
+
+## arena-api (service, not in any module) — 1 component · 1 model · publishes 1 · consumes 1
+- battle.queue [provider]
+- BattleEvent [model]
+
+## Free nodes
+- battle-queue [topic] (outside scope)
+
+## Arrows
+- arena.controller → arena.service: injects
+- arena.controller → battle.guard: injects
+- arena.service → battle-result.producer: injects
+- arena.service → jerry.client: injects
+- arena.service → tom.client: injects
+- arena.service → prisma.service: injects
+- arena.service → BattleEvent: uses — inferred
+- battle.gateway → arena.service: injects
+- battle.queue → arena.service: injects
+- battle.queue → battle-queue: pub (queue)
+- battle-queue → battle.queue: sub (queue)
+
+## Boundary
+- in: battle-queue (async)
+- out: battle-queue [topic] (async) via battle.queue
+
+---- mermaid ----
+flowchart TB
+%% C3 — arena-api
+subgraph arena_module["arena.module · module"]
+  arena_controller["arena.controller<br/>GET /arena/history, GET /arena/score, +2 more"]
+  arena_service["arena.service"]
+  battle_gateway["battle.gateway<br/>WS /watch-battle"]
+  battle_guard["battle.guard"]
+  battle_result_producer["battle-result.producer"]
+  jerry_client["jerry.client"]
+  tom_client["tom.client"]
+  prisma_service["prisma.service"]
+end
+subgraph arena_api["arena-api (not in any module)"]
+  battle_queue["battle.queue"]
+  battleevent[("BattleEvent")]
+end
+battle_queue_2(["battle-queue<br/>outside"]):::boundary
+arena_controller -->|"injects"| arena_service
+arena_controller -->|"injects"| battle_guard
+arena_service -->|"injects"| battle_result_producer
+arena_service -->|"injects"| jerry_client
+arena_service -->|"injects"| tom_client
+arena_service -->|"injects"| prisma_service
+arena_service -.->|"uses"| battleevent
+battle_gateway -->|"injects"| arena_service
+battle_queue -->|"injects"| arena_service
+battle_queue -->|"pub"| battle_queue_2
+battle_queue_2 -->|"sub"| battle_queue
+classDef boundary stroke-dasharray:4 2,opacity:0.6

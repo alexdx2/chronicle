@@ -1,0 +1,12 @@
+# contract:endpoint:tomandjerry:post:/arena/attack → service:service:tomandjerry:scoreboardapi
+note: No path between POST /arena/attack and service:service:tomandjerry:scoreboardapi in the graph.
+level: path · domain: tomandjerry · 0 groups · 1 nodes · 0 arrows · 0 hidden
+
+## Free nodes
+- POST /arena/attack [endpoint]
+
+---- mermaid ----
+flowchart LR
+%% contract:endpoint:tomandjerry:post:/arena/attack → service:service:tomandjerry:scoreboardapi
+%% note: No path between POST /arena/attack and service:service:tomandjerry:scoreboardapi in the graph.
+post_arena_attack[/"POST /arena/attack"/]

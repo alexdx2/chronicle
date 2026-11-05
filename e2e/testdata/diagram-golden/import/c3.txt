@@ -1,0 +1,138 @@
+# C3 — tomandjerry (all services)
+level: c3 · domain: tomandjerry · 5 groups · 29 nodes · 23 arrows · 4 hidden
+
+## arena-api (service) — 4 endpoints · 6 components · 1 model · publishes 1 · calls 2 services
+- ArenaController [controller] exposes GET /arena/history, GET /arena/score, POST /arena/attack, POST /arena/trap
+- ArenaService [provider] uses BattleEvent
+- BattleResultProducer [provider]
+- JerryClient [provider]
+- PrismaService (arena) [provider]
+- TomClient [provider]
+- arena-api [repository]
+- BattleEvent [model]
+
+## jerry-api (service) — 3 endpoints · 3 components · 2 models
+- JerryController [controller] exposes GET /jerry/status, GET /jerry/traps, POST /jerry/set-trap
+- JerryService [provider] uses Mouse
+- PrismaService (jerry) [provider]
+- jerry-api [repository]
+- Mouse [model]
+- Trap [model]
+
+## spectators-api (service) — 2 endpoints · 3 components · consumes 1 · calls 2 services
+- StatsController [controller] exposes GET /stats/leaderboard, GET /stats/recent
+- BattleResultConsumer [provider]
+- SpectatorService [provider]
+- spectators-api [repository]
+
+## tom-api (service) — 3 endpoints · 3 components · 2 models
+- TomController [controller] exposes GET /tom/status, GET /tom/weapons, POST /tom/arm
+- PrismaService (tom) [provider]
+- TomService [provider] uses Cat, CatWeapon
+- tom-api [repository]
+- Cat [model]
+- CatWeapon [model]
+
+## owner unknown (unknown, no service owns these)
+- BattleResult [enum]
+- CatMood [enum]
+- TrapEffect [enum]
+- WeaponType [enum]
+
+## Free nodes
+- battle-results [topic]
+
+## Arrows
+- ArenaController → ArenaService: injects
+- JerryController → JerryService: injects
+- StatsController → SpectatorService: injects
+- TomController → TomService: injects
+- ArenaService → BattleResultProducer: injects
+- ArenaService → JerryClient: injects
+- ArenaService → PrismaService (arena): injects
+- ArenaService → TomClient: injects
+- ArenaService → BattleEvent: uses
+- BattleResultConsumer → SpectatorService: injects
+- BattleResultProducer → battle-results: pub (kafka)
+- JerryClient → JerryController: HTTP ×2
+- JerryService → PrismaService (jerry): injects
+- JerryService → Mouse: uses
+- SpectatorService → jerry-api: HTTP
+- SpectatorService → tom-api: HTTP
+- TomClient → TomController: HTTP
+- TomService → PrismaService (tom): injects
+- TomService → Cat: uses
+- TomService → CatWeapon: uses
+- battle-results → BattleResultConsumer: sub (kafka)
+- Cat → CatWeapon: refs
+- Mouse → Trap: refs
+
+## Hidden
+- 4 module — hierarchy
+
+---- mermaid ----
+flowchart TB
+%% C3 — tomandjerry (all services)
+subgraph arena_api_2["arena-api"]
+  arenacontroller["ArenaController<br/>GET /arena/history, GET /arena/score, +2 more"]
+  arenaservice["ArenaService"]
+  battleresultproducer["BattleResultProducer"]
+  jerryclient["JerryClient"]
+  prismaservice_arena["PrismaService (arena)"]
+  tomclient["TomClient"]
+  arena_api["arena-api"]
+  battleevent[("BattleEvent")]
+end
+subgraph jerry_api_2["jerry-api"]
+  jerrycontroller["JerryController<br/>GET /jerry/status, GET /jerry/traps, +1 more"]
+  jerryservice["JerryService"]
+  prismaservice_jerry["PrismaService (jerry)"]
+  jerry_api["jerry-api"]
+  mouse[("Mouse")]
+  trap[("Trap")]
+end
+subgraph spectators_api_2["spectators-api"]
+  statscontroller["StatsController<br/>GET /stats/leaderboard, GET /stats/recent"]
+  battleresultconsumer["BattleResultConsumer"]
+  spectatorservice["SpectatorService"]
+  spectators_api["spectators-api"]
+end
+subgraph tom_api_2["tom-api"]
+  tomcontroller["TomController<br/>GET /tom/status, GET /tom/weapons, +1 more"]
+  prismaservice_tom["PrismaService (tom)"]
+  tomservice["TomService"]
+  tom_api["tom-api"]
+  cat[("Cat")]
+  catweapon[("CatWeapon")]
+end
+subgraph owner_unknown["owner unknown (no service owns these)"]
+  battleresult[("BattleResult")]
+  catmood[("CatMood")]
+  trapeffect[("TrapEffect")]
+  weapontype[("WeaponType")]
+end
+battle_results(["battle-results"])
+arenacontroller -.->|"injects"| arenaservice
+jerrycontroller -.->|"injects"| jerryservice
+statscontroller -.->|"injects"| spectatorservice
+tomcontroller -.->|"injects"| tomservice
+arenaservice -.->|"injects"| battleresultproducer
+arenaservice -.->|"injects"| jerryclient
+arenaservice -.->|"injects"| prismaservice_arena
+arenaservice -.->|"injects"| tomclient
+arenaservice -.->|"uses"| battleevent
+battleresultconsumer -.->|"injects"| spectatorservice
+battleresultproducer -.->|"pub"| battle_results
+jerryclient -.->|"HTTP ×2"| jerrycontroller
+jerryservice -.->|"injects"| prismaservice_jerry
+jerryservice -.->|"uses"| mouse
+spectatorservice -.->|"HTTP"| jerry_api_2
+spectatorservice -.->|"HTTP"| tom_api_2
+tomclient -.->|"HTTP"| tomcontroller
+tomservice -.->|"injects"| prismaservice_tom
+tomservice -.->|"uses"| cat
+tomservice -.->|"uses"| catweapon
+battle_results -.->|"sub"| battleresultconsumer
+cat -.->|"refs"| catweapon
+mouse -.->|"refs"| trap
+%% hidden: 4 module (hierarchy)

@@ -1,0 +1,56 @@
+# Data Models — tomandjerry
+level: data · domain: tomandjerry · 4 groups · 9 nodes · 2 arrows · 37 hidden
+
+## arena-api (service) — 1 model
+- BattleEvent [model]
+
+## jerry-api (service) — 2 models
+- Mouse [model]
+- Trap [model]
+
+## tom-api (service) — 2 models
+- Cat [model]
+- CatWeapon [model]
+
+## owner unknown (unknown, no service owns these)
+- BattleResult [enum]
+- CatMood [enum]
+- TrapEffect [enum]
+- WeaponType [enum]
+
+## Arrows
+- Cat → CatWeapon: refs
+- Mouse → Trap: refs
+
+## Hidden
+- 12 endpoint — filter:layers
+- 11 provider — filter:layers
+- 4 controller — filter:layers
+- 4 module — filter:layers
+- 4 repository — filter:layers
+- 1 topic — filter:layers: battle-results
+- 1 service — filter:layers: spectators-api
+
+---- mermaid ----
+flowchart TB
+%% Data Models — tomandjerry
+subgraph arena_api["arena-api"]
+  battleevent[("BattleEvent")]
+end
+subgraph jerry_api["jerry-api"]
+  mouse[("Mouse")]
+  trap[("Trap")]
+end
+subgraph tom_api["tom-api"]
+  cat[("Cat")]
+  catweapon[("CatWeapon")]
+end
+subgraph owner_unknown["owner unknown (no service owns these)"]
+  battleresult[("BattleResult")]
+  catmood[("CatMood")]
+  trapeffect[("TrapEffect")]
+  weapontype[("WeaponType")]
+end
+cat -.->|"refs"| catweapon
+mouse -.->|"refs"| trap
+%% hidden: 12 endpoint (filter:layers), 11 provider (filter:layers), 4 controller (filter:layers), 4 module (filter:layers), 4 repository (filter:layers), 1 topic (filter:layers: battle-results), 1 service (filter:layers: spectators-api)

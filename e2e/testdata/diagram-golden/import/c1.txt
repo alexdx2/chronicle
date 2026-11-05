@@ -1,0 +1,9 @@
+# C1 — tomandjerry
+level: c1 · domain: tomandjerry · 1 groups · 0 nodes · 0 arrows · 0 hidden
+
+## tomandjerry (domain) — 4 services · 12 endpoints
+
+---- mermaid ----
+flowchart TB
+%% C1 — tomandjerry
+tomandjerry["tomandjerry<br/>4 services · 12 endpoints"]

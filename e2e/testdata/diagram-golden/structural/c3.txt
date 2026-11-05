@@ -1,0 +1,159 @@
+# C3 — tom-and-jerry (all services)
+level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 18 hidden
+
+## kafka (broker, inferred: only declared broker) — 2 topics · 1 publisher · 2 subscribers
+- battle-queue [topic]
+- battle-results [topic]
+
+## arena-api (service) — 5 endpoints · 9 components · 1 model · publishes 1 · consumes 1
+- arena.controller [controller] exposes GET /arena/history, GET /arena/score, POST /arena/attack, POST /arena/trap
+- arena.service [provider] uses BattleEvent
+- battle.gateway [provider] exposes WS /watch-battle
+- battle.guard [provider]
+- battle.queue [provider]
+- battle-result.producer [provider]
+- jerry.client [provider]
+- tom.client [provider]
+- prisma.service [provider]
+- BattleEvent [model]
+
+## jerry-api (service) — 3 endpoints · 4 components · 2 models
+- jerry.controller [controller] exposes GET /jerry/status, GET /jerry/traps, POST /jerry/set-trap
+- jerry.service [provider] uses Mouse, Trap
+- trap.interceptor [provider]
+- prisma.service [provider]
+- Mouse [model]
+- Trap [model]
+
+## scoreboardapi (service)
+
+## spectators-api (service) — 2 endpoints · 4 components · consumes 1
+- stats.controller [controller] exposes GET /stats/leaderboard, GET /stats/recent
+- battle-result.consumer [provider]
+- cleanup.task [provider]
+- spectator.service [provider]
+
+## tom-api (service) — 3 endpoints · 5 components · 2 models
+- tom.controller [controller] exposes GET /tom/status, GET /tom/weapons, POST /tom/arm
+- prisma.service [provider]
+- logging.middleware [provider]
+- tom.events [provider]
+- tom.service [provider] uses CatWeapon, Cat
+- Cat [model]
+- CatWeapon [model]
+
+## owner unknown (unknown, no service owns these)
+- BattleResult [enum]
+- CatMood [enum]
+- TrapEffect [enum]
+- WeaponType [enum]
+
+## Arrows
+- arena.controller → arena.service: injects
+- arena.controller → battle.guard: injects
+- jerry.controller → jerry.service: injects
+- jerry.controller → trap.interceptor: injects
+- stats.controller → spectator.service: injects
+- tom.controller → tom.service: injects
+- arena.service → battle-result.producer: injects
+- arena.service → jerry.client: injects
+- arena.service → tom.client: injects
+- arena.service → prisma.service: injects
+- arena.service → BattleEvent: uses — inferred
+- battle.gateway → arena.service: injects
+- battle.queue → arena.service: injects
+- battle.queue → battle-queue: pub (queue)
+- jerry.service → prisma.service: injects
+- jerry.service → Mouse: uses — inferred
+- jerry.service → Trap: uses — inferred
+- battle-result.consumer → spectator.service: injects
+- cleanup.task → spectator.service: injects
+- tom.service → prisma.service: injects
+- tom.service → Cat: uses — inferred
+- tom.service → CatWeapon: uses — inferred
+- battle-queue → battle.queue: sub (queue)
+- battle-results → battle-result.consumer: sub (kafka)
+- CatWeapon → Cat: refs
+- Trap → Mouse: refs
+
+## Hidden
+- 13 package — dependency
+- 4 module — hierarchy
+- 1 file — type:code.file: package
+
+---- mermaid ----
+flowchart TB
+%% C3 — tom-and-jerry (all services)
+subgraph kafka["kafka · broker (inferred: only declared broker)"]
+  battle_queue_2(["battle-queue"])
+  battle_results(["battle-results"])
+end
+subgraph arena_api_2["arena-api"]
+  arena_controller["arena.controller<br/>GET /arena/history, GET /arena/score, +2 more"]
+  arena_service["arena.service"]
+  battle_gateway["battle.gateway<br/>WS /watch-battle"]
+  battle_guard["battle.guard"]
+  battle_queue["battle.queue"]
+  battle_result_producer["battle-result.producer"]
+  jerry_client["jerry.client"]
+  tom_client["tom.client"]
+  prisma_service["prisma.service"]
+  battleevent[("BattleEvent")]
+end
+subgraph jerry_api_2["jerry-api"]
+  jerry_controller["jerry.controller<br/>GET /jerry/status, GET /jerry/traps, +1 more"]
+  jerry_service["jerry.service"]
+  trap_interceptor["trap.interceptor"]
+  prisma_service_2["prisma.service"]
+  mouse[("Mouse")]
+  trap[("Trap")]
+end
+scoreboardapi_2["scoreboardapi"]
+subgraph spectators_api_2["spectators-api"]
+  stats_controller["stats.controller<br/>GET /stats/leaderboard, GET /stats/recent"]
+  battle_result_consumer["battle-result.consumer"]
+  cleanup_task["cleanup.task"]
+  spectator_service["spectator.service"]
+end
+subgraph tom_api_2["tom-api"]
+  tom_controller["tom.controller<br/>GET /tom/status, GET /tom/weapons, +1 more"]
+  prisma_service_3["prisma.service"]
+  logging_middleware["logging.middleware"]
+  tom_events["tom.events"]
+  tom_service["tom.service"]
+  cat[("Cat")]
+  catweapon[("CatWeapon")]
+end
+subgraph owner_unknown["owner unknown (no service owns these)"]
+  battleresult[("BattleResult")]
+  catmood[("CatMood")]
+  trapeffect[("TrapEffect")]
+  weapontype[("WeaponType")]
+end
+arena_controller -->|"injects"| arena_service
+arena_controller -->|"injects"| battle_guard
+jerry_controller -->|"injects"| jerry_service
+jerry_controller -->|"injects"| trap_interceptor
+stats_controller -->|"injects"| spectator_service
+tom_controller -->|"injects"| tom_service
+arena_service -->|"injects"| battle_result_producer
+arena_service -->|"injects"| jerry_client
+arena_service -->|"injects"| tom_client
+arena_service -->|"injects"| prisma_service
+arena_service -.->|"uses"| battleevent
+battle_gateway -->|"injects"| arena_service
+battle_queue -->|"injects"| arena_service
+battle_queue -->|"pub"| battle_queue_2
+jerry_service -->|"injects"| prisma_service_2
+jerry_service -.->|"uses"| mouse
+jerry_service -.->|"uses"| trap
+battle_result_consumer -->|"injects"| spectator_service
+cleanup_task -->|"injects"| spectator_service
+tom_service -->|"injects"| prisma_service_3
+tom_service -.->|"uses"| cat
+tom_service -.->|"uses"| catweapon
+battle_queue_2 -->|"sub"| battle_queue
+battle_results -->|"sub"| battle_result_consumer
+catweapon -->|"refs"| cat
+trap -->|"refs"| mouse
+%% hidden: 13 package (dependency), 4 module (hierarchy), 1 file (type:code.file: package)

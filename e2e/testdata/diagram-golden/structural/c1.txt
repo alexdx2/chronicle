@@ -1,0 +1,17 @@
+# C1 — tom-and-jerry
+level: c1 · domain: tom-and-jerry · 1 groups · 1 nodes · 1 arrows · 0 hidden
+
+## tom-and-jerry (domain) — 5 services · 13 endpoints
+
+## Free nodes
+- kafka [broker]
+
+## Arrows
+- tom-and-jerry → kafka: events — synthesized
+
+---- mermaid ----
+flowchart TB
+%% C1 — tom-and-jerry
+tom_and_jerry["tom-and-jerry<br/>5 services · 13 endpoints"]
+kafka{{"kafka"}}
+tom_and_jerry -.->|"events"| kafka

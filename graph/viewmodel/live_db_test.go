@@ -9,15 +9,19 @@ import (
 	"github.com/alexdx2/chronicle-core/store"
 )
 
-// liveDBPath is the workspace chronicle DB scanned from the tom-and-jerry
-// fixture. The test copies it to a temp dir and never touches the original.
-const liveDBPath = "/home/alex/personal/chronicle/.depbot/chronicle.db"
+// liveDBPath is the committed graph these tests pin: the workspace scan of
+// the nine-service tom-and-jerry fixture (kafka + redis declared, five
+// services), reduced to its one domain and checked in under testdata/. The
+// test copies it to a temp dir and never touches the original. It used to
+// point at an uncommitted file outside the repository and SKIP when it was
+// absent — which is what happened in CI, silently, for every test here.
+var liveDBPath = filepath.Join("testdata", "tom-and-jerry.db")
 
 func openLiveDBCopy(t *testing.T) *store.Store {
 	t.Helper()
 
 	if _, err := os.Stat(liveDBPath); err != nil {
-		t.Skipf("live DB not available: %v", err)
+		t.Fatalf("fixture DB not available (a missing fixture is a failure, not a skip): %v", err)
 	}
 
 	dir := t.TempDir()

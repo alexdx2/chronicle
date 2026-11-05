@@ -1,0 +1,37 @@
+# C2 — tom-and-jerry
+level: c2 · domain: tom-and-jerry · 5 groups · 1 nodes · 1 arrows · 25 hidden
+
+## kafka (broker, inferred: only declared broker) — 1 topic · 1 subscriber
+- battle-results [topic]
+
+## arena-api (service) — 5 endpoints · 9 components · 1 model · publishes 1 · consumes 1
+
+## jerry-api (service) — 3 endpoints · 4 components · 2 models
+
+## spectators-api (service) — 2 endpoints · 4 components · consumes 1
+
+## tom-api (service) — 3 endpoints · 5 components · 2 models
+
+## Arrows
+- battle-results → spectators-api: sub (kafka)
+
+## Hidden
+- 13 package — dependency
+- 5 model — filter:layers
+- 4 enum — filter:layers
+- 1 file — type:code.file: package
+- 1 topic — private: battle-queue
+- 1 service — empty: scoreboardapi
+
+---- mermaid ----
+flowchart TB
+%% C2 — tom-and-jerry
+subgraph kafka["kafka · broker (inferred: only declared broker)"]
+  battle_results(["battle-results"])
+end
+arena_api_2["arena-api<br/>5 endpoints · 9 components · 1 model · publishes 1 · consumes 1"]
+jerry_api_2["jerry-api<br/>3 endpoints · 4 components · 2 models"]
+spectators_api_2["spectators-api<br/>2 endpoints · 4 components · consumes 1"]
+tom_api_2["tom-api<br/>3 endpoints · 5 components · 2 models"]
+battle_results -->|"sub"| spectators_api_2
+%% hidden: 13 package (dependency), 5 model (filter:layers), 4 enum (filter:layers), 1 file (type:code.file: package), 1 topic (private: battle-queue), 1 service (empty: scoreboardapi)

@@ -1,0 +1,61 @@
+# API Surface — tom-and-jerry
+level: api · domain: tom-and-jerry · 4 groups · 13 nodes · 0 arrows · 53 hidden
+
+## arena-api (service) — 5 endpoints
+- GET /arena/history [endpoint]
+- GET /arena/score [endpoint]
+- POST /arena/attack [endpoint]
+- POST /arena/trap [endpoint]
+- WS /watch-battle [endpoint]
+
+## jerry-api (service) — 3 endpoints
+- GET /jerry/status [endpoint]
+- GET /jerry/traps [endpoint]
+- POST /jerry/set-trap [endpoint]
+
+## spectators-api (service) — 2 endpoints
+- GET /stats/leaderboard [endpoint]
+- GET /stats/recent [endpoint]
+
+## tom-api (service) — 3 endpoints
+- GET /tom/status [endpoint]
+- GET /tom/weapons [endpoint]
+- POST /tom/arm [endpoint]
+
+## Hidden
+- 18 provider — filter:layers
+- 13 package — filter:layers
+- 5 model — filter:layers
+- 4 controller — filter:layers
+- 4 module — filter:layers
+- 4 enum — filter:layers
+- 2 topic — filter:exclude_types: battle-queue, battle-results
+- 1 file — filter:layers: package
+- 1 broker — filter:layers: kafka
+- 1 service — filter:layers: scoreboardapi
+
+---- mermaid ----
+flowchart TB
+%% API Surface — tom-and-jerry
+subgraph arena_api["arena-api"]
+  get_arena_history[/"GET /arena/history"/]
+  get_arena_score[/"GET /arena/score"/]
+  post_arena_attack[/"POST /arena/attack"/]
+  post_arena_trap[/"POST /arena/trap"/]
+  ws_watch_battle[/"WS /watch-battle"/]
+end
+subgraph jerry_api["jerry-api"]
+  get_jerry_status[/"GET /jerry/status"/]
+  get_jerry_traps[/"GET /jerry/traps"/]
+  post_jerry_set_trap[/"POST /jerry/set-trap"/]
+end
+subgraph spectators_api["spectators-api"]
+  get_stats_leaderboard[/"GET /stats/leaderboard"/]
+  get_stats_recent[/"GET /stats/recent"/]
+end
+subgraph tom_api["tom-api"]
+  get_tom_status[/"GET /tom/status"/]
+  get_tom_weapons[/"GET /tom/weapons"/]
+  post_tom_arm[/"POST /tom/arm"/]
+end
+%% hidden: 18 provider (filter:layers), 13 package (filter:layers), 5 model (filter:layers), 4 controller (filter:layers), 4 module (filter:layers), 4 enum (filter:layers), 2 topic (filter:exclude_types: battle-queue, battle-results), 1 file (filter:layers: package), 1 broker (filter:layers: kafka), 1 service (filter:layers: scoreboardapi)

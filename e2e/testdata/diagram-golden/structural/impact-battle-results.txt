@@ -1,0 +1,20 @@
+# Impact — contract:topic:tom-and-jerry:battle-results
+level: impact · domain: tom-and-jerry · 1 groups · 2 nodes · 1 arrows · 0 hidden
+
+## spectators-api (service) — 1 component · consumes 1
+- battle-result.consumer [provider]
+
+## Free nodes
+- battle-results [topic]
+
+## Arrows
+- battle-result.consumer → battle-results: sub (kafka)
+
+---- mermaid ----
+flowchart BT
+%% Impact — contract:topic:tom-and-jerry:battle-results
+subgraph spectators_api["spectators-api"]
+  battle_result_consumer["battle-result.consumer"]
+end
+battle_results(["battle-results"])
+battle_result_consumer -->|"sub"| battle_results

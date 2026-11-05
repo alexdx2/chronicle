@@ -1,0 +1,64 @@
+# C3 — arena-api
+level: c3 · domain: tomandjerry · 2 groups · 11 nodes · 9 arrows · 0 hidden
+
+## ArenaModule (module) — 4 endpoints · 6 components · 1 model
+- ArenaController [controller] exposes GET /arena/history, GET /arena/score, POST /arena/attack, POST /arena/trap
+- ArenaService [provider] uses BattleEvent
+- BattleResultProducer [provider]
+- JerryClient [provider]
+- PrismaService (arena) [provider]
+- TomClient [provider]
+
+## arena-api (service, not in any module) — 1 model
+- arena-api [repository]
+- BattleEvent [model]
+
+## Free nodes
+- battle-results [topic] (outside scope)
+- jerry-api [service] (outside scope)
+- tom-api [service] (outside scope)
+
+## Arrows
+- ArenaController → ArenaService: injects
+- ArenaService → BattleResultProducer: injects
+- ArenaService → JerryClient: injects
+- ArenaService → PrismaService (arena): injects
+- ArenaService → TomClient: injects
+- ArenaService → BattleEvent: uses
+- BattleResultProducer → battle-results: pub (kafka)
+- JerryClient → jerry-api: HTTP ×2
+- TomClient → tom-api: HTTP
+
+## Boundary
+- out: battle-results [topic] (async) via BattleResultProducer
+- out: jerry-api [service] (http) via JerryClient
+- out: tom-api [service] (http) via TomClient
+
+---- mermaid ----
+flowchart TB
+%% C3 — arena-api
+subgraph arenamodule["ArenaModule · module"]
+  arenacontroller["ArenaController<br/>GET /arena/history, GET /arena/score, +2 more"]
+  arenaservice["ArenaService"]
+  battleresultproducer["BattleResultProducer"]
+  jerryclient["JerryClient"]
+  prismaservice_arena["PrismaService (arena)"]
+  tomclient["TomClient"]
+end
+subgraph arena_api_2["arena-api (not in any module)"]
+  arena_api["arena-api"]
+  battleevent[("BattleEvent")]
+end
+battle_results(["battle-results<br/>outside"]):::boundary
+jerry_api["jerry-api<br/>outside"]:::boundary
+tom_api["tom-api<br/>outside"]:::boundary
+arenacontroller -.->|"injects"| arenaservice
+arenaservice -.->|"injects"| battleresultproducer
+arenaservice -.->|"injects"| jerryclient
+arenaservice -.->|"injects"| prismaservice_arena
+arenaservice -.->|"injects"| tomclient
+arenaservice -.->|"uses"| battleevent
+battleresultproducer -.->|"pub"| battle_results
+jerryclient -.->|"HTTP ×2"| jerry_api
+tomclient -.->|"HTTP"| tom_api
+classDef boundary stroke-dasharray:4 2,opacity:0.6
