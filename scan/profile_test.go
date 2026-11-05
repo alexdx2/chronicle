@@ -167,13 +167,13 @@ func TestWriteProfiledManifest_BootstrapBytesUnchangedAndTests(t *testing.T) {
 	want, _ := os.ReadFile(res.Path)
 	out := filepath.Join(t.TempDir(), "m.yaml")
 	include := []string{"**/*.ts", "**/package.json"}
-	if err := WriteProfiledManifest(out, res.Domain, manifest.ScanConfig{Include: include, Exclude: bootstrapExclude}, res.Tech); err != nil {
+	if err := WriteProfiledManifest(out, res.Domain, manifest.ScanConfig{Include: include, Exclude: bootstrapExclude}, res.Tech, res.Infra); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(out); string(got) != string(want) {
 		t.Fatalf("differs:\n%s\nvs\n%s", got, want)
 	}
-	if err := WriteProfiledManifest(out, "app", manifest.ScanConfig{Include: []string{"src/**"}, Tests: []string{"tests/**"}}, nil); err != nil {
+	if err := WriteProfiledManifest(out, "app", manifest.ScanConfig{Include: []string{"src/**"}, Tests: []string{"tests/**"}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	m, err := manifest.LoadFile(out)
@@ -346,7 +346,7 @@ func TestWriteProfiledManifest_ErrorHasOneScanPrefix(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := WriteProfiledManifest(filepath.Join(blocker, "sub", "chronicle.domain.yaml"), "app", manifest.ScanConfig{Include: []string{"src/**"}}, nil)
+	err := WriteProfiledManifest(filepath.Join(blocker, "sub", "chronicle.domain.yaml"), "app", manifest.ScanConfig{Include: []string{"src/**"}}, nil, nil)
 	if err == nil || strings.Count(err.Error(), "scan:") != 1 {
 		t.Fatalf("err = %v", err)
 	}

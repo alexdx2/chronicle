@@ -250,3 +250,38 @@ func TestBootstrapManifest_NotARepo(t *testing.T) {
 		t.Fatal("expected an error outside a git repository")
 	}
 }
+
+// The dependencies already say which brokers, caches and databases the
+// repository talks to; the generated manifest declares them, so the first
+// C1 is not empty.
+func TestBootstrapManifest_InfrastructureFromDeps(t *testing.T) {
+	root := bootRepo(t, map[string]string{
+		"api/package.json":      `{"dependencies":{"@nestjs/core":"1","kafkajs":"2","ioredis":"5","pg":"8"}}`,
+		"worker/go.mod":         "module example.com/worker\n\nrequire github.com/segmentio/kafka-go v0.4.0\n",
+		"api/src/a.ts":          "export const a = 1;\n",
+		"worker/main.go":        "package main\n",
+		"ingest/pyproject.toml": "[project]\ndependencies = [\"aiokafka\", \"psycopg[binary]\"]\n",
+	})
+	res, err := BootstrapManifest(BootstrapInput{RepoRoot: root, ProjectPath: "acme/shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []manifest.InfraEntry{{Name: "kafka", Type: "broker"}, {Name: "redis", Type: "cache"}, {Name: "postgres", Type: "database"}}
+	if !reflect.DeepEqual(res.Infra, want) {
+		t.Fatalf("Infra = %+v, want %+v", res.Infra, want)
+	}
+	m, err := manifest.LoadFile(res.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(m.Infrastructure, want) {
+		t.Fatalf("manifest infrastructure = %+v", m.Infrastructure)
+	}
+	found := false
+	for _, x := range res.Tech {
+		found = found || x == "kafka"
+	}
+	if !found {
+		t.Errorf("tech = %v, want kafka from go.mod/pyproject", res.Tech)
+	}
+}

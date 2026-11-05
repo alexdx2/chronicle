@@ -601,8 +601,8 @@ func droppedRootFiles(base []string, cfg *manifest.ScanConfig, inv *Inventory) [
 
 // WriteProfiledManifest writes the domain manifest (bootstrap format plus
 // scan.tests), replacing any file at path.
-func WriteProfiledManifest(path, domainKey string, cfg manifest.ScanConfig, tech []string) error {
-	buf, err := renderManifest(domainKey, cfg.Include, cfg.Exclude, cfg.Tests, tech)
+func WriteProfiledManifest(path, domainKey string, cfg manifest.ScanConfig, tech []string, infra []manifest.InfraEntry) error {
+	buf, err := renderManifest(domainKey, cfg.Include, cfg.Exclude, cfg.Tests, tech, infra)
 	if err != nil {
 		return err
 	}

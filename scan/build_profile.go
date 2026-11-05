@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/gitdiff"
@@ -201,7 +202,14 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 	// manifest by the seed.
 	if (fresh && !treeHasManifest && (full || !pf.Seeded)) || scopeAdjusted {
 		cfg, tech := ScopeToScanConfig(pf.Profile.Scope), techIDs(pf.Profile)
-		st.writeManifest = func(manPath string) error { return WriteProfiledManifest(manPath, domainKey, cfg, tech) }
+		// The infrastructure the dependencies name rides along, as in the
+		// bootstrap manifest: a profiled manifest must not lose Kafka.
+		names := make([]string, 0, len(st.deps.Depends))
+		for _, d := range st.deps.Depends {
+			names = append(names, d.Name)
+		}
+		infra := infrastructureFromDeps([]string{strings.Join(names, "\n")})
+		st.writeManifest = func(manPath string) error { return WriteProfiledManifest(manPath, domainKey, cfg, tech, infra) }
 	}
 	// A fresh seed on an incremental build leaves the base's manifest in
 	// charge: the seed's globs were never applied, so profile.json must not

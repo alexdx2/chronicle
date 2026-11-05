@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"text/template"
@@ -40,6 +41,9 @@ type BootstrapResult struct {
 	DomainName string
 	// Tech is the manifest's tech list, created or existing.
 	Tech []string
+	// Infra is the infrastructure a generated manifest declares from the
+	// dependencies (brokers, caches, databases); nil for an existing one.
+	Infra []manifest.InfraEntry
 }
 
 // DomainKey normalizes a project path into a domain key: lower-case ASCII
@@ -99,6 +103,13 @@ domains:
 {{- end}}
 {{- end}}
 tech: [{{join .Tech ", "}}]
+{{- if .Infra}}
+infrastructure:
+{{- range .Infra}}
+  - name: {{.Name}}
+    type: {{.Type}}
+{{- end}}
+{{- end}}
 `
 
 var bootstrapTmpl = template.Must(template.New("bootstrap").Funcs(template.FuncMap{"join": strings.Join}).Parse(bootstrapTemplate))
@@ -128,9 +139,9 @@ func BootstrapManifest(in BootstrapInput) (BootstrapResult, error) {
 	}
 
 	key := DomainKey(projectPathOrDir(in))
-	include, tech := classify(in.RepoRoot, files)
+	include, tech, infra := classify(in.RepoRoot, files)
 
-	buf, err := renderManifest(key, include, bootstrapExclude, nil, tech)
+	buf, err := renderManifest(key, include, bootstrapExclude, nil, tech, infra)
 	if err != nil {
 		return BootstrapResult{}, err
 	}
@@ -138,7 +149,7 @@ func BootstrapManifest(in BootstrapInput) (BootstrapResult, error) {
 	if err := writeFileAtomic(mpath, buf.Bytes()); err != nil {
 		return BootstrapResult{}, err
 	}
-	return BootstrapResult{Path: mpath, Created: true, Domain: key, DomainName: key, Tech: tech}, nil
+	return BootstrapResult{Path: mpath, Created: true, Domain: key, DomainName: key, Tech: tech, Infra: infra}, nil
 }
 
 // projectPathOrDir is the project path, or the repository directory's name.
@@ -166,7 +177,7 @@ func loadExisting(mpath, wantKey string) (BootstrapResult, error) {
 }
 
 // classify derives the include globs and the tech list from tracked files.
-func classify(repoRoot string, files []string) (include, tech []string) {
+func classify(repoRoot string, files []string) (include, tech []string, infra []manifest.InfraEntry) {
 	exts := map[string]bool{}
 	hasBase := map[string]bool{}
 	var pkgJSONs []string
@@ -207,12 +218,33 @@ func classify(repoRoot string, files []string) (include, tech []string) {
 	}
 
 	var nest, prismaClient, graphqlDep, kafka bool
+	var depBodies []string
 	for _, p := range pkgJSONs {
 		body := readCapped(filepath.Join(repoRoot, filepath.FromSlash(p)))
+		depBodies = append(depBodies, body)
 		nest = nest || strings.Contains(body, `"@nestjs/`)
 		prismaClient = prismaClient || strings.Contains(body, `"@prisma/client"`)
 		graphqlDep = graphqlDep || strings.Contains(body, `"graphql"`)
 		kafka = kafka || strings.Contains(body, `"kafkajs"`)
+	}
+	// Other dependency manifests: read for the infrastructure their
+	// dependencies name (a Spring repo with spring-kafka uses Kafka too).
+	for _, f := range files {
+		if matchesAny(f, bootstrapExclude) {
+			continue
+		}
+		base := path.Base(f)
+		if base == "go.mod" || base == "pyproject.toml" || base == "requirements.txt" || base == "pom.xml" ||
+			base == "build.gradle" || base == "build.gradle.kts" || base == "Cargo.toml" || base == "Gemfile" ||
+			strings.HasSuffix(base, ".csproj") {
+			depBodies = append(depBodies, readCapped(filepath.Join(repoRoot, filepath.FromSlash(f))))
+		}
+	}
+	infra = infrastructureFromDeps(depBodies)
+	if !kafka {
+		for _, e := range infra {
+			kafka = kafka || e.Name == "kafka"
+		}
 	}
 
 	hasPkg := hasBase["package.json"]
@@ -234,7 +266,61 @@ func classify(repoRoot string, files []string) (include, tech []string) {
 	if kafka {
 		tech = append(tech, "kafka")
 	}
-	return include, tech
+	return include, tech, infra
+}
+
+// infraDeps maps dependency names (as they appear in package.json, go.mod,
+// pyproject, pom, csproj) to the infrastructure they talk to. The manifest
+// a bootstrap writes declares these, so C1 has Kafka on it from the first
+// scan instead of an empty "who is outside" answer.
+var infraDeps = []struct {
+	needle    string
+	name, typ string
+}{
+	{"kafkajs", "kafka", "broker"}, {"@confluentinc/kafka-javascript", "kafka", "broker"}, {"node-rdkafka", "kafka", "broker"},
+	{"spring-kafka", "kafka", "broker"}, {"kafka-clients", "kafka", "broker"}, {"confluent.kafka", "kafka", "broker"},
+	{"aiokafka", "kafka", "broker"}, {"kafka-python", "kafka", "broker"}, {"confluent-kafka", "kafka", "broker"},
+	{"segmentio/kafka-go", "kafka", "broker"}, {"confluentinc/confluent-kafka-go", "kafka", "broker"}, {"IBM/sarama", "kafka", "broker"}, {"Shopify/sarama", "kafka", "broker"},
+	{"amqplib", "rabbitmq", "broker"}, {"amqp-connection-manager", "rabbitmq", "broker"}, {"spring-rabbit", "rabbitmq", "broker"},
+	{"rabbitmq.client", "rabbitmq", "broker"}, {"masstransit.rabbitmq", "rabbitmq", "broker"}, {"pika", "rabbitmq", "broker"}, {"rabbitmq/amqp091-go", "rabbitmq", "broker"},
+	{"nats.go", "nats", "broker"}, {"nats-io/nats", "nats", "broker"}, {"\"nats\"", "nats", "broker"},
+	{"ioredis", "redis", "cache"}, {"\"redis\"", "redis", "cache"}, {"stackexchange.redis", "redis", "cache"}, {"redis/go-redis", "redis", "cache"},
+	{"spring-boot-starter-data-redis", "redis", "cache"}, {"redis==", "redis", "cache"}, {"redis>=", "redis", "cache"}, {"lettuce", "redis", "cache"}, {"jedis", "redis", "cache"},
+	{"\"pg\"", "postgres", "database"}, {"\"postgres\"", "postgres", "database"}, {"npgsql", "postgres", "database"}, {"psycopg", "postgres", "database"}, {"asyncpg", "postgres", "database"},
+	{"jackc/pgx", "postgres", "database"}, {"lib/pq", "postgres", "database"}, {"postgresql", "postgres", "database"}, {"provider = \"postgresql\"", "postgres", "database"},
+	{"mongoose", "mongodb", "database"}, {"\"mongodb\"", "mongodb", "database"}, {"pymongo", "mongodb", "database"}, {"mongo-driver", "mongodb", "database"}, {"mongodb.driver", "mongodb", "database"},
+	{"mysql2", "mysql", "database"}, {"\"mysql\"", "mysql", "database"}, {"go-sql-driver/mysql", "mysql", "database"}, {"mysql-connector", "mysql", "database"}, {"pomelo.entityframeworkcore.mysql", "mysql", "database"},
+	{"@clickhouse/client", "clickhouse", "database"}, {"clickhouse-driver", "clickhouse", "database"}, {"clickhouse-go", "clickhouse", "database"},
+	{"@elastic/elasticsearch", "elasticsearch", "database"}, {"elasticsearch-py", "elasticsearch", "database"}, {"go-elasticsearch", "elasticsearch", "database"},
+}
+
+// infrastructureFromDeps returns the infrastructure entries the dependency
+// manifests name, one per name, in a fixed order (brokers, caches, databases;
+// then by name) so the manifest bytes are deterministic.
+func infrastructureFromDeps(bodies []string) []manifest.InfraEntry {
+	seen := map[string]string{}
+	for _, body := range bodies {
+		lower := strings.ToLower(body)
+		for _, d := range infraDeps {
+			if strings.Contains(lower, strings.ToLower(d.needle)) {
+				if _, ok := seen[d.name]; !ok {
+					seen[d.name] = d.typ
+				}
+			}
+		}
+	}
+	rank := map[string]int{"broker": 0, "cache": 1, "database": 2}
+	out := make([]manifest.InfraEntry, 0, len(seen))
+	for name, typ := range seen {
+		out = append(out, manifest.InfraEntry{Name: name, Type: typ})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if rank[out[i].Type] != rank[out[j].Type] {
+			return rank[out[i].Type] < rank[out[j].Type]
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 // globLines renders globs as quoted YAML scalars.
@@ -277,18 +363,19 @@ func writeFileAtomic(mpath string, data []byte) error {
 // exclude globs and the tech list.
 type SeedResult struct {
 	Include, Exclude, Tech []string
+	Infra                  []manifest.InfraEntry
 }
 
 // Seed classifies the tracked files without a model.
 func Seed(repoRoot string, files []string) SeedResult {
-	include, tech := classify(repoRoot, files)
-	return SeedResult{Include: include, Exclude: append([]string(nil), bootstrapExclude...), Tech: tech}
+	include, tech, infra := classify(repoRoot, files)
+	return SeedResult{Include: include, Exclude: append([]string(nil), bootstrapExclude...), Tech: tech, Infra: infra}
 }
 
 // renderManifest renders the manifest text. ScanConfigFor matches domains by
 // name, so the name is the normalized key; the key is quoted so that a value
 // such as null or 123 stays a string.
-func renderManifest(key string, include, exclude, tests, tech []string) (bytes.Buffer, error) {
+func renderManifest(key string, include, exclude, tests, tech []string, infra []manifest.InfraEntry) (bytes.Buffer, error) {
 	var buf bytes.Buffer
 	err := bootstrapTmpl.Execute(&buf, map[string]any{
 		"Key":     strconv.Quote(key),
@@ -297,6 +384,7 @@ func renderManifest(key string, include, exclude, tests, tech []string) (bytes.B
 		"Exclude": globLines(exclude),
 		"Tests":   globLines(tests),
 		"Tech":    tech,
+		"Infra":   infra,
 	})
 	if err != nil {
 		return buf, fmt.Errorf("scan: render manifest: %w", err)
