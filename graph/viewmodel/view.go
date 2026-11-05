@@ -266,7 +266,11 @@ type VBoundary struct {
 // edgeClasses are the semantic classes accepted in FilterSpec.EdgeKinds and
 // ExpandSpec.Edges. Raw edge type names are accepted as well.
 var edgeClasses = map[string][]string{
-	"sync":      {"CALLS_SERVICE", "CALLS_ENDPOINT", "INJECTS"},
+	// sync is a conversation between containers over the wire; INJECTS is
+	// construction inside one process (class "internal"), which a container
+	// view must never draw as an arrow between free cards.
+	"sync":      {"CALLS_SERVICE", "CALLS_ENDPOINT"},
+	"internal":  {"INJECTS"},
 	"async":     {"PUBLISHES_TOPIC", "CONSUMES_TOPIC"},
 	"data":      {"USES_MODEL", "REFERENCES_MODEL"},
 	"hierarchy": {"CONTAINS", "EXPOSES_ENDPOINT"},
@@ -2604,6 +2608,29 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		}
 	}
 
+	// Post-rules (postrules.go): frame-less structure (a package, a module
+	// outside any service) is not a card, and on container views code that
+	// no service owns is not a container. Before the frame stats, so a
+	// frame counts only what the view draws.
+	// keepKeys names what the reader asked for — pinned, focus and path
+	// nodes — which no post-rule may hide.
+	keepKeys := map[string]bool{}
+	for _, ids := range []map[int64]bool{pinned, focusFree, pathPos2bool(pathPos)} {
+		for id := range ids {
+			if n := nodeByID[id]; n != nil {
+				keepKeys[n.NodeKey] = true
+			}
+		}
+	}
+	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
+		applyUnownedCodeRule(view, keepKeys)
+	}
+	// Only a grouped view has frames to be missing from: a path, a flow or
+	// a hand-picked selection draws every card free by design.
+	if groupBy != "none" && !pathMode && !flowScoped {
+		applyFramelessRule(view, keepKeys)
+	}
+
 	// Frame stats speak the container's language — what it exposes,
 	// publishes, consumes and calls; what a broker carries and who talks
 	// to it; how many services a system box holds. Never "N nodes". Run
@@ -2702,6 +2729,13 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 			view.Edges = keptEdges
 		}
+	}
+
+	// Readability budget (postrules.go), after every other hiding: what
+	// the reader asked for — pinned, focus and path nodes — is kept
+	// whatever the budget says. A list view has no cards to budget.
+	if spec.Layout.Preset != "flows" {
+		applyBudget(view, spec.Layout.Preset, keepKeys)
 	}
 
 	view.Hidden = append(hiddenSummary(view.Nodes), filteredOut...)
@@ -3112,4 +3146,13 @@ func shortestPathSets(from, to map[int64]bool, edges []store.EdgeRow, nodeByID m
 		pairs[[2]int64{a, b}] = true
 	}
 	return order, pairs
+}
+
+// pathPos2bool turns the path-position index into a membership set.
+func pathPos2bool(pos map[int64]int) map[int64]bool {
+	out := make(map[int64]bool, len(pos))
+	for id := range pos {
+		out[id] = true
+	}
+	return out
 }

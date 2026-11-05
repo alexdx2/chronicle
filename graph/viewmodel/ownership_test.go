@@ -54,14 +54,14 @@ func TestOwnership_ByContainsChain(t *testing.T) {
 			t.Errorf("code node %s leaked to C2 as a free card (group=%q) — it should fold into its service", n.Name, n.Group)
 		}
 	}
-	found := false
+	// An INJECTS across two services is a compile-time dependency (a shared
+	// library in a monorepo), not a conversation over the wire: C2 draws
+	// calls and events only (edge class "sync" excludes INJECTS), so no
+	// orders-api → pay-api arrow is lifted from it.
 	for _, e := range view.Edges {
 		if e.From == "service:service:d:orders-api" && e.To == "service:service:d:pay-api" {
-			found = true
+			t.Errorf("a cross-service INJECTS must not draw as a C2 conversation: %+v", e)
 		}
-	}
-	if !found {
-		t.Errorf("expected a lifted orders-api → pay-api arrow; edges=%+v", view.Edges)
 	}
 
 	c3, err := BuildPreset(st, "c3", "d", "orders-api")

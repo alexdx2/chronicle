@@ -1,0 +1,183 @@
+package viewmodel
+
+import (
+	"fmt"
+	"sort"
+
+	"github.com/alexdx2/chronicle-core/graph/salience"
+)
+
+// Post-rules run once the view's cards, frames and arrows exist: they hide
+// what does not answer the preset's question and keep the picture within a
+// readability budget. Every hiding goes through hideNode so the node stays
+// in View.Nodes (revealable, accounted for in Hidden) and its arrows leave
+// View.Edges — an arrow into a hidden card is not data either.
+
+const (
+	reasonNoFrame    = "no frame"
+	reasonUnowned    = "unowned"
+	reasonBudget     = "budget"
+	reasonDependency = "dependency"
+)
+
+// PresetBudget is the number of cards (free nodes, framed members and
+// collapsed frames together) a preset may draw before the budget demotes
+// the least salient ones. A container view (c1/c2/services) answers "who
+// talks to whom" and is unreadable past a few dozen boxes; component and
+// lens views may go a little wider.
+func PresetBudget(preset string) int {
+	switch preset {
+	case "c1", "c2", "services":
+		return 40
+	case "c3", "api", "data":
+		return 60
+	}
+	return 60
+}
+
+func hideNode(n *VNode, reason string) {
+	n.Tier = string(salience.TierDetail)
+	n.RenderMode = string(salience.RenderHidden)
+	n.SalienceReason = reason
+}
+
+// stripEdgesTouching removes arrows that touch any key in hidden.
+func stripEdgesTouching(view *View, hidden map[string]bool) {
+	if len(hidden) == 0 {
+		return
+	}
+	kept := view.Edges[:0]
+	for _, e := range view.Edges {
+		if hidden[e.From] || hidden[e.To] {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	view.Edges = kept
+}
+
+// applyFramelessRule hides a node whose policy says collapsed_group but
+// which has no frame to collapse into: a package, a repository, a module
+// outside any service. Drawn, it would be a card pretending to be a
+// container (the fixture's C2 drew 27 package cards in a row).
+func applyFramelessRule(view *View, keep map[string]bool) {
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.RenderMode == string(salience.RenderCollapsedGroup) && n.Group == "" && !n.Boundary && !keep[n.Key] {
+			reason := reasonNoFrame
+			if n.Type == "package" || n.Type == "repository" {
+				reason = reasonDependency
+			}
+			hideNode(n, reason)
+			hidden[n.Key] = true
+		}
+	}
+	stripEdgesTouching(view, hidden)
+}
+
+// applyUnownedCodeRule hides, on container views (c2/services), code that
+// no service owns: a container view draws containers and their
+// conversations, and a component with no container is not a container.
+// External systems, boundary and foreign cards and pinned nodes stay.
+func applyUnownedCodeRule(view *View, pinned map[string]bool) {
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.Layer != "code" || n.Group != "" || n.Boundary || n.Domain != "" || pinned[n.Key] {
+			continue
+		}
+		if n.RenderMode == string(salience.RenderHidden) {
+			continue
+		}
+		hideNode(n, reasonUnowned)
+		hidden[n.Key] = true
+	}
+	stripEdgesTouching(view, hidden)
+}
+
+// applyBudget keeps the number of drawn cards within PresetBudget(preset):
+// frames (and collapsed frames) are never demoted; among cards, the least
+// salient go first — detail before secondary before primary, then the
+// fewest arrows, then the key (reverse, so the order is deterministic).
+// keep names keys that must stay whatever the budget says (pinned, path
+// and focus nodes). Demoted cards are hidden with reason "budget", their
+// arrows stripped, and one Note says how many and what to do instead.
+func applyBudget(view *View, preset string, keep map[string]bool) {
+	budget := PresetBudget(preset)
+	if budget <= 0 {
+		return
+	}
+	// Cards this view draws: visible nodes plus frames with no visible
+	// member (collapsed cards).
+	members := map[string]int{}
+	var visible []int
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.RenderMode == string(salience.RenderHidden) {
+			continue
+		}
+		visible = append(visible, i)
+		if n.Group != "" {
+			members[n.Group]++
+		}
+	}
+	collapsedCards := 0
+	for _, g := range view.Groups {
+		if members[g.Key] == 0 {
+			collapsedCards++
+		}
+	}
+	total := len(visible) + collapsedCards
+	if total <= budget {
+		return
+	}
+	degree := map[string]int{}
+	for _, e := range view.Edges {
+		degree[e.From]++
+		degree[e.To]++
+	}
+	tierRank := func(t string) int {
+		switch t {
+		case string(salience.TierPrimary):
+			return 2
+		case string(salience.TierSecondary):
+			return 1
+		}
+		return 0
+	}
+	var candidates []int
+	for _, i := range visible {
+		if keep[view.Nodes[i].Key] {
+			continue
+		}
+		candidates = append(candidates, i)
+	}
+	sort.Slice(candidates, func(a, b int) bool {
+		na, nb := view.Nodes[candidates[a]], view.Nodes[candidates[b]]
+		if ra, rb := tierRank(na.Tier), tierRank(nb.Tier); ra != rb {
+			return ra < rb
+		}
+		if da, db := degree[na.Key], degree[nb.Key]; da != db {
+			return da < db
+		}
+		return na.Key > nb.Key
+	})
+	excess := total - budget
+	hidden := map[string]bool{}
+	for _, i := range candidates {
+		if excess <= 0 {
+			break
+		}
+		hideNode(&view.Nodes[i], reasonBudget)
+		hidden[view.Nodes[i].Key] = true
+		excess--
+	}
+	if len(hidden) == 0 {
+		return
+	}
+	stripEdgesTouching(view, hidden)
+	view.Notes = append(view.Notes, fmt.Sprintf(
+		"readability budget: %d of %d cards hidden (budget %d); narrow the question (c3 of one service, deps/impact of a node)",
+		len(hidden), total, budget))
+}

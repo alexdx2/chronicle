@@ -1,0 +1,255 @@
+package viewmodel
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/alexdx2/chronicle-core/store"
+)
+
+type prFixture struct {
+	t   *testing.T
+	st  *store.Store
+	rev int64
+	ids map[string]int64
+}
+
+func newPRFixture(t *testing.T) *prFixture {
+	t.Helper()
+	st, err := store.Open(t.TempDir() + "/p.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rev, _ := st.CreateRevision("d", "", "abc", "manual", "full", "{}")
+	return &prFixture{t: t, st: st, rev: rev, ids: map[string]int64{}}
+}
+
+func (f *prFixture) node(key, layer, ntype, name, file string) int64 {
+	id, err := f.st.UpsertNode(store.NodeRow{NodeKey: key, Layer: layer, NodeType: ntype, DomainKey: "d", Name: name,
+		FilePath: file, Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}", LastSeenRevisionID: f.rev})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.ids[key] = id
+	return id
+}
+
+func (f *prFixture) edge(from, to, typ string) {
+	if _, err := f.st.UpsertEdge(store.EdgeRow{EdgeKey: from + "->" + to + ":" + typ, FromNodeID: f.ids[from], ToNodeID: f.ids[to],
+		FromNodeKey: from, ToNodeKey: to, EdgeType: typ, DerivationKind: "hard", Active: true, Confidence: 0.9, Freshness: 1, TrustScore: 0.9,
+		Metadata: "{}", LastSeenRevisionID: f.rev}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func drawn(v *View) (cards []VNode) {
+	for _, n := range v.Nodes {
+		if n.RenderMode != "hidden" {
+			cards = append(cards, n)
+		}
+	}
+	return cards
+}
+
+func hiddenCount(v *View, reason string) int {
+	n := 0
+	for _, h := range v.Hidden {
+		if h.Reason == reason {
+			n += h.Count
+		}
+	}
+	return n
+}
+
+// Task 7: 27 packages on the fixture's C2 were 27 cards in a row.
+func TestPostRules_PackagesHiddenOnC2(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("code:controller:d:api/src/c", "code", "controller", "c", "api/src/c.ts")
+	for i := 0; i < 27; i++ {
+		f.node(fmt.Sprintf("code:package:d:npm:pkg-%02d", i), "code", "package", fmt.Sprintf("pkg-%02d", i), "")
+		f.edge("service:service:d:api", fmt.Sprintf("code:package:d:npm:pkg-%02d", i), "DEPENDS_ON")
+	}
+	for _, preset := range []string{"c1", "c2", "c3", "services", "api"} {
+		v, err := BuildPreset(f.st, preset, "d", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range drawn(v) {
+			if n.Type == "package" {
+				t.Errorf("%s draws package %s (%s)", preset, n.Name, n.RenderMode)
+			}
+		}
+	}
+}
+
+// Task 7: collapsed_group with no frame is hidden with a reason, not drawn.
+func TestPostRules_CollapsedGroupWithoutFrameHidden(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("code:controller:d:api/src/c", "code", "controller", "c", "api/src/c.ts")
+	f.node("code:module:d:lib/shared", "code", "module", "shared", "lib/shared.ts")
+	v, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range v.Nodes {
+		if n.Key == "code:module:d:lib/shared" && (n.RenderMode != "hidden" || (n.SalienceReason != reasonNoFrame && n.SalienceReason != "hierarchy")) {
+			t.Errorf("frame-less module: %+v", n)
+		}
+	}
+}
+
+// Task 8: C2 draws service conversations, not injections, and a provider
+// no service owns is not a container.
+func TestEdgeClasses_SyncExcludesInjects(t *testing.T) {
+	kinds := expandEdgeKinds([]string{"sync"})
+	if kinds["INJECTS"] {
+		t.Error("sync must not include INJECTS")
+	}
+	if !kinds["CALLS_SERVICE"] || !kinds["CALLS_ENDPOINT"] {
+		t.Error("sync must include CALLS_SERVICE and CALLS_ENDPOINT")
+	}
+	if !expandEdgeKinds([]string{"internal"})["INJECTS"] {
+		t.Error("internal must include INJECTS")
+	}
+}
+
+func TestC2_UnownedProviderHidden(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("code:controller:d:api/src/c", "code", "controller", "c", "api/src/c.ts")
+	f.node("code:provider:d:stray", "code", "provider", "stray", "")
+	f.node("code:provider:d:api/src/s", "code", "provider", "s", "api/src/s.ts")
+	f.edge("code:controller:d:api/src/c", "code:provider:d:api/src/s", "INJECTS")
+	f.edge("code:provider:d:api/src/s", "code:provider:d:stray", "INJECTS")
+	c2, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range drawn(c2) {
+		if n.Key == "code:provider:d:stray" {
+			t.Errorf("c2 draws the unowned provider: %+v", n)
+		}
+	}
+	if hiddenCount(c2, reasonUnowned) != 1 {
+		t.Errorf("hidden summary = %+v, want 1 unowned", c2.Hidden)
+	}
+	for _, e := range c2.Edges {
+		if e.Kind == "INJECTS" {
+			t.Errorf("c2 draws an injects arrow: %+v", e)
+		}
+	}
+	c3, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, n := range drawn(c3) {
+		seen = seen || n.Key == "code:provider:d:stray"
+	}
+	if !seen {
+		t.Error("c3 must still draw the unowned provider")
+	}
+}
+
+// Task 9: the budget demotes the least salient cards first, never frames,
+// never what the reader asked for; and it says so.
+func TestBudget_DemotesLowestTierFirst(t *testing.T) {
+	f := newPRFixture(t)
+	for s := 0; s < 5; s++ {
+		svc := fmt.Sprintf("service:service:d:svc-%d", s)
+		f.node(svc, "service", "service", fmt.Sprintf("svc-%d", s), fmt.Sprintf("svc-%d/package.json", s))
+		for i := 0; i < 20; i++ {
+			k := fmt.Sprintf("code:provider:d:svc-%d/src/p%02d", s, i)
+			f.node(k, "code", "provider", fmt.Sprintf("p%d-%02d", s, i), fmt.Sprintf("svc-%d/src/p%02d.ts", s, i))
+			if i > 0 {
+				f.edge(fmt.Sprintf("code:provider:d:svc-%d/src/p00", s), k, "INJECTS")
+			}
+		}
+	}
+	v, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards := drawn(v)
+	if len(cards) > PresetBudget("c3") {
+		t.Errorf("c3 draws %d cards, budget %d", len(cards), PresetBudget("c3"))
+	}
+	if hiddenCount(v, reasonBudget) != 100-len(cards) {
+		t.Errorf("hidden by budget = %d, want %d; hidden=%+v", hiddenCount(v, reasonBudget), 100-len(cards), v.Hidden)
+	}
+	// The hubs (p00 of every service, degree 19) survive; leaves go first.
+	for s := 0; s < 5; s++ {
+		found := false
+		for _, n := range cards {
+			found = found || n.Key == fmt.Sprintf("code:provider:d:svc-%d/src/p00", s)
+		}
+		if !found {
+			t.Errorf("hub of svc-%d demoted before its leaves", s)
+		}
+	}
+	noted := false
+	for _, n := range v.Notes {
+		noted = noted || strings.HasPrefix(n, "readability budget:")
+	}
+	if !noted {
+		t.Errorf("no budget note: %v", v.Notes)
+	}
+	if len(v.Groups) != 5 {
+		t.Errorf("frames must survive the budget: %d", len(v.Groups))
+	}
+	// Deterministic: the same view twice.
+	v2, _ := BuildPreset(f.st, "c3", "d", "")
+	if RenderText(v) != RenderText(v2) {
+		t.Error("budget demotion is not deterministic")
+	}
+}
+
+func TestBudget_FramesNeverDemoted(t *testing.T) {
+	f := newPRFixture(t)
+	for s := 0; s < 60; s++ {
+		svc := fmt.Sprintf("service:service:d:svc-%02d", s)
+		f.node(svc, "service", "service", fmt.Sprintf("svc-%02d", s), fmt.Sprintf("svc-%02d/package.json", s))
+		c := fmt.Sprintf("code:controller:d:svc-%02d/src/c", s)
+		f.node(c, "code", "controller", "c", fmt.Sprintf("svc-%02d/src/c.ts", s))
+		if s > 0 {
+			f.edge(c, "service:service:d:svc-00", "CALLS_SERVICE")
+		}
+	}
+	v, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Groups) != 60 {
+		t.Errorf("collapsed frames demoted: %d of 60 left", len(v.Groups))
+	}
+	if hiddenCount(v, reasonBudget) != 0 {
+		t.Errorf("nothing to demote on an all-frames view, got %d", hiddenCount(v, reasonBudget))
+	}
+}
+
+func TestBudget_PinnedAndPathNodesKept(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	for i := 0; i < 80; i++ {
+		k := fmt.Sprintf("code:provider:d:svc/src/p%02d", i)
+		f.node(k, "code", "provider", fmt.Sprintf("p%02d", i), fmt.Sprintf("svc/src/p%02d.ts", i))
+	}
+	pinKey := "code:provider:d:svc/src/p79" // a leaf: first to go without the pin
+	spec := PresetSpec("c3", "d", "")
+	spec.Pin = []string{pinKey}
+	v, err := BuildView(f.st, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := false
+	for _, n := range drawn(v) {
+		kept = kept || n.Key == pinKey
+	}
+	if !kept {
+		t.Error("pinned node demoted by the budget")
+	}
+}
