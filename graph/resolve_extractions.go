@@ -607,6 +607,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		if fileNodeType == "" {
 			fileNodeType = fileNodeTypeFromFacts(ff.facts)
 		}
+		// The registry is the vocabulary: a model's "service" or "entry
+		// point" becomes the registry type it meant (NormalizeNodeType)
+		// before any key is minted from it.
+		fileNodeType, _ = NormalizeNodeType(g.reg, "code", fileNodeType)
 		// Build the per-file import map: symbol → resolved file path (no ext).
 		// This allows provides/parent resolution to consult this file's imports first,
 		// making CONTAINS edges deterministic and immune to same-class-name collisions.
@@ -621,6 +625,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		for _, fact := range ff.facts {
 			if fact.FromType == "" {
 				fact.FromType = fileNodeType
+			} else {
+				fact.FromType, _ = NormalizeNodeType(g.reg, "code", fact.FromType)
 			}
 			created, unresolved, err := g.resolveOneFact(domainKey, revisionID, ff.filePath, fact, knownEntities, opts.IncludeDevDeps)
 			if err != nil {
@@ -3012,6 +3018,16 @@ func (g *Graph) ensureNode(domainKey string, revisionID int64, nodeKey, name, fi
 			layer = parts[0]
 			nodeType = parts[1]
 		}
+		// Last guard: a key built outside the fact loop with a type the
+		// registry does not know still stores a registry type (the key keeps
+		// its spelling; metadata says what was declared).
+		metadata := "{}"
+		if mapped, changed := NormalizeNodeType(g.reg, layer, nodeType); changed && mapped != nodeType {
+			if b, err := json.Marshal(map[string]string{"declared_type": nodeType}); err == nil {
+				metadata = string(b)
+			}
+			nodeType = mapped
+		}
 		supportKind := ""
 		if nodeType == "provider" {
 			supportKind = classifyProviderRole(name)
@@ -3028,7 +3044,7 @@ func (g *Graph) ensureNode(domainKey string, revisionID int64, nodeKey, name, fi
 			Confidence:         0.9,
 			Freshness:          1.0,
 			TrustScore:         0.9,
-			Metadata:           "{}",
+			Metadata:           metadata,
 			SupportKind:        supportKind,
 		})
 		// A new node changes what a name can mean: drop the deterministic
