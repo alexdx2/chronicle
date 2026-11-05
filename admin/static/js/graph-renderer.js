@@ -290,7 +290,11 @@ export class GraphRenderer {
       // old "fit the smaller dimension" rule cut off whole frames on the
       // first paint, which read as a broken diagram.
       const fitAll = Math.min(width / bw, height / bh);
-      const scale = Math.min(Math.max(fitAll, 0.55), 1.5);
+      // A view much wider than the canvas (a long row of cards) would
+      // otherwise sit mostly off-screen at 0.55: let it shrink to 0.25 so
+      // the whole shape is visible first, and let the reader zoom in.
+      const minScale = (bw > width * 1.5 || bh > height * 1.5) ? 0.25 : 0.55;
+      const scale = Math.min(Math.max(fitAll, minScale), 1.5);
       const cx = bx + bw / 2, cy = by + bh / 2;
       const tx = width / 2 - cx * scale;
       const ty = height / 2 - cy * scale;

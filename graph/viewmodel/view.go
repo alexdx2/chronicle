@@ -414,6 +414,11 @@ func globMatch(pattern, name string) bool {
 // outside BuildView's own pipeline (chronicle-pro's federation views,
 // hand-built Views in tests) is required to call this at all, since
 // arrowLabel falls back to it automatically when Label is still empty.
+// DefaultArrowLabel is defaultArrowLabel for callers outside this package
+// that build VEdges by hand (chronicle-pro's federation views): one label
+// source for the text, the mermaid and the dashboard.
+func DefaultArrowLabel(e *VEdge) string { return defaultArrowLabel(e) }
+
 func defaultArrowLabel(e *VEdge) string {
 	if e.Label != "" {
 		return e.Label
