@@ -99,21 +99,21 @@ func applyUnownedCodeRule(view *View, pinned map[string]bool) {
 	stripEdgesTouching(view, hidden)
 }
 
-// applyBudget keeps the number of drawn cards within PresetBudget(preset):
-// frames (and collapsed frames) are never demoted; among cards, the least
-// salient go first — detail before secondary before primary, then the
-// fewest arrows, then the key (reverse, so the order is deterministic).
-// keep names keys that must stay whatever the budget says (pinned, path
-// and focus nodes). Demoted cards are hidden with reason "budget", their
-// arrows stripped, and one Note says how many and what to do instead.
+// applyBudget keeps the number of drawn cards within PresetBudget(preset).
+// Frames — expanded or collapsed — are containers, not cards: they are
+// never demoted and do not count (a graph with ninety services is ninety
+// boxes however it is drawn; the budget is about what fills them). Among
+// cards the least salient go first — detail before secondary before
+// primary, then the fewest arrows, then the key (reverse, so the order is
+// deterministic). keep names keys that must stay whatever the budget says
+// (pinned, path and focus nodes). Demoted cards are hidden with reason
+// "budget", their arrows stripped, and one Note says how many and what to
+// do instead.
 func applyBudget(view *View, preset string, keep map[string]bool) {
 	budget := PresetBudget(preset)
 	if budget <= 0 {
 		return
 	}
-	// Cards this view draws: visible nodes plus frames with no visible
-	// member (collapsed cards).
-	members := map[string]int{}
 	var visible []int
 	for i := range view.Nodes {
 		n := &view.Nodes[i]
@@ -121,17 +121,8 @@ func applyBudget(view *View, preset string, keep map[string]bool) {
 			continue
 		}
 		visible = append(visible, i)
-		if n.Group != "" {
-			members[n.Group]++
-		}
 	}
-	collapsedCards := 0
-	for _, g := range view.Groups {
-		if members[g.Key] == 0 {
-			collapsedCards++
-		}
-	}
-	total := len(visible) + collapsedCards
+	total := len(visible)
 	if total <= budget {
 		return
 	}

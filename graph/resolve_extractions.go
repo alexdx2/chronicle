@@ -6223,11 +6223,29 @@ func (g *Graph) isFunctionNameTarget(filePath, to string) bool {
 // component ("orders") is still a channel.
 func (g *Graph) isCodeEntityNameTarget(domainKey, to string) bool {
 	t := strings.TrimSpace(to)
-	if t == "" || !(strings.Contains(t, ".") || strings.ToLower(t) != t) {
+	if t == "" {
+		return false
+	}
+	if !isPlausibleChannelName(t) {
+		return true // not a channel at all: treated like a class name — unresolved, no topic
+	}
+	if !(strings.Contains(t, ".") || strings.ToLower(t) != t) {
 		return false
 	}
 	n := g.findNodeByNameInDomain(domainKey, t)
 	return n != nil && n.Layer == "code" && n.FilePath != "" && n.Status == "active"
+}
+
+// isPlausibleChannelName rejects what no broker would accept as a channel
+// name: markup, whitespace, shell text, anything over 120 characters. A
+// model that read an HTML response or a deploy command as a "topic" (resto:
+// `<!doctype html>…`, `release_command:prisma migrate deploy`) must not mint
+// a node for it.
+func isPlausibleChannelName(name string) bool {
+	if len(name) > 120 || strings.ContainsAny(name, "<>\n\t\"'`") || strings.Contains(name, " ") {
+		return false
+	}
+	return true
 }
 
 func isLowerCamelIdent(s string) bool {

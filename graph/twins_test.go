@@ -79,6 +79,9 @@ func TestProduces_TargetIsCodeEntityName_NoTopic(t *testing.T) {
 	caller, _ := json.Marshal([]Fact{
 		{Kind: "produces", From: "ArenaService", FromType: "provider", To: "battle-result.producer", Transport: "kafka"},
 		{Kind: "consumes", From: "ArenaService", FromType: "provider", To: "BattleResultProducer", Transport: "kafka"},
+		// Not channel names at all: markup and a shell command a model read as topics.
+		{Kind: "produces", From: "ArenaService", FromType: "provider", To: "<!doctype html><title>OKeep</title>", Transport: "kafka"},
+		{Kind: "produces", From: "ArenaService", FromType: "provider", To: "release_command:prisma migrate deploy", Transport: "kafka"},
 	})
 	if _, err := g.SaveFileExtraction(revID, "d", "arena-api/src/arena/arena.service.ts", "extracted", "provider", string(caller), ""); err != nil {
 		t.Fatal(err)
