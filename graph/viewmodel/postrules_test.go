@@ -261,3 +261,20 @@ func (f *prFixture) edgeID(key string) int64 {
 	}
 	return e.EdgeID
 }
+
+// An api or data lens on a graph without endpoints or models must say so,
+// not hand the reader a blank canvas (found by the diagrams audit).
+func TestEmptyLens_SaysWhatIsMissing(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("code:provider:d:api/src/s", "code", "provider", "s", "api/src/s.ts")
+	for preset, want := range map[string]string{"api": "endpoints", "data": "data models"} {
+		v, err := BuildPreset(f.st, preset, "d", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v.Notes) != 1 || !strings.Contains(v.Notes[0], want) {
+			t.Errorf("%s notes = %v, want one naming %q", preset, v.Notes, want)
+		}
+	}
+}

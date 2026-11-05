@@ -65,6 +65,7 @@ func NewRootCmd() *cobra.Command {
 		newImportCmd(),
 		newQueryCmd(),
 		newSearchCmd(),
+		newViewCmd(),
 		newSubgraphCmd(),
 		newHookCmd(),
 		newRefreshCmd(),

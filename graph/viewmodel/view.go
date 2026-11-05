@@ -2964,6 +2964,28 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		}
 	}
 
+	// An empty picture with nothing said is a reader's guess: when a preset
+	// draws no frame and no card and no earlier note explains it, say what
+	// the graph lacks at this altitude (the diagrams audit flagged api/data
+	// lenses on graphs without endpoints or models as silent blanks).
+	if len(view.Groups) == 0 && view.Table == nil && len(view.Notes) == 0 {
+		drawnAny := false
+		for i := range view.Nodes {
+			if view.Nodes[i].RenderMode != string(salience.RenderHidden) {
+				drawnAny = true
+				break
+			}
+		}
+		if !drawnAny {
+			what := map[string]string{"api": "endpoints", "data": "data models", "c2": "services", "services": "services",
+				"c1": "services", "c3": "components", "flow": "flow", "custom": "selected nodes"}[spec.Layout.Preset]
+			if what == "" {
+				what = "nodes"
+			}
+			view.Notes = append(view.Notes, fmt.Sprintf("Nothing to draw: the graph of %s has no %s at this altitude.", domain, what))
+		}
+	}
+
 	// rev3 fix F9: one arrow label SOURCE for every renderer AND the JSON.
 	// Edge creation above already sets VEdge.Label for the few kinds that
 	// need an engine-computed label no generic kind-switch could produce

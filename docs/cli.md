@@ -84,6 +84,23 @@ chronicle version
 
 ---
 
+### `chronicle view render`
+
+Render one diagram preset from the local graph — the same View the MCP tool
+`chronicle_diagram_build` and the dashboard draw — without an agent or a browser.
+
+```bash
+chronicle view render --preset c2                       # text
+chronicle view render --preset c3 --target arena-api --format mermaid
+chronicle view render --preset impact --target data:model:shop:order --format json
+chronicle view render --preset c2 --format summary      # cards/arrows/hidden/signals + budget, as JSON
+```
+
+`--domain` defaults to the domain with most active nodes. `scripts/diagram-smoke.sh
+<project-dir>...` runs the summary for c1/c2/c3/api/services on each project and exits
+1 when a view exceeds its readability budget or lights a provenance signal on more than
+20% of its cards.
+
 ## Graph Queries
 
 ### `chronicle query deps`
