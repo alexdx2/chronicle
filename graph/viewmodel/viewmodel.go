@@ -16,6 +16,7 @@ package viewmodel
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/manifestkind"
 	"path/filepath"
 	"strings"
 
@@ -57,8 +58,9 @@ func ownershipMap(nodes []store.NodeRow, edges []store.EdgeRow) map[int64]*store
 	out := make(map[int64]*store.NodeRow, len(nodes))
 	// Index services by root dir for lookup.
 	type svcEntry struct {
-		dir string
-		row *store.NodeRow
+		dir  string
+		rank int // manifestRank: package manifest 0 < other file 1 < deploy-declared 2
+		row  *store.NodeRow
 	}
 	svcDirs := make([]svcEntry, 0, len(services))
 	svcByID := make(map[int64]*store.NodeRow, len(services))
@@ -70,7 +72,7 @@ func ownershipMap(nodes []store.NodeRow, edges []store.EdgeRow) map[int64]*store
 			if dir == "." {
 				dir = ""
 			}
-			svcDirs = append(svcDirs, svcEntry{dir: dir, row: &services[i]})
+			svcDirs = append(svcDirs, svcEntry{dir: dir, rank: manifestRank(fp, services[i].Metadata), row: &services[i]})
 		}
 		svcByID[services[i].NodeID] = &services[i]
 		if name := services[i].Name; name != "" {
@@ -119,23 +121,31 @@ func ownershipMap(nodes []store.NodeRow, edges []store.EdgeRow) map[int64]*store
 	// 3. services imported without file_path: the common repo convention
 	// names the service after its top-level dir ("arena-api/src/…" →
 	// service "arena-api").
+	// byPath picks, among the services whose root dir is a prefix of fp,
+	// the deepest dir; several services in ONE dir (api/package.json beside
+	// api/fly.toml, api/fly.e2e.toml — resto had four) are ranked: the
+	// package manifest wins over any other file, and a service a deploy file
+	// minted (declared_by deploy) loses to both. Root-level services
+	// (package.json at the repository root — auto) take part as the
+	// shallowest prefix instead of being skipped, so a monorepo's own src/
+	// is owned by its root package rather than by nobody.
 	byPath := func(fp string) *store.NodeRow {
 		bestLen := -1
+		bestRank := 1 << 30
+		bestName := ""
 		var bestSvc *store.NodeRow
 		for _, se := range svcDirs {
-			if se.dir == "" {
-				continue
-			}
-			// Normalise: ensure directory prefix match at path boundary.
 			dirWithSep := se.dir
-			if !strings.HasSuffix(dirWithSep, "/") {
+			if dirWithSep != "" && !strings.HasSuffix(dirWithSep, "/") {
 				dirWithSep += "/"
 			}
-			if strings.HasPrefix(fp, dirWithSep) || fp == se.dir {
-				if len(se.dir) > bestLen {
-					bestLen = len(se.dir)
-					bestSvc = se.row
-				}
+			if !(se.dir == "" || strings.HasPrefix(fp, dirWithSep) || fp == se.dir) {
+				continue
+			}
+			better := len(se.dir) > bestLen ||
+				(len(se.dir) == bestLen && (se.rank < bestRank || (se.rank == bestRank && se.row.Name < bestName)))
+			if better {
+				bestLen, bestRank, bestName, bestSvc = len(se.dir), se.rank, se.row.Name, se.row
 			}
 		}
 		if bestSvc == nil {
@@ -327,4 +337,18 @@ func sortedKeys(m map[string]bool) []string {
 		}
 	}
 	return keys
+}
+
+// manifestRank orders services that share a directory: the one anchored to a
+// package manifest (package.json, go.mod, *.csproj, …) is the service; a
+// service anchored to any other file comes next; one a deploy file minted
+// (metadata declared_by: deploy) last.
+func manifestRank(filePath, metadata string) int {
+	switch {
+	case manifestkind.IsPackage(filePath):
+		return 0
+	case strings.Contains(metadata, `"declared_by":"deploy"`) || manifestkind.IsDeploy(filePath):
+		return 2
+	}
+	return 1
 }
