@@ -1970,9 +1970,6 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
 		}
-		if g.isCodeEntityNameTarget(domainKey, fact.To) {
-			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
-		}
 		// WebSocket pushes (SignalR Clients.*.SendAsync, socket.io emit) are
 		// client fan-out, not broker topics — no topic node.
 		if strings.ToLower(fact.Transport) == "websocket" || strings.EqualFold(fact.Method, "SendAsync") {
@@ -1985,6 +1982,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		rawTo := fact.To
 		var chanSrc *ConfigEntry
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
+		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
+		// is a config symbol that resolves to a real channel name above; what
+		// must never become a topic is a resolved name that is a class, a
+		// file, markup or shell text.
+		if g.isCodeEntityNameTarget(domainKey, fact.To) {
+			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
+		}
 		toNodeKey := g.resolveTopicKey(domainKey, fact.To, revisionID)
 		toID := g.ensureNodeID(domainKey, revisionID, toNodeKey, fact.To, "")
 
@@ -2042,9 +2046,6 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if strings.TrimSpace(fact.To) == "" {
 			return counts, g.detNoteUnresolved(filePath, "consumes", "", nil), nil
 		}
-		if g.isCodeEntityNameTarget(domainKey, fact.To) {
-			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
-		}
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
 		}
@@ -2055,6 +2056,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		rawTo := fact.To
 		var chanSrc *ConfigEntry
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
+		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
+		// is a config symbol that resolves to a real channel name above; what
+		// must never become a topic is a resolved name that is a class, a
+		// file, markup or shell text.
+		if g.isCodeEntityNameTarget(domainKey, fact.To) {
+			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
+		}
 		toNodeKey := g.resolveTopicKey(domainKey, fact.To, revisionID)
 		toID := g.ensureNodeID(domainKey, revisionID, toNodeKey, fact.To, "")
 
