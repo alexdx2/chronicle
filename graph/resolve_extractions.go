@@ -1969,6 +1969,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
 		}
+		if g.isCodeEntityNameTarget(domainKey, fact.To) {
+			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
+		}
 		// WebSocket pushes (SignalR Clients.*.SendAsync, socket.io emit) are
 		// client fan-out, not broker topics — no topic node.
 		if strings.ToLower(fact.Transport) == "websocket" || strings.EqualFold(fact.Method, "SendAsync") {
@@ -2037,6 +2040,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// is the honest answer and the one a reader can act on.
 		if strings.TrimSpace(fact.To) == "" {
 			return counts, g.detNoteUnresolved(filePath, "consumes", "", nil), nil
+		}
+		if g.isCodeEntityNameTarget(domainKey, fact.To) {
+			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
 		}
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
@@ -2841,6 +2847,19 @@ func (g *Graph) ensureNodeID(domainKey string, revisionID int64, nodeKey, name, 
 			// deterministic name index cached about it now points at a key
 			// that no longer exists.
 			g.detResetNameIndex()
+			return existing.NodeID
+		}
+	}
+
+	// A reference with no file of its own (an injected class name, a target
+	// named by another file) that matches a code node which HAS a file is that
+	// node: minting a path-less twin beside it would split its edges between
+	// two cards for one class (the LLM scan of the fixture drew
+	// `odds-producer` twice — once from its file, once from main()).
+	if filePath == "" && name != "" && isCodeKey(nodeKey) {
+		if existing := g.findNodeByNameInDomain(domainKey, name); existing != nil &&
+			existing.Layer == "code" && existing.FilePath != "" && existing.Status == "active" {
+			g.registerNodeAlias(existing.NodeID, name, "name")
 			return existing.NodeID
 		}
 	}
@@ -6104,6 +6123,21 @@ func (g *Graph) isFunctionNameTarget(filePath, to string) bool {
 		return false
 	}
 	return strings.Contains(src, t+"(") || strings.Contains(src, t+" (")
+}
+
+// isCodeEntityNameTarget reports whether a produces/consumes target names a
+// class or file of this domain rather than a channel: `battle-result.producer`
+// is the producer, `BattleResultProducer` its class — neither is what it
+// publishes to. Only class-shaped names (a dot or an upper-case letter) are
+// checked, so a channel that happens to share a plain lower-case word with a
+// component ("orders") is still a channel.
+func (g *Graph) isCodeEntityNameTarget(domainKey, to string) bool {
+	t := strings.TrimSpace(to)
+	if t == "" || !(strings.Contains(t, ".") || strings.ToLower(t) != t) {
+		return false
+	}
+	n := g.findNodeByNameInDomain(domainKey, t)
+	return n != nil && n.Layer == "code" && n.FilePath != "" && n.Status == "active"
 }
 
 func isLowerCamelIdent(s string) bool {
