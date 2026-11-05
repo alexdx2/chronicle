@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"io"
 	"net/url"
 	"os"
@@ -2585,6 +2586,33 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		svcName := normalizePackageName(fact.To)
 		nodeKey := canonicalNodeKey("service:service:" + domainKey + ":" + svcName)
 
+		// A deploy manifest (fly.toml, docker-compose, Dockerfile, k8s) says
+		// where a service RUNS, not that one exists: three fly.*.toml beside
+		// one package.json are one service with three deployments. An
+		// off-the-shelf image (postgres, redis) is infrastructure; a name that
+		// matches a package-declared service merges below like any twin; a
+		// name that matches nothing attaches to the package service of the
+		// same directory (or, for a single-app file, the nearest ancestor
+		// directory) as a deployment alias; only when there is no package
+		// service at all does the deploy file mint one — marked declared_by
+		// deploy, so ownership and diagrams rank it below a package manifest.
+		deploy := IsDeployManifest(filePath)
+		if deploy {
+			if infraType := InfraTypeForDeployName(fact.To); infraType != "" {
+				counts.nodes += g.ensureDeployInfra(domainKey, revisionID, fact.To, infraType, filePath)
+				return counts, nil, nil
+			}
+			if g.findServiceByFlatName(domainKey, fact.To) == nil {
+				if owner := g.packageServiceForDeployFile(domainKey, filePath); owner != nil {
+					g.registerNodeAlias(owner.NodeID, fact.To, "deployment")
+					g.noteEvidenceErr(g.addCreationEvidence(owner.NodeKey, revisionID, fact.To, filePath,
+						"chronicle:resolve:declares_service", "service_declaration"))
+					counts.evidence++
+					return counts, nil, nil
+				}
+			}
+		}
+
 		// Same flattened identity = same service: a .csproj declaring
 		// "ScoreboardApi" must attach to the manifest-declared
 		// "scoreboard-api" node, not mint a twin (same policy as
@@ -2614,6 +2642,12 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}, revisionID)
 		if err == nil && id > 0 {
 			counts.nodes++
+			if deploy {
+				if n, e2 := g.store.GetNodeByKey(nodeKey); e2 == nil && n != nil {
+					n.Metadata = `{"declared_by":"deploy"}`
+					g.store.UpsertNode(*n)
+				}
+			}
 			// Publisher alias-on-create: the merge branch above registers the
 			// npm/declared name as an alias when attaching to an EXISTING
 			// service (:1671); a freshly created node must get the same
@@ -2631,6 +2665,62 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	}
 
 	return counts, nil, nil
+}
+
+// packageServiceForDeployFile finds the package-declared service a deploy
+// file deploys: the service whose package manifest sits in the deploy file's
+// own directory, else — for a single-application file (fly.toml, Dockerfile,
+// Procfile, a k8s object), never a multi-service compose file — the nearest
+// ancestor directory's. nil when no package-declared service is in scope.
+func (g *Graph) packageServiceForDeployFile(domainKey, deployFile string) *store.NodeRow {
+	services, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service"})
+	if err != nil {
+		return nil
+	}
+	dir := strings.TrimPrefix(path.Dir(deployFile), ".")
+	dir = strings.Trim(dir, "/")
+	base := strings.ToLower(path.Base(deployFile))
+	compose := strings.HasPrefix(base, "docker-compose") || strings.HasPrefix(base, "compose.")
+	var best *store.NodeRow
+	bestLen := -1
+	for i := range services {
+		n := &services[i]
+		if n.Status != "active" || n.FilePath == "" || !IsPackageManifest(n.FilePath) {
+			continue
+		}
+		sdir := strings.Trim(strings.TrimPrefix(path.Dir(n.FilePath), "."), "/")
+		switch {
+		case sdir == dir:
+			return n
+		case compose:
+			continue
+		case sdir == "" || strings.HasPrefix(dir, sdir+"/"):
+			if len(sdir) > bestLen {
+				best, bestLen = n, len(sdir)
+			}
+		}
+	}
+	return best
+}
+
+// ensureDeployInfra records an off-the-shelf image a deploy file names
+// (postgres, redis, kafka) as the infra node it is, with the deploy file as
+// evidence. Returns 1 when a node was created.
+func (g *Graph) ensureDeployInfra(domainKey string, revisionID int64, name, infraType, filePath string) int {
+	entry := manifest.InfraEntry{Name: name, Type: infraType}
+	nodeKey := canonicalNodeKey(entry.InfraNodeKey(domainKey))
+	created := 0
+	if _, err := g.store.GetNodeIDByKey(nodeKey); err != nil {
+		if id, err := g.UpsertNode(validate.NodeInput{
+			NodeKey: nodeKey, Layer: "infra", NodeType: infraType, DomainKey: domainKey,
+			Name: name, QualifiedName: name, FilePath: filePath, Metadata: ManifestInfraMetadata(infraType),
+		}, revisionID); err == nil && id > 0 {
+			created = 1
+		}
+	}
+	g.noteEvidenceErr(g.addCreationEvidence(nodeKey, revisionID, name, filePath,
+		"chronicle:resolve:declares_service", "service_declaration"))
+	return created
 }
 
 // addDepsServiceEvidence anchors a service the deterministic deps pass
