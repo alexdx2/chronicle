@@ -87,6 +87,9 @@ func applyUnownedCodeRule(view *View, pinned map[string]bool) {
 		if n.Layer != "code" || n.Group != "" || n.Boundary || n.Domain != "" || pinned[n.Key] {
 			continue
 		}
+		if n.Type == "package" || n.Type == "repository" {
+			continue // structure, named by the frame-less rule ("dependency")
+		}
 		if n.RenderMode == string(salience.RenderHidden) {
 			continue
 		}

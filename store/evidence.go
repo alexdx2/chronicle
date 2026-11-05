@@ -1708,6 +1708,12 @@ func (s *Store) EvidenceOwnersSupersededIn(revisionID int64) (nodeIDs, edgeIDs [
 type EvidenceSummary struct {
 	Count int    `json:"count"`
 	Ref   string `json:"ref,omitempty"` // "file:line" (or "file") of the first valid positive row
+	// Rejected counts positive rows verification could not confirm
+	// (verification_status rejected or missing). They are not in Count —
+	// PositiveConfidence ignores them too — but they are not nothing: a
+	// fact whose only evidence was rejected is a different signal from a
+	// fact that never had any.
+	Rejected int `json:"rejected,omitempty"`
 }
 
 // EvidenceSummaries digests graph_evidence in one pass: counts and a
@@ -1721,7 +1727,8 @@ func (s *Store) EvidenceSummaries() (nodes map[int64]EvidenceSummary, edges map[
 	// SQLite never sorts the whole table.
 	rows, err := s.db.Query(`
 		SELECT target_kind, COALESCE(node_id,0), COALESCE(edge_id,0),
-		       COALESCE(file_path,''), COALESCE(line_start,0), evidence_status
+		       COALESCE(file_path,''), COALESCE(line_start,0), evidence_status,
+		       COALESCE(verification_status,'')
 		FROM graph_evidence
 		WHERE evidence_polarity = 'positive'
 		  AND evidence_status IN ('valid','revalidated','stale')
@@ -1743,10 +1750,10 @@ func (s *Store) EvidenceSummaries() (nodes map[int64]EvidenceSummary, edges map[
 	edges = make(map[int64]EvidenceSummary)
 	refRank := map[[2]int64]int{} // (kind 0/1, id) → rank of the current ref
 	for rows.Next() {
-		var kind, file, status string
+		var kind, file, status, verification string
 		var nid, eid int64
 		var line int
-		if err := rows.Scan(&kind, &nid, &eid, &file, &line, &status); err != nil {
+		if err := rows.Scan(&kind, &nid, &eid, &file, &line, &status, &verification); err != nil {
 			return nil, nil, err
 		}
 		target, id, k := nodes, nid, [2]int64{0, nid}
@@ -1754,6 +1761,11 @@ func (s *Store) EvidenceSummaries() (nodes map[int64]EvidenceSummary, edges map[
 			target, id, k = edges, eid, [2]int64{1, eid}
 		}
 		sum := target[id]
+		if verification == "rejected" || verification == "missing" {
+			sum.Rejected++
+			target[id] = sum
+			continue
+		}
 		sum.Count++
 		if file != "" {
 			r := rank(status)

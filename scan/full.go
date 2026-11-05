@@ -277,6 +277,14 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	case sr != nil && !sr.Complete:
 		r.structuralOK = false
 	}
+	// The manifest's infrastructure (brokers, caches, databases) is part of
+	// the structural picture: without a model run nothing else would create
+	// those nodes, and C1 would say the system touches nothing.
+	if sr != nil {
+		if err := r.g.EnsureManifestInfra(d.Key, sr.RevisionID, r.m); err != nil {
+			r.addExtra("manifest infrastructure: " + err.Error())
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

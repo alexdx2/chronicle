@@ -55,8 +55,15 @@ let layerColorCache = null;
 // confidence below the bar (including 0), or no evidence at all. A
 // healthy element says nothing; the bar is absolute, never relative to
 // the rest of the graph, so a uniformly weak graph lights up everywhere.
-const EVIDENCE_BAR = 0.7;
+const EVIDENCE_BAR = 0.5;
 function nodeSignalLine(d, esc) {
+  // A server that computes the line (VNode.signal, rev4) is the single
+  // source: print it as is — empty means healthy. The branch below is the
+  // fallback for older payloads that carry no `signal` field.
+  if (typeof d._signal === 'string') {
+    if (!d._signal) return '';
+    return '<div class="nht-type nht-signal">' + esc(d._signal) + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
+  }
   const parts = [];
   if (d.status && d.status !== 'active') parts.push(esc(d.status));
   let c = d.trust_score;
@@ -68,6 +75,7 @@ function nodeSignalLine(d, esc) {
   return '<div class="nht-type nht-signal">' + parts.join(' · ') + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
 }
 function edgeSignalLine(e, esc) {
+  if (typeof e._signal === 'string') return e._signal ? esc(e._signal) : '';
   if (!e.derivation || e.derivation === 'view') return '';
   const parts = [];
   if (e.derivation === 'synthesized') return 'synthesized (no graph edge)';

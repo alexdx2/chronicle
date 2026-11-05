@@ -103,7 +103,7 @@ func TestRenderText_Structure(t *testing.T) {
 		"## orders (service) — 3 endpoints · 4 components · publishes 1 · calls 1 service",
 		"## Arrows",
 		"- orders → order-created: pub (kafka)\n", // hard, evidence-backed: silent
-		"- orders → payments: HTTP ×3 — inferred · confidence 60% · no evidence",
+		"- orders → payments: HTTP ×3 — inferred",
 		"## Hidden",
 		"- 1 dto — type:data.dto",
 	} {

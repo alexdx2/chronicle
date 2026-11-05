@@ -147,12 +147,20 @@ type VNode struct {
 	// drawing, not memory. Status is omitted when active.
 	// Confidence/Trust are never omitted: a zero is a real, alarming value
 	// (an edge the graph could not trust at all), not "unknown".
-	Confidence    float64   `json:"confidence"`
-	Trust         float64   `json:"trust"`
-	Status        string    `json:"status,omitempty"`
-	EvidenceCount int       `json:"evidence_count"`
-	EvidenceRef   string    `json:"evidence_ref,omitempty"`
-	Marks         []MarkRef `json:"marks,omitempty"`
+	Confidence    float64 `json:"confidence"`
+	Trust         float64 `json:"trust"`
+	Status        string  `json:"status,omitempty"`
+	EvidenceCount int     `json:"evidence_count"`
+	EvidenceRef   string  `json:"evidence_ref,omitempty"`
+	// EvidenceRejected counts rows verification could not confirm; with
+	// EvidenceCount 0 the card's only proof was rejected — a signal of its
+	// own, not "no evidence".
+	EvidenceRejected int `json:"evidence_rejected,omitempty"`
+	// Signal is the provenance line every renderer prints, computed once
+	// here (nodeProvenanceText) so the text, the mermaid and the dashboard
+	// never disagree; empty for a healthy card.
+	Signal string    `json:"signal,omitempty"`
+	Marks  []MarkRef `json:"marks,omitempty"`
 }
 
 // VEdge is a rendered arrow. With collapse=true, From/To are group keys (or
@@ -175,11 +183,13 @@ type VEdge struct {
 	// trust and derivation (hard < linked < inferred < unknown), and the
 	// SUM of evidence rows behind all components. Synthesized arrows
 	// (uses_infra, "via" bypass) carry Derivation "synthesized".
-	Confidence    float64   `json:"confidence"`
-	Trust         float64   `json:"trust"`
-	Derivation    string    `json:"derivation,omitempty"`
-	EvidenceCount int       `json:"evidence_count"`
-	Marks         []MarkRef `json:"marks,omitempty"`
+	Confidence       float64   `json:"confidence"`
+	Trust            float64   `json:"trust"`
+	Derivation       string    `json:"derivation,omitempty"`
+	EvidenceCount    int       `json:"evidence_count"`
+	EvidenceRejected int       `json:"evidence_rejected,omitempty"`
+	Signal           string    `json:"signal,omitempty"`
+	Marks            []MarkRef `json:"marks,omitempty"`
 }
 
 // derivationRank orders derivation kinds from strongest to weakest.
@@ -197,7 +207,9 @@ func derivationRank(d string) int {
 
 // addEdgeProvenance folds one component edge into an arrow: weakest
 // confidence/trust/derivation, summed evidence. Call after Weight++.
-func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, evidence int) {
+func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, sum store.EvidenceSummary) {
+	evidence := sum.Count
+	ve.EvidenceRejected += sum.Rejected
 	if ve.Weight <= 1 || ve.Derivation == "" {
 		ve.Confidence, ve.Trust, ve.Derivation = e.Confidence, e.TrustScore, e.DerivationKind
 		if ve.Derivation == "" {
@@ -223,10 +235,37 @@ func nodeProvenance(v *VNode, n *store.NodeRow, sum store.EvidenceSummary) {
 	if n.Status != "" && n.Status != "active" {
 		v.Status = n.Status
 	}
-	v.EvidenceCount, v.EvidenceRef = sum.Count, sum.Ref
+	v.EvidenceCount, v.EvidenceRef, v.EvidenceRejected = sum.Count, sum.Ref, sum.Rejected
 	if v.EvidenceRef == "" && n.FilePath != "" {
 		v.EvidenceRef = n.FilePath
 	}
+}
+
+// existenceEvidence digests, per node, the evidence on the hierarchy edges
+// that assert it exists: the CONTAINS row of its module and the
+// EXPOSES_ENDPOINT row of its handler. A component with no row of its own
+// is still proven by the row that put it in its module — "no evidence" on
+// 42 of 42 components (the June fixture) was this digest missing.
+func existenceEvidence(edges []store.EdgeRow, edgeSum map[int64]store.EvidenceSummary) map[int64]store.EvidenceSummary {
+	out := map[int64]store.EvidenceSummary{}
+	for i := range edges {
+		e := &edges[i]
+		if e.EdgeType != "CONTAINS" && e.EdgeType != "EXPOSES_ENDPOINT" {
+			continue
+		}
+		es := edgeSum[e.EdgeID]
+		if es.Count == 0 && es.Rejected == 0 {
+			continue
+		}
+		cur := out[e.ToNodeID]
+		cur.Count += es.Count
+		cur.Rejected += es.Rejected
+		if cur.Ref == "" {
+			cur.Ref = es.Ref
+		}
+		out[e.ToNodeID] = cur
+	}
+	return out
 }
 
 // Endpoint is an endpoint pill on a component card.
@@ -1640,7 +1679,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		if !callsServiceCovered(e) {
 			ve.Weight++
 		}
-		addEdgeProvenance(ve, e, edgeSum[e.EdgeID].Count)
+		addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
 		ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 	}
 
@@ -1763,7 +1802,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID].Count)
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
 			// Component edge keys ride along in every view (not only
 			// collapsed ones): an arrow is inspectable — "why does this
 			// exist" resolves to graph edges and their evidence.
@@ -1909,7 +1948,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			ve.Weight++
 		}
 		if e != nil {
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID].Count)
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		} else if ve.Derivation == "" {
 			ve.Derivation = "synthesized"
@@ -2083,7 +2122,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID].Count)
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2149,6 +2188,19 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	}
 	sort.Slice(view.Groups, func(i, j int) bool { return view.Groups[i].Key < view.Groups[j].Key })
 
+	// A node with no evidence row of its own is still proven by the row
+	// that put it in its module or under its handler (existenceEvidence).
+	existence := existenceEvidence(domEdges, edgeSum)
+	nodeEvidence := func(id int64) store.EvidenceSummary {
+		sum := nodeSum[id]
+		if sum.Count == 0 && sum.Rejected == 0 {
+			if ex, ok := existence[id]; ok {
+				return ex
+			}
+		}
+		return sum
+	}
+
 	salPol := saliencePolicyFor(st)
 	salLevel := spec.Layout.Preset
 	roleByNode := resolveRolesByNode(st)
@@ -2197,7 +2249,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 
 			SalienceReason: sal.Reason,
 		}
-		nodeProvenance(&vn, n, nodeSum[id])
+		nodeProvenance(&vn, n, nodeEvidence(id))
 		view.Nodes = append(view.Nodes, vn)
 	}
 	// Materialized boundary targets (service-scoped views): free-standing,
@@ -2215,7 +2267,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			Boundary: true,
 			Domain:   domOf(n),
 		}
-		nodeProvenance(&vn, n, nodeSum[id])
+		nodeProvenance(&vn, n, nodeEvidence(id))
 		view.Nodes = append(view.Nodes, vn)
 	}
 	sort.Slice(view.Nodes, func(i, j int) bool { return view.Nodes[i].Key < view.Nodes[j].Key })
@@ -2363,7 +2415,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				a.callsVE.Weight++
 			}
-			addEdgeProvenance(a.callsVE, e, edgeSum[e.EdgeID].Count)
+			addEdgeProvenance(a.callsVE, e, edgeSum[e.EdgeID])
 			a.callsVE.CollapsedFrom = append(a.callsVE.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2396,7 +2448,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.pubVE == nil {
 					a.pubVE = &VEdge{From: domain, To: fn.DomainKey, Kind: "PUBLISHES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.pubVE, e, edgeSum[e.EdgeID].Count)
+				addEdgeProvenance(a.pubVE, e, edgeSum[e.EdgeID])
 				a.pubVE.CollapsedFrom = append(a.pubVE.CollapsedFrom, e.EdgeKey)
 				a.pubTopics[fn.NodeKey] = fn.Name
 			case "CONSUMES_TOPIC":
@@ -2407,7 +2459,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.subVE == nil {
 					a.subVE = &VEdge{From: fn.DomainKey, To: domain, Kind: "CONSUMES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.subVE, e, edgeSum[e.EdgeID].Count)
+				addEdgeProvenance(a.subVE, e, edgeSum[e.EdgeID])
 				a.subVE.CollapsedFrom = append(a.subVE.CollapsedFrom, e.EdgeKey)
 				a.subTopics[fn.NodeKey] = fn.Name
 			}
@@ -2918,6 +2970,10 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// (render.go), which adds the weight suffix on top, fresh, every call.
 	for i := range view.Edges {
 		view.Edges[i].Label = defaultArrowLabel(&view.Edges[i])
+		view.Edges[i].Signal = edgeProvenanceText(&view.Edges[i])
+	}
+	for i := range view.Nodes {
+		view.Nodes[i].Signal = nodeProvenanceText(&view.Nodes[i])
 	}
 
 	// rev3 fix F7: resolve the deferred pin-foreign Missing decision now

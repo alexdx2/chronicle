@@ -21,7 +21,7 @@ func TestRenderMermaid_LiveC2(t *testing.T) {
 	t.Logf("\n%s", m)
 	for _, want := range []string{
 		`subgraph kafka["kafka · broker (inferred: only declared broker)"]`,
-		`battle_results(["battle-results<br/>confidence 60%"])`, // below the bar: the card says so
+		`battle_results(["battle-results"])`, // 0.6 is the pipeline's own floor for an unverified fact: silent
 		`arena_api -`, // arrows leave the arena-api card
 		// jerry.client's direct CALLS_SERVICE to jerry-api twins its own
 		// two resolved CALLS_ENDPOINT calls (fix round 1, rev3 task 2):

@@ -479,23 +479,46 @@ func RenderMermaid(v *View) string {
 func pct(f float64) string { return fmt.Sprintf("%d%%", int(f*100+0.5)) }
 
 // evidenceBar is the confidence below which provenance becomes a signal
-// worth a line — the same bar the dashboard uses to dash a stroke.
-const evidenceBar = 0.7
+// worth a line. 0.5, not 0.7: the trust model (graph/trust.go) holds an
+// unverified structural fact at 0.6 and a derived one at 0.6 by design,
+// so a 0.7 bar lit every card of a fresh scan and the line stopped being
+// read. Below one half, a fact is weaker than the pipeline's own floor —
+// that is the alarm. The dashboard prints VNode.Signal, computed from the
+// same functions, so the two never disagree.
+const evidenceBar = 0.5
 
 // nodeProvenanceText is the evidence line of a card, printed ONLY on an
-// absolute signal: a non-active status, confidence below the bar
-// (including 0), or no evidence at all. A healthy node says nothing —
-// the line is an alarm, not a caption, and it never compares to the
-// rest of the graph (a uniformly weak graph must light up everywhere).
+// absolute signal, by the trust model's own vocabulary:
+//
+//   - a non-active status (stale, external — unless the card already names
+//     its own domain, which says the same);
+//   - "declared": infrastructure or an external system the manifest
+//     declares with no observation behind it — a declaration, not a stale
+//     or zero-confidence fact;
+//   - "evidence rejected": the card's only rows were rejected by
+//     verification — a different claim from never having had any;
+//   - "derived": a flow node the pipeline derived (no row by nature);
+//   - "confidence N%" below evidenceBar (including 0);
+//   - "no evidence": a code or contract card with a file and no row at all.
+//
+// A healthy card says nothing; the bar is absolute, never relative to the
+// rest of the graph.
 func nodeProvenanceText(n *VNode) string {
+	declared := n.EvidenceCount == 0 && n.EvidenceRejected == 0 &&
+		(n.Layer == "infra" || n.Type == "external_system")
+	if declared {
+		if n.Status != "" && n.Status != "active" && n.Status != "stale" && n.Status != "external" {
+			return n.Status + " · declared"
+		}
+		return "declared"
+	}
 	var parts []string
-	// A foreign neighbour's own domain (rev3 task 8a) already says "this
-	// node lives elsewhere" — the generic "external" status word would
-	// just repeat that claim a second time. Any OTHER non-active status
-	// (stale, say) still speaks here, foreign or not: it is information
-	// the domain tag does not carry.
 	if n.Status != "" && n.Status != "active" && !(n.Domain != "" && n.Status == "external") {
 		parts = append(parts, n.Status)
+	}
+	if n.EvidenceCount == 0 && n.EvidenceRejected > 0 {
+		parts = append(parts, "evidence rejected")
+		return strings.Join(parts, " · ")
 	}
 	c := n.Trust
 	if c == 0 && n.Confidence > 0 {
@@ -505,23 +528,36 @@ func nodeProvenanceText(n *VNode) string {
 		parts = append(parts, "confidence "+pct(c))
 	}
 	if n.EvidenceCount == 0 {
-		parts = append(parts, "no evidence")
+		if n.Layer == "flow" {
+			parts = append(parts, "derived")
+		} else {
+			parts = append(parts, "no evidence")
+		}
 	}
 	return strings.Join(parts, " · ")
 }
 
 // edgeProvenanceText is the evidence line of an arrow, on signal only:
-// a non-hard derivation (linked is still evidence-backed and stays
-// silent; inferred/unknown/synthesized speak), confidence below the bar,
-// or no evidence behind a graph-backed arrow.
+// "synthesized" (no graph edge behind it); "evidence rejected" (its only
+// rows were rejected); the derivation word for inferred/unknown arrows and
+// "derived" for a linked arrow with no row (the resolver linked it from
+// other facts — that is its evidence); "confidence N%" below evidenceBar;
+// "no evidence" only for a hard arrow with no row and nothing rejected.
 func edgeProvenanceText(e *VEdge) string {
+	if e.Derivation == "synthesized" {
+		return "synthesized"
+	}
+	if e.EvidenceCount == 0 && e.EvidenceRejected > 0 {
+		return "evidence rejected"
+	}
 	var parts []string
 	switch e.Derivation {
-	case "inferred", "unknown", "synthesized":
+	case "inferred", "unknown":
 		parts = append(parts, e.Derivation)
-	}
-	if e.Derivation == "synthesized" {
-		return strings.Join(parts, " · ")
+	case "linked":
+		if e.EvidenceCount == 0 {
+			parts = append(parts, "derived")
+		}
 	}
 	c := e.Trust
 	if c == 0 && e.Confidence > 0 {
@@ -530,7 +566,7 @@ func edgeProvenanceText(e *VEdge) string {
 	if c < evidenceBar {
 		parts = append(parts, "confidence "+pct(c))
 	}
-	if e.EvidenceCount == 0 {
+	if e.EvidenceCount == 0 && (e.Derivation == "hard" || e.Derivation == "") {
 		parts = append(parts, "no evidence")
 	}
 	return strings.Join(parts, " · ")

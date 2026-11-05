@@ -325,6 +325,9 @@ function adaptView(view, baseLookup) {
       status: n.status || 'active',
       _evidenceCount: n.evidence_count || 0,
       _evidenceRef: n.evidence_ref || '',
+      // The provenance line the server computed (rev4): a string, possibly
+      // empty (healthy); undefined on older servers (renderer falls back).
+      _signal: n.signal === undefined ? undefined : (n.signal || ''),
     });
   });
 
@@ -374,6 +377,7 @@ function adaptView(view, baseLookup) {
       confidence: (e.confidence === undefined || e.confidence === null) ? 1 : e.confidence,
       trust_score: (e.trust === undefined || e.trust === null) ? 1 : e.trust,
       _evidenceCount: e.evidence_count || 0,
+      _signal: e.signal === undefined ? undefined : (e.signal || ''),
       _kind: e.kind,
       _label: e.label || '',
       _fromName: nameOf[e.from] || e.from,

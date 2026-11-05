@@ -74,7 +74,7 @@ func TestRenderText_Marks(t *testing.T) {
 		`- order-created [topic] [breaks] consumer "mail" <script>alert(1)</script> | end --> ] <br/>`,
 		"## orders (service) — 3 endpoints · 4 components · publishes 1 · calls 1 service · marked: orders.service [changed] rename",
 		"## kafka (broker, inferred: only declared broker) — 1 topic · [focus]",
-		"- orders → payments: HTTP ×3 [breaks] timeout — inferred · confidence 60% · no evidence",
+		"- orders → payments: HTTP ×3 [breaks] timeout — inferred",
 		"## Marked but not in this view\n- code:provider:shop:elsewhere\n",
 	} {
 		if !strings.Contains(txt, want) {

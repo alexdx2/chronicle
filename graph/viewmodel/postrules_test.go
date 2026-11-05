@@ -253,3 +253,11 @@ func TestBudget_PinnedAndPathNodesKept(t *testing.T) {
 		t.Error("pinned node demoted by the budget")
 	}
 }
+
+func (f *prFixture) edgeID(key string) int64 {
+	e, err := f.st.GetEdgeByKey(key)
+	if err != nil || e == nil {
+		f.t.Fatalf("edge %s: %v", key, err)
+	}
+	return e.EdgeID
+}
