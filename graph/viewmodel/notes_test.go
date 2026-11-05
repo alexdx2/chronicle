@@ -120,15 +120,23 @@ func TestBuildViewC3_ServiceWithComponents_NoNote(t *testing.T) {
 // TestBuildViewAPI_NoEndpointsAnywhere_NoNote: synthStore's lone
 // CALLS_SERVICE edge (shop.service -> mail-api) is real, but neither
 // service owns anything the api lens draws (no endpoints at all) — the
-// pair is not "of the view", so no note invents one.
+// pair is not "of the view", so no "also calls … without a resolved
+// endpoint" note invents one. The ONE note a blank lens carries is the
+// generic "Nothing to draw" (rev4): an empty picture says what the graph
+// lacks instead of leaving the reader to guess.
 func TestBuildViewAPI_NoEndpointsAnywhere_NoNote(t *testing.T) {
 	st := synthStore(t)
 	v, err := BuildPreset(st, "api", "d", "")
 	if err != nil {
 		t.Fatalf("api: %v", err)
 	}
-	if len(v.Notes) != 0 {
-		t.Errorf("neither service is drawn in the api lens, expected no note, got %v", v.Notes)
+	if len(v.Notes) != 1 || !strings.HasPrefix(v.Notes[0], "Nothing to draw:") {
+		t.Errorf("a blank api lens carries exactly the 'Nothing to draw' note, got %v", v.Notes)
+	}
+	for _, n := range v.Notes {
+		if strings.Contains(n, "also calls") {
+			t.Errorf("no call note may be invented for a pair the view does not frame: %q", n)
+		}
 	}
 }
 
