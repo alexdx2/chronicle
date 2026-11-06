@@ -94,6 +94,24 @@ chronicle view render --preset c2                       # text
 chronicle view render --preset c3 --target arena-api --format mermaid
 chronicle view render --preset impact --target data:model:shop:order --format json
 chronicle view render --preset c2 --format summary      # cards/arrows/hidden/signals + budget, as JSON
+chronicle view render --preset c1                       # product box, actors (manifest `actors:`), external class cards
+```
+
+`--preset c1` on a project whose manifest declares `product:` / `actors:` draws the product
+box, the actors and one card per external class (vendor, outside the fleet, unresolved, noise);
+an external system folded into a class is listed under Hidden as `classified`. On the
+tom-and-jerry fixture (text format):
+
+```
+# C1 — tom-and-jerry
+level: c1 · domain: tom-and-jerry · 2 groups · 1 nodes · 2 arrows · 1 hidden
+
+## Outside the fleet (external · Outside the fleet, notifications)
+
+## tom-and-jerry (domain) — 6 services · 19 endpoints
+
+## Arrows
+- tom-and-jerry → Outside the fleet: HTTP
 ```
 
 `--domain` defaults to the domain with most active nodes. `scripts/diagram-smoke.sh
