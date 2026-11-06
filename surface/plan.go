@@ -157,11 +157,26 @@ func Plan(f *File, r *Resolver, o Options) (graph.ImportPayload, []string, []Unr
 		key := keyOf[id]
 		uiKeys = append(uiKeys, key)
 
-		md, _ := json.Marshal(map[string]string{
+		mdMap := map[string]any{
 			"product": f.Product,
 			"address": id.Address,
 			"kind":    n.Kind,
-		})
+		}
+		// The product node is shared with the manifest's declaration
+		// (graph.EnsureManifestProduct): keep what the manifest wrote on it.
+		if n.Kind == "product" && r != nil && r.Store != nil {
+			if old, err := r.Store.GetNodeByKey(key); err == nil && old != nil {
+				var prev map[string]any
+				if json.Unmarshal([]byte(old.Metadata), &prev) == nil {
+					for _, k := range []string{"declared_by", "externals_json"} {
+						if v, ok := prev[k]; ok {
+							mdMap[k] = v
+						}
+					}
+				}
+			}
+		}
+		md, _ := json.Marshal(mdMap)
 		payload.Nodes = append(payload.Nodes, graph.ImportNode{
 			NodeKey:       key,
 			Layer:         "ui",

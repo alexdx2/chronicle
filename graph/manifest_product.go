@@ -12,7 +12,7 @@ import (
 
 // ProductNodeKey is the canonical key of a domain's declared product node.
 func ProductNodeKey(domainKey, productKey string) string {
-	return canonicalNodeKey("ui:product:" + domainKey + ":" + productKey)
+	return canonicalNodeKey("ui:product:" + domainKey + ":" + manifest.NormalizeProductKey(productKey))
 }
 
 // ActorNodeKey is the canonical key of a declared actor node.
@@ -55,6 +55,19 @@ func (g *Graph) EnsureManifestProduct(domainKey string, revisionID int64, m *man
 	}
 	written := 0
 	write := func(nodeKey, nodeType, qualified, name string, meta map[string]any) error {
+		// UpsertNode replaces metadata. The product node is shared with the
+		// surface importer, so keep what it wrote and let the manifest's
+		// keys win.
+		if old, err := g.store.GetNodeByKey(nodeKey); err == nil && old != nil {
+			var prev map[string]any
+			if json.Unmarshal([]byte(old.Metadata), &prev) == nil {
+				for k, v := range prev {
+					if _, mine := meta[k]; !mine {
+						meta[k] = v
+					}
+				}
+			}
+		}
 		md, err := json.Marshal(meta)
 		if err != nil {
 			return err

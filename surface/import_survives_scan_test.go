@@ -1,6 +1,8 @@
 package surface
 
 import (
+	"encoding/json"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/graph"
@@ -138,5 +140,45 @@ func TestImportStillSkipsWhenTheLayerIsIntact(t *testing.T) {
 	}
 	if again.Nodes != 0 {
 		t.Errorf("the skip wrote %d nodes", again.Nodes)
+	}
+}
+
+// Manifest-declared ui nodes share the product node and the product tag with
+// the extract, yet no extract speaks for them: an import must neither
+// tombstone the actors nor wipe what the manifest wrote on the product.
+func TestSurfaceImport_KeepsManifestDeclaredNodes(t *testing.T) {
+	g := setupSeededGraph(t)
+	f := loadFixture(t)
+	m := &manifest.Manifest{
+		Domains:   []manifest.DomainEntry{{Key: "mini", Name: "Mini"}},
+		Product:   f.Product,
+		Actors:    []manifest.ActorEntry{{Key: "dealer", Name: "Dealer"}},
+		Externals: &manifest.ExternalsEntry{Vendors: []string{"stripe.com"}},
+	}
+	rev, err := g.Store().CreateRevision("mini", "", "seed0001", "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.EnsureManifestProduct("mini", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(g, f, ImportOptions{Domain: "mini"}); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+
+	actor, err := g.Store().GetNodeByKey(graph.ActorNodeKey("mini", "dealer"))
+	if err != nil || actor == nil || actor.Status != "active" {
+		t.Fatalf("actor after import = %+v err=%v", actor, err)
+	}
+	prod, err := g.Store().GetNodeByKey(graph.ProductNodeKey("mini", f.Product))
+	if err != nil || prod == nil {
+		t.Fatalf("product node: %v", err)
+	}
+	var md map[string]any
+	if err := json.Unmarshal([]byte(prod.Metadata), &md); err != nil {
+		t.Fatal(err)
+	}
+	if md["declared_by"] != "manifest" || md["externals_json"] == nil || md["address"] == nil || md["kind"] != "product" {
+		t.Errorf("product metadata = %v", md)
 	}
 }

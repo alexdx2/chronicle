@@ -119,3 +119,40 @@ func TestEnsureManifestProduct_NoProductNoNodes(t *testing.T) {
 		t.Errorf("ui nodes = %d, want 0", len(nodes))
 	}
 }
+
+func TestProductNodeKey_FoldsLikeActorKey(t *testing.T) {
+	if ProductNodeKey("d", "Sales Portal") != ProductNodeKey("d", "sales-portal") {
+		t.Errorf("%q != %q", ProductNodeKey("d", "Sales Portal"), ProductNodeKey("d", "sales-portal"))
+	}
+}
+
+func TestEnsureManifestProduct_NoExternalsNoKey(t *testing.T) {
+	g := setupGraphDefaults(t)
+	if _, err := g.EnsureManifestProduct("web", makeRevision(t, g), productManifest()); err != nil {
+		t.Fatal(err)
+	}
+	prod, _ := g.store.GetNodeByKey(ProductNodeKey("web", "sales-portal"))
+	if _, ok := nodeMeta(t, prod)["externals_json"]; ok {
+		t.Error("externals_json present without m.Externals")
+	}
+}
+
+func TestEnsureManifestProduct_KeepsOtherWritersMetadata(t *testing.T) {
+	g := setupGraphDefaults(t)
+	rev := makeRevision(t, g)
+	m := productManifest()
+	if _, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: ProductNodeKey("web", "sales-portal"), Layer: "ui", NodeType: "product", DomainKey: "web",
+		Name: "x", Status: "active", Metadata: `{"address":"sales-portal","kind":"product"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.EnsureManifestProduct("web", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	prod, _ := g.store.GetNodeByKey(ProductNodeKey("web", "sales-portal"))
+	md := nodeMeta(t, prod)
+	if md["declared_by"] != "manifest" || md["address"] != "sales-portal" || md["kind"] != "product" {
+		t.Errorf("metadata = %v", md)
+	}
+}

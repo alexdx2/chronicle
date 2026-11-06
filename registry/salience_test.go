@@ -363,6 +363,14 @@ func TestLoadDefaults_InfraAndUITypesHavePolicy(t *testing.T) {
 	if rule, ok := p.Rule("type:ui.product", "default"); !ok || rule.RenderMode != "box" {
 		t.Errorf("ui.product should default to box: %+v ok=%v", rule, ok)
 	}
+	if rule, ok := p.Rule("type:ui.actor", "default"); !ok || rule.Tier != "primary" || rule.RenderMode != "box" {
+		t.Errorf("ui.actor should default to primary/box: %+v ok=%v", rule, ok)
+	}
+	for _, alt := range []string{"c2", "c3"} {
+		if rule, ok := p.Rule("type:ui.actor", alt); !ok || rule.RenderMode != "hidden" {
+			t.Errorf("ui.actor at %s should be hidden: %+v ok=%v", alt, rule, ok)
+		}
+	}
 	for _, nt := range []string{"panel", "control"} {
 		rule, ok := p.Rule("type:ui."+nt, "default")
 		if !ok || rule.RenderMode != "hidden" {

@@ -322,6 +322,10 @@ func closeWorld(s *store.Store, domain, product string, fileKeys []string, revID
 		if product_, _ := md["product"].(string); product_ != product || present[row.NodeKey] {
 			continue
 		}
+		// Declared by the manifest, not imported: the extract has no say.
+		if by, _ := md["declared_by"].(string); by == "manifest" {
+			continue
+		}
 		if err := s.DeleteNode(row.NodeKey); err != nil {
 			return nil, fmt.Errorf("surface: tombstoning %s: %w", row.NodeKey, err)
 		}
@@ -410,6 +414,9 @@ func productLayerIsStanding(s *store.Store, domain, product string) (bool, error
 				continue
 			}
 			if p, _ := md["product"].(string); p != product {
+				continue
+			}
+			if by, _ := md["declared_by"].(string); by == "manifest" {
 				continue
 			}
 			// A node the previous import deliberately tombstoned is not damage:
