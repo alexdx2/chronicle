@@ -93,6 +93,9 @@ func isNoise(name, lower string, opts ExternalOpts) bool {
 	if opts.LocalNames[lower] {
 		return true
 	}
+	if isVendorToken(lower, opts.Vendors) {
+		return false
+	}
 	if identifierRe.MatchString(name) && innerUpperRe.MatchString(name) {
 		return true
 	}
@@ -158,6 +161,23 @@ func hasLabelRun(labels, run []string) bool {
 			j++
 		}
 		if j == len(run) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVendorToken reports whether the whole lower-cased name is a vendor
+// token, so brand spellings such as GitHub or PagerDuty are not mistaken
+// for camelCase identifiers.
+func isVendorToken(lower string, extra []string) bool {
+	for _, t := range builtinVendors {
+		if lower == t {
+			return true
+		}
+	}
+	for _, t := range extra {
+		if lower == strings.ToLower(t) {
 			return true
 		}
 	}

@@ -1,6 +1,7 @@
 package manifestkind
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -15,6 +16,11 @@ func TestClassifyExternal_Order(t *testing.T) {
 		{"apiUrl", ExternalOpts{}, ExternalNoise},
 		{"NotifyClient", ExternalOpts{}, ExternalNoise},
 		{"PRICING_URL", ExternalOpts{}, ExternalNoise},
+		{"GitHub", ExternalOpts{}, ExternalVendor},
+		{"PagerDuty", ExternalOpts{}, ExternalVendor},
+		{"StripeClient", ExternalOpts{}, ExternalNoise},
+		{"Stripe", ExternalOpts{LocalNames: map[string]bool{"stripe": true}}, ExternalNoise},
+		{"erp.acme.internal", ExternalOpts{InternalSuffixes: []string{".INTERNAL"}}, ExternalOutside},
 		{"SAP", ExternalOpts{}, ExternalVendor},
 		{"ERP", ExternalOpts{}, ExternalOutside},
 		{"api.stripe.com", ExternalOpts{}, ExternalVendor},
@@ -29,20 +35,29 @@ func TestClassifyExternal_Order(t *testing.T) {
 		{"my-app.fly.io", ExternalOpts{}, ExternalVendor},
 		{"https://api.stripe.com:443/v1", ExternalOpts{}, ExternalVendor},
 	}
-	for _, c := range cases {
-		if got := ClassifyExternal(c.name, c.opts); got != c.want {
-			t.Errorf("ClassifyExternal(%q) = %q, want %q", c.name, got, c.want)
-		}
+	for i, c := range cases {
+		t.Run(fmt.Sprintf("%d/%s", i, c.name), func(t *testing.T) {
+			if got := ClassifyExternal(c.name, c.opts); got != c.want {
+				t.Errorf("ClassifyExternal(%q) = %q, want %q", c.name, got, c.want)
+			}
+		})
 	}
 }
 
 func TestClassifyExternal_NoiseBeatsVendor(t *testing.T) {
-	local := ExternalOpts{LocalNames: map[string]bool{"stripeclient": true}}
-	if got := ClassifyExternal("StripeClient", local); got != ExternalNoise {
-		t.Errorf("StripeClient with local name = %q, want noise", got)
+	cases := []struct {
+		name string
+		opts ExternalOpts
+		want ExternalClass
+	}{
+		{"stripe", ExternalOpts{LocalNames: map[string]bool{"stripe": true}}, ExternalNoise},
+		{"api.stripe.com", ExternalOpts{LocalNames: map[string]bool{"api.stripe.com": true}}, ExternalNoise},
+		{"stripe-client", ExternalOpts{}, ExternalVendor},
 	}
-	if got := ClassifyExternal("stripe-client", ExternalOpts{}); got != ExternalVendor {
-		t.Errorf("stripe-client = %q, want vendor", got)
+	for _, c := range cases {
+		if got := ClassifyExternal(c.name, c.opts); got != c.want {
+			t.Errorf("ClassifyExternal(%q) = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
