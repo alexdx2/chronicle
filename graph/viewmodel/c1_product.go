@@ -292,9 +292,9 @@ func applyC1Product(view *View, in c1Input) {
 			ve := ca.arrow[kind]
 			ve.Weight = len(ca.kinds[kind])
 			if kind == "CALLS_SERVICE" {
-				ve.Label = fmt.Sprintf("HTTP ×%d", ve.Weight)
+				ve.Label = "HTTP"
 			} else {
-				ve.Label = fmt.Sprintf("events ×%d", ve.Weight)
+				ve.Label = "events"
 			}
 			if cl == manifestkind.ExternalUnresolved && derivationRank(ve.Derivation) < derivationRank("inferred") {
 				ve.Derivation = "inferred"

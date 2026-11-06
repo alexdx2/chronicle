@@ -3,6 +3,7 @@ package viewmodel
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/manifest"
@@ -91,10 +92,10 @@ func TestC1_ExternalClasses(t *testing.T) {
 	if og == nil || og.Stats["systems"] != 1 {
 		t.Fatalf("outside: %+v", og)
 	}
-	if e := c1Edge(v, "d", "external:vendor", "CALLS_SERVICE"); e == nil || e.Label != "HTTP ×1" || e.Transport != "http" {
+	if e := c1Edge(v, "d", "external:vendor", "CALLS_SERVICE"); e == nil || e.Label != "HTTP" || e.Weight != 1 || e.Transport != "http" {
 		t.Fatalf("vendor edge: %+v", e)
 	}
-	if e := c1Edge(v, "d", "external:outside-the-fleet", "CALLS_SERVICE"); e == nil || e.Label != "HTTP ×1" {
+	if e := c1Edge(v, "d", "external:outside-the-fleet", "CALLS_SERVICE"); e == nil || e.Label != "HTTP" || e.Weight != 1 {
 		t.Fatalf("outside edge: %+v", e)
 	}
 	for _, e := range v.Edges {
@@ -195,5 +196,32 @@ func TestC1_ManifestExternalsRoundTrip(t *testing.T) {
 	}
 	if g := c1Group(v, "external:vendor"); g == nil || g.Note != "legacy.vendor-x.com" {
 		t.Errorf("vendor: %+v", g)
+	}
+}
+
+// The renderers append " ×N" themselves: a class arrow's Label is the base
+// word only and Weight carries the number of distinct systems.
+func TestC1_ClassArrowLabelHasNoWeightSuffix(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	for _, x := range []string{"api.stripe.com", "api.twilio.com"} {
+		f.node("external:external_system:d:"+x, "external", "external_system", x, "")
+		f.edge("service:service:d:a", "external:external_system:d:"+x, "CALLS_SERVICE")
+	}
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := c1Edge(v, "d", "external:vendor", "CALLS_SERVICE")
+	if e == nil || e.Label != "HTTP" || e.Weight != 2 {
+		t.Fatalf("vendor edge: %+v", e)
+	}
+	txt := RenderText(v)
+	if strings.Count(txt, "HTTP ×2") != 1 || strings.Contains(txt, "×2 ×2") {
+		t.Errorf("text suffix:\n%s", txt)
+	}
+	if mm := RenderMermaid(v); strings.Contains(mm, "×2 ×2") {
+		t.Errorf("mermaid suffix:\n%s", mm)
 	}
 }
