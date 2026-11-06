@@ -201,3 +201,11 @@ test('adaptView: a VNode with repo carries _repo, without it an empty string', (
   assert.equal(byKey(a, 'svc:a')._repo, 'repo-a');
   assert.equal(byKey(a, 'svc:b')._repo, '');
 });
+
+test('adaptView c2: the Unassigned card with services is expandable, on c1 it is not', () => {
+  const g = [{ key: 'product:unassigned', name: 'Unassigned', kind: 'unassigned', stats: { repos: 2, services: 3 } }];
+  assert.equal(byKey(adaptView(fleetView('c2', g), {}), 'product:unassigned')._expandable, true);
+  assert.ok(!byKey(adaptView(fleetView('c1', g), {}), 'product:unassigned')._expandable);
+  g[0].stats.services = 0;
+  assert.ok(!byKey(adaptView(fleetView('c2', g), {}), 'product:unassigned')._expandable);
+});

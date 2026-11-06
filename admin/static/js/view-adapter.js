@@ -285,8 +285,8 @@ function adaptView(view, baseLookup) {
       _drill: isOwnSystemBox,
       _foreign: isForeignDomainCard,
       _column: column || undefined,
-      // A product box with services expands on C2 ("+" instead of "→").
-      _expandable: g.kind === 'product' && stats.services > 0 && preset === 'c2',
+      // A product (or Unassigned) box with services expands on C2 ("+" instead of "→").
+      _expandable: (g.kind === 'product' || g.kind === 'unassigned') && stats.services > 0 && preset === 'c2',
       _unassigned: g.kind === 'unassigned',
       _note: g.note || '',
     });
