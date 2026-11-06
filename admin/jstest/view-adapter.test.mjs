@@ -138,3 +138,66 @@ test('adaptView: a C1 other-domain card (VGroup kind domain, note "other domain"
   assert.equal(foreign._drill, false, 'a foreign card gets no drill affordance');
   assert.match(foreign._subtitle, /other domain/, 'the subtitle still names it as another domain');
 });
+
+// ── Fleet altitudes: C1 columns, expandable product cards, unassigned, repo ──
+
+function fleetView(preset, groups, nodes) {
+  return baseView({
+    spec: { scope: { domain: '*' }, group: { by: 'domain' }, collapse: true, layout: { preset } },
+    groups: groups || [],
+    nodes: nodes || [],
+  });
+}
+const byKey = (adapted, key) => adapted.nodes.find(n => n.node_key === key);
+
+test('adaptView c1: actors left, products and domains centre, external and infra classes right, free infra centre', () => {
+  const view = fleetView('c1', [
+    { key: 'actor:customer', name: 'Customer', kind: 'actor' },
+    { key: 'product:shop', name: 'Shop', kind: 'product', stats: { services: 2 } },
+    { key: 'domain:billing', name: 'billing', kind: 'domain' },
+    { key: 'external:payments', name: 'Payments', kind: 'external-class' },
+    { key: 'infra:all', name: 'Infrastructure', kind: 'infra-class' },
+  ], [{ key: 'infra:db', name: 'db', type: 'database', layer: 'infra' }]);
+  const a = adaptView(view, {});
+  assert.equal(byKey(a, 'actor:customer')._column, 'left');
+  assert.equal(byKey(a, 'product:shop')._column, 'center');
+  assert.equal(byKey(a, 'domain:billing')._column, 'center');
+  assert.equal(byKey(a, 'external:payments')._column, 'right');
+  assert.equal(byKey(a, 'infra:all')._column, 'right');
+  assert.equal(byKey(a, 'infra:db')._column, 'center');
+});
+
+test('adaptView c2: no column anywhere; product with services is expandable, without is not', () => {
+  const groups = [
+    { key: 'product:shop', name: 'Shop', kind: 'product', stats: { services: 3 } },
+    { key: 'product:empty', name: 'Empty', kind: 'product', stats: { services: 0 } },
+    { key: 'actor:customer', name: 'Customer', kind: 'actor' },
+  ];
+  const a = adaptView(fleetView('c2', groups, [{ key: 'svc:a', name: 'a', type: 'service', layer: 'service' }]), {});
+  a.nodes.forEach(n => assert.equal(n._column, undefined, n.node_key + ' has no column on c2'));
+  assert.equal(byKey(a, 'product:shop')._expandable, true);
+  assert.ok(!byKey(a, 'product:empty')._expandable);
+});
+
+test('adaptView c1: a product card is not expandable', () => {
+  const a = adaptView(fleetView('c1', [{ key: 'product:shop', name: 'Shop', kind: 'product', stats: { services: 3 } }]), {});
+  assert.ok(!byKey(a, 'product:shop')._expandable);
+});
+
+test('adaptView: kind unassigned is flagged _unassigned, other kinds are not', () => {
+  const a = adaptView(fleetView('c1', [
+    { key: 'product:unassigned', name: 'Unassigned', kind: 'unassigned' },
+    { key: 'product:shop', name: 'Shop', kind: 'product' },
+  ]), {});
+  assert.equal(byKey(a, 'product:unassigned')._unassigned, true);
+  assert.equal(byKey(a, 'product:shop')._unassigned, false);
+});
+
+test('adaptView: a VNode with repo carries _repo, without it an empty string', () => {
+  const a = adaptView(fleetView('c2', [], [
+    { key: 'svc:a', name: 'a', type: 'service', layer: 'service', repo: 'repo-a' },
+    { key: 'svc:b', name: 'b', type: 'service', layer: 'service' },
+  ]), {});
+  assert.equal(byKey(a, 'svc:a')._repo, 'repo-a');
+  assert.equal(byKey(a, 'svc:b')._repo, '');
+});
