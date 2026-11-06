@@ -55,8 +55,8 @@ type ActorEntry struct {
 
 // ExternalsEntry tunes which external dependencies are drawn as vendors.
 type ExternalsEntry struct {
-	Vendors          []string `yaml:"vendors,omitempty"`
-	InternalSuffixes []string `yaml:"internal_suffixes,omitempty"`
+	Vendors          []string `yaml:"vendors,omitempty" json:"vendors,omitempty"`
+	InternalSuffixes []string `yaml:"internal_suffixes,omitempty" json:"internal_suffixes,omitempty"`
 }
 
 type InfraEntry struct {

@@ -202,6 +202,29 @@ func applyC1Product(view *View, in c1Input) {
 	}
 	classes := map[manifestkind.ExternalClass]*classAgg{}
 	classOf := map[int64]manifestkind.ExternalClass{}
+	classFor := func(cl manifestkind.ExternalClass) *classAgg {
+		ca := classes[cl]
+		if ca == nil {
+			ca = &classAgg{names: map[string]bool{}, arrow: map[string]*VEdge{}, kinds: map[string]map[int64]bool{}}
+			classes[cl] = ca
+		}
+		return ca
+	}
+	// Every external system in the view joins a class card (none stays a
+	// free card beside them); arrows come only from passing edges below.
+	for _, n := range in.Nodes {
+		if n.NodeType != "external_system" {
+			continue
+		}
+		cl := manifestkind.ClassifyExternal(n.Name, opts)
+		classOf[n.NodeID] = cl
+		if cl == manifestkind.ExternalNoise {
+			hide(n.NodeKey, "noise:identifier")
+			continue
+		}
+		hide(n.NodeKey, "classified")
+		classFor(cl).names[n.Name] = true
+	}
 	for i := range in.Edges {
 		e := &in.Edges[i]
 		from, to := in.NodeByID[e.FromNodeID], in.NodeByID[e.ToNodeID]
@@ -212,28 +235,19 @@ func applyC1Product(view *View, in c1Input) {
 			continue
 		}
 		cl, ok := classOf[to.NodeID]
-		if !ok {
-			cl = manifestkind.ClassifyExternal(to.Name, opts)
-			classOf[to.NodeID] = cl
-			if cl == manifestkind.ExternalNoise {
-				hide(to.NodeKey, "noise:identifier")
-			} else {
-				hide(to.NodeKey, "classified")
-			}
-		}
-		if cl == manifestkind.ExternalNoise {
+		if !ok || cl == manifestkind.ExternalNoise {
 			continue
 		}
-		ca := classes[cl]
-		if ca == nil {
-			ca = &classAgg{names: map[string]bool{}, arrow: map[string]*VEdge{}, kinds: map[string]map[int64]bool{}}
-			classes[cl] = ca
-		}
-		ca.names[to.Name] = true
-		kind := "CALLS_SERVICE"
-		if e.EdgeType == "PUBLISHES_TOPIC" || e.EdgeType == "CONSUMES_TOPIC" {
+		var kind string
+		switch e.EdgeType {
+		case "CALLS_SERVICE", "CALLS_ENDPOINT":
+			kind = "CALLS_SERVICE"
+		case "PUBLISHES_TOPIC", "CONSUMES_TOPIC":
 			kind = e.EdgeType
+		default:
+			continue // not a conversation: the external classifies, no arrow
 		}
+		ca := classFor(cl)
 		ve := ca.arrow[kind]
 		if ve == nil {
 			ve = &VEdge{From: in.Domain, To: ExternalClassGroupKey(cl), Kind: kind, Transport: "http"}

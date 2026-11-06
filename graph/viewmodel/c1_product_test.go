@@ -1,8 +1,11 @@
 package viewmodel
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/alexdx2/chronicle-core/manifest"
 )
 
 func c1Group(v *View, key string) *VGroup {
@@ -73,12 +76,15 @@ func TestC1_ExternalClasses(t *testing.T) {
 		f.edge("service:service:d:a", "external:external_system:d:"+x, "CALLS_SERVICE")
 	}
 	f.edge("service:service:d:a", "external:external_system:d:erp-legacy", "CALLS_ENDPOINT")
+	// A vendor nobody calls over a conversation edge: counted, no arrow.
+	f.node("external:external_system:d:api.twilio.com", "external", "external_system", "api.twilio.com", "")
+	f.edge("service:service:d:a", "external:external_system:d:api.twilio.com", "DEPENDS_ON")
 	v, err := BuildPreset(f.st, "c1", "d", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	vg := c1Group(v, "external:vendor")
-	if vg == nil || vg.Stats["systems"] != 1 || vg.Note != "api.stripe.com" {
+	if vg == nil || vg.Stats["systems"] != 2 || vg.Note != "api.stripe.com, api.twilio.com" {
 		t.Fatalf("vendor: %+v", vg)
 	}
 	og := c1Group(v, "external:outside-the-fleet")
@@ -88,7 +94,17 @@ func TestC1_ExternalClasses(t *testing.T) {
 	if e := c1Edge(v, "d", "external:vendor", "CALLS_SERVICE"); e == nil || e.Label != "HTTP ×1" || e.Transport != "http" {
 		t.Fatalf("vendor edge: %+v", e)
 	}
-	if hiddenCount(v, "noise:identifier") != 1 || hiddenCount(v, "classified") != 2 {
+	if e := c1Edge(v, "d", "external:outside-the-fleet", "CALLS_SERVICE"); e == nil || e.Label != "HTTP ×1" {
+		t.Fatalf("outside edge: %+v", e)
+	}
+	for _, e := range v.Edges {
+		for _, k := range []string{"NotifyClient", "api.twilio.com"} {
+			if e.From == "external:external_system:d:"+k || e.To == "external:external_system:d:"+k {
+				t.Errorf("edge touches %s: %+v", k, e)
+			}
+		}
+	}
+	if hiddenCount(v, "noise:identifier") != 1 || hiddenCount(v, "classified") != 3 {
 		t.Errorf("hidden: %+v", v.Hidden)
 	}
 	for _, n := range drawn(v) {
@@ -148,5 +164,36 @@ func TestC1_ActorBudget(t *testing.T) {
 	}
 	if hiddenCount(v, "budget") != 2 {
 		t.Errorf("hidden: %+v", v.Hidden)
+	}
+}
+
+// The manifest's externals: block reaches the view through the product
+// node's metadata, marshalled exactly as graph/manifest_product.go does.
+func TestC1_ManifestExternalsRoundTrip(t *testing.T) {
+	raw, err := json.Marshal(&manifest.ExternalsEntry{InternalSuffixes: []string{".internal"}, Vendors: []string{"vendor-x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := json.Marshal(map[string]any{"declared_by": "manifest", "externals_json": string(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", string(meta))
+	for _, x := range []string{"erp.acme.internal", "legacy.vendor-x.com"} {
+		f.node("external:external_system:d:"+x, "external", "external_system", x, "")
+		f.edge("service:service:d:a", "external:external_system:d:"+x, "CALLS_SERVICE")
+	}
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := c1Group(v, "external:outside-the-fleet"); g == nil || g.Note != "erp.acme.internal" {
+		t.Errorf("outside: %+v", g)
+	}
+	if g := c1Group(v, "external:vendor"); g == nil || g.Note != "legacy.vendor-x.com" {
+		t.Errorf("vendor: %+v", g)
 	}
 }
