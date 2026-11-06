@@ -19,11 +19,11 @@ level: c2 · domain: tom-and-jerry · 5 groups · 1 nodes · 1 arrows · 28 hidd
 - 13 package — dependency
 - 5 model — filter:layers
 - 4 enum — filter:layers
-- 2 actor — filter:layers: Player, Spectator
+- 2 actor — declared: Player, Spectator
 - 1 file — type:code.file: package
 - 1 topic — private: battle-queue
 - 1 service — empty: scoreboardapi
-- 1 product — filter:layers: tom-and-jerry-arena
+- 1 product — declared: tom-and-jerry-arena
 
 ---- mermaid ----
 flowchart TB
@@ -36,4 +36,4 @@ jerry_api_2["jerry-api<br/>3 endpoints · 4 components · 2 models"]
 spectators_api_2["spectators-api<br/>2 endpoints · 4 components · consumes 1"]
 tom_api_2["tom-api<br/>3 endpoints · 5 components · 2 models"]
 battle_results -->|"sub"| spectators_api_2
-%% hidden: 13 package (dependency), 5 model (filter:layers), 4 enum (filter:layers), 2 actor (filter:layers: Player, Spectator), 1 file (type:code.file: package), 1 topic (private: battle-queue), 1 service (empty: scoreboardapi), 1 product (filter:layers: tom-and-jerry-arena)
+%% hidden: 13 package (dependency), 5 model (filter:layers), 4 enum (filter:layers), 2 actor (declared: Player, Spectator), 1 file (type:code.file: package), 1 topic (private: battle-queue), 1 service (empty: scoreboardapi), 1 product (declared: tom-and-jerry-arena)

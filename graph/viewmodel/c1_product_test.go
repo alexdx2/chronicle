@@ -52,8 +52,13 @@ func TestC1_ProductBoxAndActors(t *testing.T) {
 			t.Errorf("drawn %s", n.Key)
 		}
 	}
-	if hiddenCount(v, "declared") < 2 {
-		t.Errorf("declared hidden: %+v", v.Hidden)
+	if hiddenCount(v, "declared") != 0 {
+		t.Errorf("drawn product/actor must not be listed as hidden: %+v", v.Hidden)
+	}
+	for _, n := range v.Nodes {
+		if n.Layer == "ui" && (n.Type == "product" || n.Type == "actor") {
+			t.Errorf("%s stays in View.Nodes", n.Key)
+		}
 	}
 }
 
@@ -141,7 +146,7 @@ func TestC1_ActorBudget(t *testing.T) {
 	if !found {
 		t.Errorf("notes: %v", v.Notes)
 	}
-	if hiddenCount(v, "budget") < 2 {
+	if hiddenCount(v, "budget") != 2 {
 		t.Errorf("hidden: %+v", v.Hidden)
 	}
 }

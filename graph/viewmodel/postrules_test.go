@@ -282,3 +282,36 @@ func TestEmptyLens_SaysWhatIsMissing(t *testing.T) {
 		}
 	}
 }
+
+func TestPostRules_DeclaredProductHiddenOffC1(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("code:controller:d:api/src/c", "code", "controller", "c", "api/src/c.ts")
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	f.nodeMeta("ui:actor:d:buyer", "ui", "actor", "Buyer", "", `{"declared_by":"manifest","product":"shop"}`)
+	for _, preset := range []string{"c2", "c3"} {
+		v, err := BuildPreset(f.st, preset, "d", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, n := range v.Nodes {
+			if n.Layer == "ui" {
+				found++
+				if n.RenderMode != "hidden" || n.SalienceReason != "declared" {
+					t.Errorf("%s: %s render=%s reason=%s", preset, n.Key, n.RenderMode, n.SalienceReason)
+				}
+			}
+		}
+		if found != 2 || hiddenCount(v, "declared") != 2 {
+			t.Errorf("%s: ui nodes=%d hidden=%+v", preset, found, v.Hidden)
+		}
+	}
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hiddenCount(v, "declared") != 0 {
+		t.Errorf("c1 hides by the declared rule: %+v", v.Hidden)
+	}
+}

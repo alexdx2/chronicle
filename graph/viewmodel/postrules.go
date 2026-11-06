@@ -18,6 +18,7 @@ const (
 	reasonUnowned    = "unowned"
 	reasonBudget     = "budget"
 	reasonDependency = "dependency"
+	reasonDeclared   = "declared"
 )
 
 // PresetBudget is the number of cards (free nodes, framed members and
@@ -174,4 +175,21 @@ func applyBudget(view *View, preset string, keep map[string]bool) {
 	view.Notes = append(view.Notes, fmt.Sprintf(
 		"readability budget: %d of %d cards hidden (budget %d); narrow the question (c3 of one service, deps/impact of a node)",
 		len(hidden), total, budget))
+}
+
+// applyDeclaredProductRule hides, on every preset but c1, the product and
+// actor nodes the manifest declared: they exist for the C1 (the box name and
+// the actor cards) and answer nothing at any other altitude. declared holds
+// their keys.
+func applyDeclaredProductRule(view *View, declared map[string]bool) {
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if !declared[n.Key] || n.RenderMode == string(salience.RenderHidden) && n.SalienceReason == reasonDeclared {
+			continue
+		}
+		hideNode(n, reasonDeclared)
+		hidden[n.Key] = true
+	}
+	stripEdgesTouching(view, hidden)
 }

@@ -32,7 +32,7 @@ level: flows · domain: tom-and-jerry · 0 groups · 13 nodes · 0 arrows · 73 
 - 4 module — filter:layers
 - 4 enum — filter:layers
 - 2 topic — filter:layers: battle-queue, battle-results
-- 2 actor — filter:layers: Player, Spectator
+- 2 actor — declared: Player, Spectator
 - 1 file — filter:layers: package
 - 1 broker — filter:layers: kafka
-- 1 product — filter:layers: tom-and-jerry-arena
+- 1 product — declared: tom-and-jerry-arena

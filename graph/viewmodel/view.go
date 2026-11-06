@@ -993,6 +993,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	filteredIDs := make(map[int64]string) // node id → reason
 	for id := range inView {
 		n := nodeByID[id]
+		if spec.Layout.Preset != "c1" && isDeclaredProductNode(n) {
+			continue // stays a VNode so applyDeclaredProductRule can say "declared"
+		}
 		if bypassTypes[n.NodeType] || bypassLayers[n.Layer] {
 			removedBypass[id] = true
 			delete(inView, id)
@@ -2548,7 +2551,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 		}
 		sort.Slice(in.Nodes, func(i, j int) bool { return in.Nodes[i].NodeKey < in.Nodes[j].NodeKey })
-		filteredOut = append(filteredOut, applyC1Product(view, in)...)
+		applyC1Product(view, in)
 	}
 
 	// Isolated infrastructure: declared infra nobody touches in THIS view
@@ -2705,6 +2708,15 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				keepKeys[n.NodeKey] = true
 			}
 		}
+	}
+	if spec.Layout.Preset != "c1" {
+		declared := map[string]bool{}
+		for _, n := range nodeByID {
+			if isDeclaredProductNode(n) {
+				declared[n.NodeKey] = true
+			}
+		}
+		applyDeclaredProductRule(view, declared)
 	}
 	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
 		applyUnownedCodeRule(view, keepKeys)

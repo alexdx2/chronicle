@@ -1,5 +1,5 @@
 # C1 — tom-and-jerry
-level: c1 · domain: tom-and-jerry · 3 groups · 1 nodes · 3 arrows · 3 hidden
+level: c1 · domain: tom-and-jerry · 3 groups · 1 nodes · 3 arrows · 0 hidden
 
 ## tom-and-jerry-arena (product) — 5 services · 13 endpoints
 
@@ -15,10 +15,6 @@ level: c1 · domain: tom-and-jerry · 3 groups · 1 nodes · 3 arrows · 3 hidde
 - Player → tom-and-jerry-arena: uses — synthesized
 - Spectator → tom-and-jerry-arena: uses — synthesized
 
-## Hidden
-- 2 actor — declared: Player, Spectator
-- 1 product — declared: tom-and-jerry-arena
-
 ---- mermaid ----
 flowchart TB
 %% C1 — tom-and-jerry
@@ -29,4 +25,3 @@ kafka{{"kafka"}}
 tom_and_jerry_arena -.->|"events"| kafka
 player -.->|"uses"| tom_and_jerry_arena
 spectator -.->|"uses"| tom_and_jerry_arena
-%% hidden: 2 actor (declared: Player, Spectator), 1 product (declared: tom-and-jerry-arena)

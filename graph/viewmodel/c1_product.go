@@ -95,12 +95,11 @@ func productExternals(product *store.NodeRow) (vendors, suffixes []string) {
 // after the product, one card per actor, and external systems folded into
 // class cards. Product and actor nodes themselves are never cards.
 //
-// An actor's card is a group keyed by the actor node's own key, so its node
-// cannot stay in View.Nodes as a hidden entry: renderers drop every arrow
-// that touches a hidden node key, and that would drop the actor's arrow.
-// Such actors leave View.Nodes and come back as the returned summary
-// entries (reason "declared"), which the caller adds to View.Hidden.
-func applyC1Product(view *View, in c1Input) []HiddenEntry {
+// The product and every actor that is drawn are represented by a group, so
+// their nodes leave View.Nodes (an actor's group even shares its node's key,
+// and renderers drop arrows that touch a hidden node key). Only actors past
+// the budget stay as hidden nodes, reason "budget".
+func applyC1Product(view *View, in c1Input) {
 	var box *VGroup
 	for i := range view.Groups {
 		if view.Groups[i].Key == in.Domain {
@@ -108,7 +107,7 @@ func applyC1Product(view *View, in c1Input) []HiddenEntry {
 		}
 	}
 	if box == nil {
-		return nil
+		return
 	}
 	vnode := map[string]*VNode{}
 	for i := range view.Nodes {
@@ -137,23 +136,17 @@ func applyC1Product(view *View, in c1Input) []HiddenEntry {
 	sort.Slice(actors, func(i, j int) bool { return actors[i].NodeKey < actors[j].NodeKey })
 
 	// ---- product box and actors ----
-	for _, n := range in.Nodes {
-		if isProductNode(n) {
-			hide(n.NodeKey, "declared")
-		}
-	}
+	cardKeys := map[string]bool{} // nodes represented by a group: dropped from View.Nodes
 	if product != nil {
+		cardKeys[product.NodeKey] = true
 		box.Name, box.Kind = product.Name, GroupKindProduct
 	}
-	var shownActors []string // names of actors drawn as cards
-	cardKeys := map[string]bool{}
 	var actorEdges []VEdge // added after stripEdgesTouching: the hidden node is not the card
 	for i, a := range actors {
 		if i >= maxC1Actors {
 			hide(a.NodeKey, reasonBudget)
 			continue
 		}
-		shownActors = append(shownActors, a.Name)
 		cardKeys[a.NodeKey] = true
 		screens := 0
 		for _, n := range in.Nodes {
@@ -296,12 +289,6 @@ func applyC1Product(view *View, in c1Input) []HiddenEntry {
 		}
 	}
 	sort.Slice(view.Groups, func(i, j int) bool { return view.Groups[i].Key < view.Groups[j].Key })
-
-	if len(shownActors) == 0 {
-		return nil
-	}
-	sort.Strings(shownActors)
-	return []HiddenEntry{{Layer: "ui", Type: "actor", Reason: "declared", Count: len(shownActors), Names: hiddenEntryNames(len(shownActors), shownActors)}}
 }
 
 // actorMatches reports whether a screen's actor/role value names the actor:
@@ -311,4 +298,10 @@ func actorMatches(a *store.NodeRow, v string) bool {
 		return true
 	}
 	return v == a.NodeKey[strings.LastIndex(a.NodeKey, ":")+1:]
+}
+
+// isDeclaredProductNode reports a product or actor node the manifest wrote
+// (as opposed to a surface-imported one, which keeps its registry policy).
+func isDeclaredProductNode(n *store.NodeRow) bool {
+	return n != nil && (isProductNode(n) || isActorNode(n)) && metaString(n.Metadata, "declared_by") == "manifest"
 }
