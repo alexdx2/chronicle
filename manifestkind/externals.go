@@ -29,7 +29,7 @@ const (
 // ExternalOpts carries what the caller knows beyond the builtin rules.
 type ExternalOpts struct {
 	Vendors          []string        // extra vendor tokens (lower-case)
-	InternalSuffixes []string        // ".scania.com", ".internal"
+	InternalSuffixes []string        // ".corp.example", ".internal"
 	LocalNames       map[string]bool // class/file base names of the same repo (lower-case)
 }
 

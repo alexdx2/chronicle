@@ -99,8 +99,10 @@ chronicle view render --preset c1                       # product box, actors (m
 
 `--preset c1` on a project whose manifest declares `product:` / `actors:` draws the product
 box, the actors and one card per external class (vendor, outside the fleet, unresolved, noise);
-an external system folded into a class is listed under Hidden as `classified`. On the
-tom-and-jerry fixture (text format):
+an external system folded into a class is listed under Hidden as `classified`. The example
+below is rendered from the committed tom-and-jerry fixture DB, which declares no product, so
+it shows the plain domain box; a fresh scan of the fixture shows the product box with its
+actors (text format):
 
 ```
 # C1 — tom-and-jerry
