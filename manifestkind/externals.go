@@ -50,7 +50,7 @@ var publicTLDs = map[string]bool{
 
 var (
 	identifierRe  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
-	innerUpperRe  = regexp.MustCompile(`[a-z0-9][A-Z]|[A-Z][A-Z]`)
+	innerUpperRe  = regexp.MustCompile(`[a-z][A-Z]`)
 	configVarRe   = regexp.MustCompile(`(?i)^[a-z][a-z0-9_]*(url|uri|host|endpoint)$`)
 	serviceLikeRe = regexp.MustCompile(`^[a-z0-9]+([-.][a-z0-9]+)*$`)
 	labelSplitter = func(r rune) bool { return r == '.' || r == '-' }

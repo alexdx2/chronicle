@@ -15,6 +15,8 @@ func TestClassifyExternal_Order(t *testing.T) {
 		{"apiUrl", ExternalOpts{}, ExternalNoise},
 		{"NotifyClient", ExternalOpts{}, ExternalNoise},
 		{"PRICING_URL", ExternalOpts{}, ExternalNoise},
+		{"SAP", ExternalOpts{}, ExternalVendor},
+		{"ERP", ExternalOpts{}, ExternalOutside},
 		{"api.stripe.com", ExternalOpts{}, ExternalVendor},
 		{"https://login.salesforce.com/services", ExternalOpts{}, ExternalVendor},
 		{"erp.acme.internal", ExternalOpts{InternalSuffixes: []string{".internal"}}, ExternalOutside},
