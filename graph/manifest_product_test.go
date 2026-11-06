@@ -156,3 +156,66 @@ func TestEnsureManifestProduct_KeepsOtherWritersMetadata(t *testing.T) {
 		t.Errorf("metadata = %v", md)
 	}
 }
+
+func TestEnsureManifestProduct_DroppedDeclarationsDoNotLinger(t *testing.T) {
+	g := setupGraphDefaults(t)
+	rev := makeRevision(t, g)
+	pkey := ProductNodeKey("web", "sales-portal")
+	if _, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: pkey, Layer: "ui", NodeType: "product", DomainKey: "web",
+		Name: "x", Status: "active", Metadata: `{"address":"sales-portal","kind":"product","product":"sales-portal"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m := productManifest()
+	m.Externals = &manifest.ExternalsEntry{Vendors: []string{"stripe.com"}}
+	if _, err := g.EnsureManifestProduct("web", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	m.Externals = nil
+	m.Actors[0].Description = ""
+	if _, err := g.EnsureManifestProduct("web", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	prod, _ := g.store.GetNodeByKey(pkey)
+	md := nodeMeta(t, prod)
+	if _, ok := md["externals_json"]; ok {
+		t.Errorf("stale externals_json: %v", md)
+	}
+	if md["address"] != "sales-portal" || md["kind"] != "product" {
+		t.Errorf("surface keys lost: %v", md)
+	}
+	dealer, _ := g.store.GetNodeByKey(ActorNodeKey("web", "dealer"))
+	if _, ok := nodeMeta(t, dealer)["description"]; ok {
+		t.Errorf("stale description: %v", dealer.Metadata)
+	}
+}
+
+func TestEnsureManifestProduct_RedeclaredActorComesBackClean(t *testing.T) {
+	g := setupGraphDefaults(t)
+	rev := makeRevision(t, g)
+	akey := ActorNodeKey("web", "dealer")
+	if _, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: akey, Layer: "ui", NodeType: "actor", DomainKey: "web",
+		Name: "Dealer", Status: "active", Metadata: `{"declared_by":"manifest","product":"sales-portal"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.store.DeleteNode(akey); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := g.store.GetNodeByKey(akey)
+	if err := g.store.UpdateNodeMetadata(old.NodeID, `{"declared_by":"manifest","product":"sales-portal","removed_in_revision":3}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.EnsureManifestProduct("web", rev, productManifest()); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := g.store.GetNodeByKey(akey)
+	if a.Status != "active" {
+		t.Errorf("status = %q, want active", a.Status)
+	}
+	if _, ok := nodeMeta(t, a)["removed_in_revision"]; ok {
+		t.Errorf("tombstone lingers: %s", a.Metadata)
+	}
+}

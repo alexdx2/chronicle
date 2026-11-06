@@ -2,10 +2,10 @@ package surface
 
 import (
 	"encoding/json"
-	"github.com/alexdx2/chronicle-core/manifest"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
 )
 
