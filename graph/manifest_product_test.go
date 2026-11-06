@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/manifest"
@@ -217,5 +218,93 @@ func TestEnsureManifestProduct_RedeclaredActorComesBackClean(t *testing.T) {
 	}
 	if _, ok := nodeMeta(t, a)["removed_in_revision"]; ok {
 		t.Errorf("tombstone lingers: %s", a.Metadata)
+	}
+}
+
+// nextRevision makes a further revision (makeRevision's sha is fixed).
+var revSeq int
+
+func nextRevision(t *testing.T, g *Graph) int64 {
+	t.Helper()
+	revSeq++
+	id, err := g.store.CreateRevision("test-domain", "", fmt.Sprintf("rev%d", revSeq), "full_scan", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestEnsureManifestProduct_RemovedActorIsTombstoned(t *testing.T) {
+	g := setupGraphDefaults(t)
+	m := productManifest()
+	rev := makeRevision(t, g)
+	if _, err := g.EnsureManifestProduct("web", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	m.Actors = m.Actors[:1] // dealer stays, sales-rep goes
+	rev2 := nextRevision(t, g)
+	if _, err := g.EnsureManifestProduct("web", rev2, m); err != nil {
+		t.Fatal(err)
+	}
+	gone, _ := g.store.GetNodeByKey(ActorNodeKey("web", "sales-rep"))
+	if gone == nil || gone.Status == "active" {
+		t.Fatalf("dropped actor still active: %+v", gone)
+	}
+	if got := nodeMeta(t, gone)["removed_in_revision"]; got == nil || int64(got.(float64)) != rev2 {
+		t.Errorf("removed_in_revision = %v, want %d", got, rev2)
+	}
+	kept, _ := g.store.GetNodeByKey(ActorNodeKey("web", "dealer"))
+	if kept == nil || kept.Status != "active" {
+		t.Errorf("declared actor = %+v", kept)
+	}
+}
+
+func TestEnsureManifestProduct_DroppedProductTombstonesAll(t *testing.T) {
+	g := setupGraphDefaults(t)
+	m := productManifest()
+	if _, err := g.EnsureManifestProduct("web", makeRevision(t, g), m); err != nil {
+		t.Fatal(err)
+	}
+	m.Product, m.Actors = "", nil
+	rev2 := nextRevision(t, g)
+	n, err := g.EnsureManifestProduct("web", rev2, m)
+	if err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	for _, key := range []string{ProductNodeKey("web", "sales-portal"), ActorNodeKey("web", "dealer"), ActorNodeKey("web", "sales-rep")} {
+		row, _ := g.store.GetNodeByKey(key)
+		if row == nil || row.Status == "active" || nodeMeta(t, row)["removed_in_revision"] == nil {
+			t.Errorf("%s not tombstoned: %+v", key, row)
+		}
+	}
+}
+
+func TestEnsureManifestProduct_SurfaceOwnedProductSurvivesDrop(t *testing.T) {
+	g := setupGraphDefaults(t)
+	m := productManifest()
+	m.Externals = &manifest.ExternalsEntry{Vendors: []string{"stripe.com"}}
+	rev := nextRevision(t, g)
+	if _, err := g.EnsureManifestProduct("web", rev, m); err != nil {
+		t.Fatal(err)
+	}
+	key := ProductNodeKey("web", "sales-portal")
+	row, _ := g.store.GetNodeByKey(key)
+	md := nodeMeta(t, row)
+	md["kind"], md["address"] = "product", "portal.example"
+	raw, _ := json.Marshal(md)
+	if err := g.store.UpdateNodeMetadata(row.NodeID, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	m.Product, m.Actors, m.Externals = "", nil, nil
+	if _, err := g.EnsureManifestProduct("web", nextRevision(t, g), m); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = g.store.GetNodeByKey(key)
+	md = nodeMeta(t, row)
+	if row.Status != "active" || md["address"] != "portal.example" || md["kind"] != "product" {
+		t.Errorf("surface-owned product = %s %v", row.Status, md)
+	}
+	if md["declared_by"] != nil || md["externals_json"] != nil || md["removed_in_revision"] != nil {
+		t.Errorf("manifest keys linger: %v", md)
 	}
 }
