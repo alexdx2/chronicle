@@ -251,6 +251,11 @@ function adaptView(view, baseLookup) {
     // keys all of that off this one flag, same as a foreign VNode below.
     const isForeignDomainCard = isDomainBox && g.note === 'other domain';
     const stats = g.stats || {};
+    // Column placement (C1 altitude view): actors left, the system box and
+    // its siblings centre, external/infra classes right. Other kinds carry no
+    // _column, so views without these groups keep the dagre layout.
+    const column = ({ actor: 'left', product: 'center', domain: 'center', unassigned: 'center',
+      'external-class': 'right', 'infra-class': 'right' })[g.kind] || '';
     nodes.push({
       node_id: g.key,
       node_key: g.key,
@@ -279,8 +284,15 @@ function adaptView(view, baseLookup) {
       // no C2 of the other domain to drill into).
       _drill: isOwnSystemBox,
       _foreign: isForeignDomainCard,
+      _column: column || undefined,
+      // A product box with services expands on C2 ("+" instead of "→").
+      _expandable: g.kind === 'product' && stats.services > 0 && preset === 'c2',
+      _unassigned: g.kind === 'unassigned',
+      _note: g.note || '',
     });
   });
+  // A view with columns places every card: free nodes (infra on C1) go centre.
+  const hasColumns = nodes.some(n => n._column);
 
   vnodes.forEach(n => {
     nodes.push({
@@ -318,6 +330,7 @@ function adaptView(view, baseLookup) {
       _salienceReason: n.salience_reason || '',
       // Federation: which repo the node was scanned from (tag on the card).
       _repo: n.repo || '',
+      _column: hasColumns ? 'center' : undefined,
       // Provenance (from the graph row + evidence digest): the card can
       // say how sure it is and where its proof lives.
       confidence: n.confidence,

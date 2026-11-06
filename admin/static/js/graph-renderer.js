@@ -169,6 +169,9 @@ export class GraphRenderer {
     let simNodes = [], simNodeMap = {}, simEdges = [];
     const dagreEdgePoints = {};
     let gDag;
+    // Column views (C1: actors | system | classes) lay out per column.
+    const useColumns = nodes.some(n => n._column);
+    let colLayout = null;
 
     if (typeof dagre !== 'undefined') {
       gDag = new dagre.graphlib.Graph({ compound: useCompound });
@@ -212,10 +215,11 @@ export class GraphRenderer {
         }
       });
 
-      dagre.layout(gDag);
+      if (useColumns) colLayout = this._layoutColumns(nodes, edges);
+      else dagre.layout(gDag);
 
       nodes.forEach(n => {
-        const pos = gDag.node(n.node_id);
+        const pos = colLayout ? colLayout.pos[n.node_id] : gDag.node(n.node_id);
         if (!pos) return;
         let x, y;
         if (isStrict) {
@@ -232,7 +236,8 @@ export class GraphRenderer {
       });
 
       // Always capture dagre edge routes (strict uses fresh layout; free/cached reuse positions).
-      gDag.edges().forEach(e => {
+      if (colLayout) Object.assign(dagreEdgePoints, colLayout.points);
+      else gDag.edges().forEach(e => {
         const ed = gDag.edge(e);
         if (ed && ed.points) dagreEdgePoints[e.v + '->' + e.w] = ed.points;
       });
@@ -512,7 +517,7 @@ export class GraphRenderer {
       // Primary salience gets a heavier border; collapsed/badge/foreign
       // nodes get a dashed border to read as "folded / secondary / external".
       .attr('stroke-width', d => (marks.manual && marks.manual.has(d.id)) ? 2.5 : (d._tier === 'primary' ? 2 : 1.2))
-      .attr('stroke-dasharray', d => (d.status === 'stale' || d._renderMode === 'collapsed_group' || d._renderMode === 'badge' || d._foreign) ? '4,2' : null)
+      .attr('stroke-dasharray', d => (d.status === 'stale' || d._renderMode === 'collapsed_group' || d._renderMode === 'badge' || d._foreign || d._unassigned) ? '4,2' : null)
       .style('stroke', d => { const k = strongestMark(d._marks); return k ? MARK_COLORS[k] : null; })
       .style('stroke-width', d => strongestMark(d._marks) ? '3px' : null);
 
@@ -571,14 +576,14 @@ export class GraphRenderer {
 
     // Drill affordance (e.g. the C1 system box): small "→ drill" link in the
     // bottom-right corner; click = callbacks.onDrill (same as dblclick).
-    nodeG.filter(d => !!d._drill).append('text')
+    nodeG.filter(d => !!d._drill || !!d._expandable).append('text')
       .attr('class', 'node-drill')
       .attr('text-anchor', 'end')
       .attr('x', nw / 2 - 5).attr('y', -nh / 2 + 11)
       .attr('fill', d => self.layerColor(d.layer))
       .attr('font-size', 9).attr('font-weight', 600)
       .style('cursor', 'pointer')
-      .text('→ drill')
+      .text(d => d._expandable ? '+' : '→ drill')
       .on('click', (event, d) => {
         event.stopPropagation();
         if (callbacks.onDrill) callbacks.onDrill(d);
@@ -754,6 +759,65 @@ export class GraphRenderer {
     el.insertBefore(box, el.querySelector('.nht-hint'));
   }
 
+  // Column layout (C1): dagre per column (TB), columns left -> centre ->
+  // right with a 140 px gap, each centred vertically on the tallest one.
+  // Cross-column edges are straight lines from card border to card border;
+  // same-column edges take dagre's own route.
+  _layoutColumns(nodes, edges) {
+    const GAP = 140, order = ['left', 'center', 'right'];
+    const W = LAYOUT.nodeWidth, H = LAYOUT.nodeHeight;
+    const colOf = {};
+    nodes.forEach(n => { colOf[n.node_id] = n._column || 'center'; });
+    const pos = {}, points = {}, boxes = {};
+    order.forEach(c => {
+      const ids = nodes.filter(n => colOf[n.node_id] === c).map(n => n.node_id);
+      if (!ids.length) return;
+      const g = new dagre.graphlib.Graph();
+      g.setGraph({ rankdir: 'TB', ranksep: LAYOUT.rankSep, nodesep: LAYOUT.nodeSep,
+        edgesep: LAYOUT.edgeSep, marginx: 0, marginy: 0 });
+      g.setDefaultEdgeLabel(() => ({}));
+      ids.forEach(id => g.setNode(id, { width: W, height: H }));
+      edges.forEach(e => {
+        if (colOf[e.from_node_id] === c && colOf[e.to_node_id] === c
+          && e.from_node_id !== e.to_node_id) g.setEdge(e.from_node_id, e.to_node_id);
+      });
+      // A column is a stack: chain consecutive cards (layout-only, never
+      // drawn) so unconnected cards sit one under another, not in one rank.
+      for (let i = 0; i + 1 < ids.length; i++) {
+        if (!g.hasEdge(ids[i], ids[i + 1]) && !g.hasEdge(ids[i + 1], ids[i])) g.setEdge(ids[i], ids[i + 1]);
+      }
+      dagre.layout(g);
+      const gr = g.graph();
+      boxes[c] = { w: gr.width || W, h: gr.height || H, g, ids };
+    });
+    const tallest = Math.max(...Object.values(boxes).map(b => b.h));
+    let x0 = LAYOUT.marginX;
+    order.forEach(c => {
+      const b = boxes[c];
+      if (!b) return;
+      const dy = LAYOUT.marginY + (tallest - b.h) / 2;
+      b.ids.forEach(id => { const p = b.g.node(id); pos[id] = { x: x0 + p.x, y: dy + p.y }; });
+      b.g.edges().forEach(e => {
+        const ed = b.g.edge(e);
+        if (ed && ed.points) points[e.v + '->' + e.w] = ed.points.map(p => ({ x: x0 + p.x, y: dy + p.y }));
+      });
+      x0 += b.w + GAP;
+    });
+    // Border point of a W x H card centred at c, towards point t.
+    const border = (c, t) => {
+      const dx = t.x - c.x, dy = t.y - c.y;
+      if (!dx && !dy) return { x: c.x, y: c.y };
+      const s = Math.min(dx ? (W / 2) / Math.abs(dx) : Infinity, dy ? (H / 2) / Math.abs(dy) : Infinity);
+      return { x: c.x + dx * s, y: c.y + dy * s };
+    };
+    edges.forEach(e => {
+      const a = pos[e.from_node_id], b = pos[e.to_node_id];
+      if (!a || !b || colOf[e.from_node_id] === colOf[e.to_node_id]) return;
+      points[e.from_node_id + '->' + e.to_node_id] = [border(a, b), border(b, a)];
+    });
+    return { pos, points };
+  }
+
   _showTooltip(event, d) {
     const el = this._tooltipEl();
     const esc = t => String(t || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -763,6 +827,7 @@ export class GraphRenderer {
       (d.file_path ? '<div class="nht-type" style="font-family:var(--font-mono)">' + esc(d.file_path) + '</div>' : '') +
       (d._renderMode && d._renderMode !== 'box' ? '<div class="nht-type">' + esc(d._renderMode) + (d._salienceReason ? ' · ' + esc(d._salienceReason) : '') + '</div>' : '') +
       (d._vgroup && d._statsFull ? '<div class="nht-type">' + esc(d._statsFull) + '</div>' : '') +
+      (d._vgroup && d._note ? '<div class="nht-type">' + esc(d._note) + '</div>' : '') +
       (d._pillsFull ? '<div class="nht-type">exposes ' + esc(d._pillsFull) + '</div>' : '') +
       (d._boundary ? '<div class="nht-type">outside this scope</div>' : '') +
       (typeof d.confidence === 'number' && !d._vgroup ? nodeSignalLine(d, esc) : '') +
