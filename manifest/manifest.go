@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/validate"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,12 +42,27 @@ type DomainEntry struct {
 	Description string     `yaml:"description,omitempty"`
 	Owner       string     `yaml:"owner,omitempty"`
 	Scan        ScanConfig `yaml:"scan,omitempty"`
+	// Product overrides the repo-level Manifest.Product for this domain.
+	Product string `yaml:"product,omitempty"`
+}
+
+// ActorEntry declares a human or system actor that uses the product.
+type ActorEntry struct {
+	Key         string `yaml:"key"`
+	Name        string `yaml:"name"`
+	Description string `yaml:"description,omitempty"`
+}
+
+// ExternalsEntry tunes which external dependencies are drawn as vendors.
+type ExternalsEntry struct {
+	Vendors          []string `yaml:"vendors,omitempty"`
+	InternalSuffixes []string `yaml:"internal_suffixes,omitempty"`
 }
 
 type InfraEntry struct {
 	Name        string `yaml:"name"`
-	Type        string `yaml:"type"`                  // broker, cache, database, queue
-	Address     string `yaml:"address,omitempty"`      // host:port or connection string
+	Type        string `yaml:"type"`              // broker, cache, database, queue
+	Address     string `yaml:"address,omitempty"` // host:port or connection string
 	Description string `yaml:"description,omitempty"`
 }
 
@@ -116,12 +132,31 @@ type Publishers struct {
 }
 
 type Manifest struct {
-	Domains          []DomainEntry  `yaml:"-"` // custom unmarshal: supports both list and map formats
-	Tech             []string       `yaml:"tech,omitempty"`
-	Infrastructure   []InfraEntry   `yaml:"infrastructure,omitempty"`
-	Services         []ServiceEntry `yaml:"services,omitempty"`
-	InstructionPacks []string       `yaml:"instruction_packs,omitempty"`
-	Publishers       *Publishers    `yaml:"publishers,omitempty"`
+	Domains          []DomainEntry   `yaml:"-"` // custom unmarshal: supports both list and map formats
+	Tech             []string        `yaml:"tech,omitempty"`
+	Infrastructure   []InfraEntry    `yaml:"infrastructure,omitempty"`
+	Services         []ServiceEntry  `yaml:"services,omitempty"`
+	InstructionPacks []string        `yaml:"instruction_packs,omitempty"`
+	Publishers       *Publishers     `yaml:"publishers,omitempty"`
+	Product          string          `yaml:"product,omitempty"`
+	Actors           []ActorEntry    `yaml:"actors,omitempty"`
+	Externals        *ExternalsEntry `yaml:"externals,omitempty"`
+}
+
+// NormalizeProductKey folds a product key the same way domain keys are folded.
+func NormalizeProductKey(s string) string {
+	return validate.NormalizeName(strings.TrimSpace(s))
+}
+
+// ProductOf returns the normalized product of a domain: the domain's own
+// override, else the repo-level product; "" when neither is declared.
+func (m *Manifest) ProductOf(domainKey string) string {
+	for _, d := range m.Domains {
+		if d.Key == domainKey && d.Product != "" {
+			return NormalizeProductKey(d.Product)
+		}
+	}
+	return NormalizeProductKey(m.Product)
 }
 
 // UnmarshalYAML handles two domain formats:
@@ -130,12 +165,15 @@ type Manifest struct {
 func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 	// Decode into raw struct with domains as raw node
 	var raw struct {
-		Domains          yaml.Node      `yaml:"domains"`
-		Tech             []string       `yaml:"tech,omitempty"`
-		Infrastructure   []InfraEntry   `yaml:"infrastructure,omitempty"`
-		Services         []ServiceEntry `yaml:"services,omitempty"`
-		InstructionPacks []string       `yaml:"instruction_packs,omitempty"`
-		Publishers       *Publishers    `yaml:"publishers,omitempty"`
+		Domains          yaml.Node       `yaml:"domains"`
+		Tech             []string        `yaml:"tech,omitempty"`
+		Infrastructure   []InfraEntry    `yaml:"infrastructure,omitempty"`
+		Services         []ServiceEntry  `yaml:"services,omitempty"`
+		InstructionPacks []string        `yaml:"instruction_packs,omitempty"`
+		Publishers       *Publishers     `yaml:"publishers,omitempty"`
+		Product          string          `yaml:"product,omitempty"`
+		Actors           []ActorEntry    `yaml:"actors,omitempty"`
+		Externals        *ExternalsEntry `yaml:"externals,omitempty"`
 	}
 	if err := value.Decode(&raw); err != nil {
 		return err
@@ -146,6 +184,9 @@ func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 	m.Services = raw.Services
 	m.InstructionPacks = raw.InstructionPacks
 	m.Publishers = raw.Publishers
+	m.Product = raw.Product
+	m.Actors = raw.Actors
+	m.Externals = raw.Externals
 
 	if raw.Domains.Kind == 0 {
 		return nil // no domains field
@@ -173,6 +214,7 @@ func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 			Owner            string       `yaml:"owner,omitempty"`
 			Tech             []string     `yaml:"tech,omitempty"`
 			Scan             ScanConfig   `yaml:"scan,omitempty"`
+			Product          string       `yaml:"product,omitempty"`
 			Infrastructure   []InfraEntry `yaml:"infrastructure,omitempty"`
 			InstructionPacks []string     `yaml:"instruction_packs,omitempty"`
 		}
@@ -191,6 +233,7 @@ func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 				Description: dv.Description,
 				Owner:       dv.Owner,
 				Scan:        dv.Scan,
+				Product:     dv.Product,
 			}
 			// Promote domain-level tech/infra/packs to manifest level if not set
 			if len(dv.Tech) > 0 && len(m.Tech) == 0 {
