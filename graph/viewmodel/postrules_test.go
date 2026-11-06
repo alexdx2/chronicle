@@ -315,3 +315,56 @@ func TestPostRules_DeclaredProductHiddenOffC1(t *testing.T) {
 		t.Errorf("c1 hides by the declared rule: %+v", v.Hidden)
 	}
 }
+
+func TestPostRules_SurfaceProductStaysOnC2(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "",
+		`{"declared_by":"manifest","kind":"product","address":"shop.example"}`)
+	v, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hiddenCount(v, "declared") != 0 {
+		t.Errorf("shared surface+manifest product hidden by the declared rule: %+v", v.Hidden)
+	}
+	for _, n := range v.Nodes {
+		if n.Key == "ui:product:d:shop" && n.SalienceReason == "declared" {
+			t.Errorf("node reason = declared")
+		}
+	}
+
+	g := newPRFixture(t)
+	g.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	g.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	v, err = BuildPreset(g.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hiddenCount(v, "declared") != 1 {
+		t.Errorf("declared-only product not hidden: %+v", v.Hidden)
+	}
+}
+
+func TestPostRules_DeclaredRuleKeepsSubjects(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.nodeMeta("ui:actor:d:buyer", "ui", "actor", "Buyer", "", `{"declared_by":"manifest","product":"shop"}`)
+	f.edge("service:service:d:api", "ui:actor:d:buyer", "DEPENDS_ON")
+	v, err := BuildPreset(f.st, "impact", "d", "ui:actor:d:buyer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, n := range v.Nodes {
+		if n.Key == "ui:actor:d:buyer" {
+			found = true
+			if n.RenderMode == "hidden" {
+				t.Errorf("impact subject hidden: reason=%s", n.SalienceReason)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("subject not in view: %+v", v.Nodes)
+	}
+}

@@ -180,12 +180,13 @@ func applyBudget(view *View, preset string, keep map[string]bool) {
 // applyDeclaredProductRule hides, on every preset but c1, the product and
 // actor nodes the manifest declared: they exist for the C1 (the box name and
 // the actor cards) and answer nothing at any other altitude. declared holds
-// their keys.
-func applyDeclaredProductRule(view *View, declared map[string]bool) {
+// their keys. keep names what the reader asked for (pinned, focus, path and
+// impact subjects), which stays drawn.
+func applyDeclaredProductRule(view *View, declared, keep map[string]bool) {
 	hidden := map[string]bool{}
 	for i := range view.Nodes {
 		n := &view.Nodes[i]
-		if !declared[n.Key] || n.RenderMode == string(salience.RenderHidden) && n.SalienceReason == reasonDeclared {
+		if !declared[n.Key] || keep[n.Key] || n.RenderMode == string(salience.RenderHidden) && n.SalienceReason == reasonDeclared {
 			continue
 		}
 		hideNode(n, reasonDeclared)

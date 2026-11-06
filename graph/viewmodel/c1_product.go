@@ -302,7 +302,24 @@ func applyC1Product(view *View, in c1Input) {
 			view.Edges = append(view.Edges, *ve)
 		}
 	}
-	sort.Slice(view.Groups, func(i, j int) bool { return view.Groups[i].Key < view.Groups[j].Key })
+	// System box first, then actors, then external classes; by key within a band.
+	band := func(g VGroup) int {
+		switch {
+		case g.Key == in.Domain:
+			return 0
+		case g.Kind == GroupKindActor:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(view.Groups, func(i, j int) bool {
+		bi, bj := band(view.Groups[i]), band(view.Groups[j])
+		if bi != bj {
+			return bi < bj
+		}
+		return view.Groups[i].Key < view.Groups[j].Key
+	})
 }
 
 // actorMatches reports whether a screen's actor/role value names the actor:
@@ -316,6 +333,18 @@ func actorMatches(a *store.NodeRow, v string) bool {
 
 // isDeclaredProductNode reports a product or actor node the manifest wrote
 // (as opposed to a surface-imported one, which keeps its registry policy).
+// A product node the surface importer also owns (it carries an address or a
+// kind) is shared, not declared-only: it stays visible under its registry
+// policy.
 func isDeclaredProductNode(n *store.NodeRow) bool {
-	return n != nil && (isProductNode(n) || isActorNode(n)) && metaString(n.Metadata, "declared_by") == "manifest"
+	if n == nil || !(isProductNode(n) || isActorNode(n)) || metaString(n.Metadata, "declared_by") != "manifest" {
+		return false
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(n.Metadata), &m) != nil {
+		return false
+	}
+	_, hasAddr := m["address"]
+	_, hasKind := m["kind"]
+	return !hasAddr && !hasKind
 }

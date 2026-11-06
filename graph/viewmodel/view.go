@@ -88,7 +88,6 @@ type HiddenEntry struct {
 	Names []string `json:"names,omitempty"`
 }
 
-// VGroup is a grouping frame (service, module, layer or domain).
 // Group kinds the product-model C1 adds to "domain"/"service"/"unknown".
 const (
 	GroupKindProduct       = "product"
@@ -98,6 +97,7 @@ const (
 	GroupKindUnassigned    = "unassigned"
 )
 
+// VGroup is a grouping frame (service, module, layer or domain).
 type VGroup struct {
 	Key   string         `json:"key"`
 	Name  string         `json:"name"`
@@ -2716,7 +2716,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				declared[n.NodeKey] = true
 			}
 		}
-		applyDeclaredProductRule(view, declared)
+		applyDeclaredProductRule(view, declared, keepKeys)
 	}
 	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
 		applyUnownedCodeRule(view, keepKeys)
