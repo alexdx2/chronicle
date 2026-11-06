@@ -284,6 +284,9 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 		if err := r.g.EnsureManifestInfra(d.Key, sr.RevisionID, r.m); err != nil {
 			r.addExtra("manifest infrastructure: " + err.Error())
 		}
+		if _, err := r.g.EnsureManifestProduct(d.Key, sr.RevisionID, r.m); err != nil {
+			r.addExtra("manifest product: " + err.Error())
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

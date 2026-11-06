@@ -425,7 +425,7 @@ func TestUILayerRegistered(t *testing.T) {
 	if !r.IsValidLayer("ui") {
 		t.Fatal("ui layer missing")
 	}
-	for _, nt := range []string{"product", "screen", "panel", "control"} {
+	for _, nt := range []string{"product", "actor", "screen", "panel", "control"} {
 		if !r.IsValidNodeType("ui", nt) {
 			t.Fatalf("ui.%s missing", nt)
 		}

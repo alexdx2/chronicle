@@ -283,6 +283,9 @@ func (g *Graph) DiscoverFilesOpts(rootDir, domainKey string, revisionID int64, m
 			if err := g2.EnsureManifestInfra(domainKey, revisionID, m); err != nil {
 				return err
 			}
+			if _, err := g2.EnsureManifestProduct(domainKey, revisionID, m); err != nil {
+				return err
+			}
 
 			// Create service nodes from manifest — ONLY explicitly declared ones.
 			// Inferred services (from include-glob path segments) are not evidence:

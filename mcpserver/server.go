@@ -2320,6 +2320,11 @@ func saveManifestHandler(g *graph.Graph) server.ToolHandlerFunc {
 				Metadata: graph.ManifestInfraMetadata(infra.Type),
 			})
 		}
+		if domainKey != "" {
+			if _, err := g.EnsureManifestProduct(domainKey, revisionID, m); err != nil {
+				return errorResult(fmt.Errorf("manifest product: %w", err)), nil
+			}
+		}
 
 		return jsonResult(map[string]string{"status": "saved", "path": path}), nil
 	}

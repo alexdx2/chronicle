@@ -78,6 +78,7 @@ node_types:
   # surface extract (chronicle surface import), never from a code scan.
   ui:
     - product
+    - actor
     - screen
     - panel
     - control
@@ -340,6 +341,7 @@ salience:
     # count on its product (badge), like endpoints on services. Panels and
     # controls are detail: hidden until a focus view expands them.
     "type:ui.product":           { default: { tier: primary, render_mode: box } }
+    "type:ui.actor":             { default: { tier: primary, render_mode: box }, c2: { tier: detail, render_mode: hidden }, c3: { tier: detail, render_mode: hidden } }
     "type:ui.screen":            { default: { tier: primary, render_mode: box }, c2: { tier: secondary, render_mode: badge } }
     "type:ui.panel":             { default: { tier: detail, render_mode: hidden }, focus: { render_mode: expandable_detail } }
     "type:ui.control":           { default: { tier: detail, render_mode: hidden }, focus: { render_mode: expandable_detail } }
