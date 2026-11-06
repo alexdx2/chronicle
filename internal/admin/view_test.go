@@ -31,22 +31,37 @@ func postViewSpec(t *testing.T, srv *Server, spec string) viewmodel.View {
 func TestView_C1_SystemBoxAndExternals(t *testing.T) {
 	srv, _ := setupC4Graph(t)
 	v := postViewSpec(t, srv, `{"scope":{"domain":"test-domain"},"group":{"by":"domain"},"collapse":true,"layout":{"preset":"c1"}}`)
-	if len(v.Groups) != 1 || v.Groups[0].Kind != "domain" {
-		t.Fatalf("C1 wants exactly the system box: %+v", v.Groups)
+	// The system box plus one card per external class (core C1 folds every
+	// external system into its class; the class card names its members).
+	var box *viewmodel.VGroup
+	classNotes := ""
+	for i := range v.Groups {
+		switch v.Groups[i].Kind {
+		case "domain":
+			if box != nil {
+				t.Fatalf("C1 wants exactly one system box: %+v", v.Groups)
+			}
+			box = &v.Groups[i]
+		case viewmodel.GroupKindExternalClass:
+			classNotes += v.Groups[i].Note + " "
+		default:
+			t.Fatalf("C1 wants only the system box and external classes: %+v", v.Groups)
+		}
 	}
-	st := v.Groups[0].Stats
+	if box == nil {
+		t.Fatalf("C1 wants the system box: %+v", v.Groups)
+	}
+	st := box.Stats
 	if st["services"] != 2 || st["endpoints"] < 3 {
 		t.Errorf("system box stats=%v want 2 services, >=3 endpoints", st)
 	}
-	names := map[string]bool{}
 	for _, n := range v.Nodes {
-		names[n.Name] = true
 		if n.Layer == "code" || n.Type == "topic" {
 			t.Errorf("C1 must not show code or internal topics: %s", n.Name)
 		}
 	}
-	if !names["notifications"] {
-		t.Errorf("external system missing at C1: %v", names)
+	if !strings.Contains(classNotes, "notifications") {
+		t.Errorf("external system missing at C1 (class cards: %q)", classNotes)
 	}
 }
 
