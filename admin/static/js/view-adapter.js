@@ -254,7 +254,7 @@ function adaptView(view, baseLookup) {
     // Column placement (C1 altitude view): actors left, the system box and
     // its siblings centre, external/infra classes right. Other kinds carry no
     // _column, so views without these groups keep the dagre layout.
-    const column = ({ actor: 'left', product: 'center', domain: 'center', unassigned: 'center',
+    const column = preset !== 'c1' ? '' : ({ actor: 'left', product: 'center', domain: 'center', unassigned: 'center',
       'external-class': 'right', 'infra-class': 'right' })[g.kind] || '';
     nodes.push({
       node_id: g.key,
@@ -292,7 +292,7 @@ function adaptView(view, baseLookup) {
     });
   });
   // A view with columns places every card: free nodes (infra on C1) go centre.
-  const hasColumns = nodes.some(n => n._column);
+  const hasColumns = preset === 'c1' && nodes.some(n => n._column);
 
   vnodes.forEach(n => {
     nodes.push({

@@ -309,8 +309,20 @@ export class GraphRenderer {
     if (useCompound && gDag) {
       const boxGroup = g.append('g').attr('class', 'domain-boxes');
       groupKeys.forEach(gk => {
-        const gNode = gDag.node('group_' + gk);
-        if (!gNode) return;
+        let gNode = gDag.node('group_' + gk);
+        if (colLayout) {
+          // Column layout never ran dagre on the compound graph: frame rect
+          // from the placed members' extents + the ordinary frame padding.
+          const ms = simNodes.filter(n => (n[groupField] || n._group) === gk && isFinite(n.x) && isFinite(n.y));
+          if (!ms.length) return;
+          const pd = LAYOUT.groupPadding;
+          const x0 = Math.min(...ms.map(n => n.x)) - LAYOUT.nodeWidth / 2 - pd.left;
+          const x1 = Math.max(...ms.map(n => n.x)) + LAYOUT.nodeWidth / 2 + pd.right;
+          const y0 = Math.min(...ms.map(n => n.y)) - LAYOUT.nodeHeight / 2 - pd.top;
+          const y1 = Math.max(...ms.map(n => n.y)) + LAYOUT.nodeHeight / 2 + pd.bottom;
+          gNode = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, width: x1 - x0, height: y1 - y0 };
+        }
+        if (!gNode || !isFinite(gNode.x) || !isFinite(gNode.width)) return;
         const gg = boxGroup.append('g').attr('class', 'domain-g');
         const meta = groupMeta[gk] || {};
         // Frame color follows the group's own layer (a broker frame is
