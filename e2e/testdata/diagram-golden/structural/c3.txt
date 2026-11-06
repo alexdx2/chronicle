@@ -1,5 +1,5 @@
 # C3 — tom-and-jerry (all services)
-level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 18 hidden
+level: c3 · domain: tom-and-jerry · 7 groups · 34 nodes · 26 arrows · 20 hidden
 
 ## kafka (broker, inferred: only declared broker) — 2 topics · 1 publisher · 2 subscribers
 - battle-queue [topic]
@@ -48,6 +48,9 @@ level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 18 hi
 - TrapEffect [enum]
 - WeaponType [enum]
 
+## Free nodes
+- tom-and-jerry-arena [product]
+
 ## Arrows
 - arena.controller → arena.service: injects
 - arena.controller → battle.guard: injects
@@ -79,6 +82,7 @@ level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 18 hi
 ## Hidden
 - 13 package — dependency
 - 4 module — hierarchy
+- 2 actor — type:ui.actor: Player, Spectator
 - 1 file — type:code.file: package
 
 ---- mermaid ----
@@ -130,6 +134,7 @@ subgraph owner_unknown["owner unknown (no service owns these)"]
   trapeffect[("TrapEffect")]
   weapontype[("WeaponType")]
 end
+tom_and_jerry_arena["tom-and-jerry-arena"]
 arena_controller -->|"injects"| arena_service
 arena_controller -->|"injects"| battle_guard
 jerry_controller -->|"injects"| jerry_service
@@ -156,4 +161,4 @@ battle_queue_2 -->|"sub"| battle_queue
 battle_results -->|"sub"| battle_result_consumer
 catweapon -->|"refs"| cat
 trap -->|"refs"| mouse
-%% hidden: 13 package (dependency), 4 module (hierarchy), 1 file (type:code.file: package)
+%% hidden: 13 package (dependency), 4 module (hierarchy), 2 actor (type:ui.actor: Player, Spectator), 1 file (type:code.file: package)

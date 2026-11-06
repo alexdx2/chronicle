@@ -121,6 +121,24 @@ func TestDiagramGolden_StructuralScan(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, ".depbot"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The scan bootstraps its manifest from the tracked files (the checked-in
+	// database is left out); the product and its actors are declared on top
+	// of it, as an owner would, so the C1 of the current scanner has them to
+	// show.
+	boot, err := scan.BootstrapManifest(scan.BootstrapInput{RepoRoot: root, ProjectPath: "tom-and-jerry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(boot.Path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\nproduct: tom-and-jerry-arena\nactors:\n  - key: player\n    name: Player\n  - key: spectator\n    name: Spectator\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(filepath.Join(root, ".depbot", "chronicle.db"))
 	if err != nil {
 		t.Fatal(err)

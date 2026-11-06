@@ -384,7 +384,11 @@ func RenderMermaid(v *View) string {
 		}
 		title := g.Name
 		if g.Kind != "" && g.Kind != "service" && g.Kind != "domain" && g.Kind != "unknown" {
-			title += " · " + g.Kind
+			kind := g.Kind
+			if kind == GroupKindExternalClass {
+				kind = "external"
+			}
+			title += " · " + kind
 		}
 		if g.Inferred {
 			title += " (inferred"
@@ -770,6 +774,9 @@ func RenderText(v *View) string {
 			// unaffected (it reads g.Kind/g.Note directly, not these
 			// locals).
 			kind, note = "other domain", ""
+		}
+		if kind == GroupKindExternalClass {
+			kind = "external · " + g.Name // the class title: Vendors, Outside the fleet, Unresolved
 		}
 		head := fmt.Sprintf("\n## %s (%s", g.Name, kind)
 		if g.Inferred {

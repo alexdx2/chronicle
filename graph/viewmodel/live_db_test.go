@@ -62,10 +62,18 @@ func TestViewC1LiveTomAndJerry(t *testing.T) {
 	}
 
 	// --- exactly one group: the domain system box, with stats ---
-	if len(view.Groups) != 1 {
-		t.Fatalf("groups=%d want 1 (the system box): %+v", len(view.Groups), view.Groups)
+	// External systems fold into class cards (external-class groups) beside
+	// the one system box.
+	var boxes []VGroup
+	for _, vg := range view.Groups {
+		if vg.Kind != GroupKindExternalClass {
+			boxes = append(boxes, vg)
+		}
 	}
-	g := view.Groups[0]
+	if len(boxes) != 1 {
+		t.Fatalf("groups=%d want 1 (the system box): %+v", len(boxes), view.Groups)
+	}
+	g := boxes[0]
 	if g.Key != "tom-and-jerry" || g.Kind != "domain" {
 		t.Errorf("system box key=%q kind=%q want tom-and-jerry/domain", g.Key, g.Kind)
 	}
@@ -298,7 +306,7 @@ func TestViewPinServiceSpotlightC1(t *testing.T) {
 		}
 	}
 	// Domain box stats shrink: arena's nodes + the service itself left the box.
-	baseStats := base.Groups[0].Stats
+	baseStats := c1Group(base, "tom-and-jerry").Stats
 	if got, want := domainGroup.Stats["services"], baseStats["services"]-1; got != want {
 		t.Errorf("box services=%d want %d", got, want)
 	}

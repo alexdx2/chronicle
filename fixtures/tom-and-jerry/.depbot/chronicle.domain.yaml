@@ -14,6 +14,14 @@ domains:
         - "**/*.json"
         - "**/node_modules/**"
 
+product: tom-and-jerry-arena
+
+actors:
+  - key: player
+    name: Player
+  - key: spectator
+    name: Spectator
+
 tech:
   - nestjs
   - typescript

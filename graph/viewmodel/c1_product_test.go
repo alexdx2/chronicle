@@ -1,0 +1,147 @@
+package viewmodel
+
+import (
+	"fmt"
+	"testing"
+)
+
+func c1Group(v *View, key string) *VGroup {
+	for i := range v.Groups {
+		if v.Groups[i].Key == key {
+			return &v.Groups[i]
+		}
+	}
+	return nil
+}
+
+func c1Edge(v *View, from, to, kind string) *VEdge {
+	for i := range v.Edges {
+		e := &v.Edges[i]
+		if e.From == from && e.To == to && e.Kind == kind {
+			return e
+		}
+	}
+	return nil
+}
+
+func TestC1_ProductBoxAndActors(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	f.nodeMeta("ui:actor:d:buyer", "ui", "actor", "Buyer", "", `{"declared_by":"manifest","product":"shop"}`)
+	f.nodeMeta("ui:screen:d:x", "ui", "screen", "X", "", `{"actor":"ui:actor:d:buyer"}`)
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := c1Group(v, "d")
+	if g == nil || g.Kind != GroupKindProduct || g.Name != "Shop" {
+		t.Fatalf("system box: %+v", g)
+	}
+	a := c1Group(v, "ui:actor:d:buyer")
+	if a == nil || a.Kind != GroupKindActor || a.Name != "Buyer" || a.Stats["screens"] != 1 {
+		t.Fatalf("actor group: %+v", a)
+	}
+	e := c1Edge(v, "ui:actor:d:buyer", "d", "uses")
+	if e == nil || e.Label != "uses" || e.Weight != 1 || e.Derivation != "synthesized" {
+		t.Fatalf("actor edge: %+v", e)
+	}
+	for _, n := range drawn(v) {
+		if n.Layer == "ui" && (n.Type == "product" || n.Type == "actor") {
+			t.Errorf("drawn %s", n.Key)
+		}
+	}
+	if hiddenCount(v, "declared") < 2 {
+		t.Errorf("declared hidden: %+v", v.Hidden)
+	}
+}
+
+func TestC1_ExternalClasses(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	f.node("external:external_system:d:api.stripe.com", "external", "external_system", "api.stripe.com", "")
+	f.node("external:external_system:d:erp-legacy", "external", "external_system", "erp-legacy", "")
+	f.node("external:external_system:d:NotifyClient", "external", "external_system", "NotifyClient", "")
+	for _, x := range []string{"api.stripe.com", "NotifyClient"} {
+		f.edge("service:service:d:a", "external:external_system:d:"+x, "CALLS_SERVICE")
+	}
+	f.edge("service:service:d:a", "external:external_system:d:erp-legacy", "CALLS_ENDPOINT")
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vg := c1Group(v, "external:vendor")
+	if vg == nil || vg.Stats["systems"] != 1 || vg.Note != "api.stripe.com" {
+		t.Fatalf("vendor: %+v", vg)
+	}
+	og := c1Group(v, "external:outside-the-fleet")
+	if og == nil || og.Stats["systems"] != 1 {
+		t.Fatalf("outside: %+v", og)
+	}
+	if e := c1Edge(v, "d", "external:vendor", "CALLS_SERVICE"); e == nil || e.Label != "HTTP ×1" || e.Transport != "http" {
+		t.Fatalf("vendor edge: %+v", e)
+	}
+	if hiddenCount(v, "noise:identifier") != 1 || hiddenCount(v, "classified") != 2 {
+		t.Errorf("hidden: %+v", v.Hidden)
+	}
+	for _, n := range drawn(v) {
+		if n.Type == "external_system" {
+			t.Errorf("drawn external %s", n.Key)
+		}
+	}
+}
+
+func TestC1_NoProductKeepsDomainKind(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := c1Group(v, "d"); g == nil || g.Kind != "domain" {
+		t.Fatalf("box: %+v", g)
+	}
+	for _, g := range v.Groups {
+		if g.Kind == GroupKindActor {
+			t.Errorf("actor group %+v", g)
+		}
+	}
+}
+
+func TestC1_ActorBudget(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	for i := 0; i < 14; i++ {
+		f.nodeMeta(fmt.Sprintf("ui:actor:d:a%02d", i), "ui", "actor", fmt.Sprintf("A%02d", i), "", `{"declared_by":"manifest"}`)
+	}
+	v, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, g := range v.Groups {
+		if g.Kind == GroupKindActor {
+			n++
+		}
+	}
+	if n != 12 {
+		t.Errorf("actor groups = %d", n)
+	}
+	found := false
+	for _, note := range v.Notes {
+		if note == "+2 actors" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("notes: %v", v.Notes)
+	}
+	if hiddenCount(v, "budget") < 2 {
+		t.Errorf("hidden: %+v", v.Hidden)
+	}
+}

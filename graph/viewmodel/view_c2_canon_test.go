@@ -116,8 +116,12 @@ func TestViewC1_DeclaredInfraVisible(t *testing.T) {
 			t.Errorf("%s render_mode=%q want box at C1", n.Name, n.RenderMode)
 		}
 	}
-	if len(view.Hidden) != 0 {
-		t.Errorf("C1 should hide nothing here: %+v", view.Hidden)
+	// External systems are replaced by class cards (reason "classified");
+	// nothing else is hidden.
+	for _, h := range view.Hidden {
+		if h.Reason != "classified" {
+			t.Errorf("C1 should hide nothing but classified externals: %+v", view.Hidden)
+		}
 	}
 }
 

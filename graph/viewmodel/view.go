@@ -89,6 +89,15 @@ type HiddenEntry struct {
 }
 
 // VGroup is a grouping frame (service, module, layer or domain).
+// Group kinds the product-model C1 adds to "domain"/"service"/"unknown".
+const (
+	GroupKindProduct       = "product"
+	GroupKindActor         = "actor"
+	GroupKindExternalClass = "external-class"
+	GroupKindInfraClass    = "infra-class" // used by Pro's fleet C1; core keeps infra nodes individually
+	GroupKindUnassigned    = "unassigned"
+)
+
 type VGroup struct {
 	Key   string         `json:"key"`
 	Name  string         `json:"name"`
@@ -1245,6 +1254,11 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			// system box; in-domain topics are internal channels — absorbed
 			// into the box (they must not leak into the context diagram).
 			if n.NodeType == "external_system" || n.Layer == "infra" {
+				return ""
+			}
+			// The product model's declared product/actor nodes are not
+			// part of the system; C1 draws them as the box name and cards.
+			if spec.Layout.Preset == "c1" && n.Layer == "ui" && (n.NodeType == "product" || n.NodeType == "actor") {
 				return ""
 			}
 			// Members of a carved (pinned) service join its spotlight group
@@ -2522,6 +2536,19 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			// re-sort now that the foreign-domain cards joined it.
 			sort.Slice(view.Groups, func(i, j int) bool { return view.Groups[i].Key < view.Groups[j].Key })
 		}
+	}
+
+	// The product model on C1: product-named box, actor cards, external
+	// systems folded into class cards (c1_product.go).
+	if spec.Layout.Preset == "c1" && groupsByKey[domain] != nil {
+		in := c1Input{Domain: domain, NodeByID: nodeByID, InView: inView, EdgePasses: edgePasses, EdgeSum: edgeSum, Edges: domEdges}
+		for id := range inView {
+			if n := nodeByID[id]; n != nil && !isForeign(id) {
+				in.Nodes = append(in.Nodes, n)
+			}
+		}
+		sort.Slice(in.Nodes, func(i, j int) bool { return in.Nodes[i].NodeKey < in.Nodes[j].NodeKey })
+		filteredOut = append(filteredOut, applyC1Product(view, in)...)
 	}
 
 	// Isolated infrastructure: declared infra nobody touches in THIS view

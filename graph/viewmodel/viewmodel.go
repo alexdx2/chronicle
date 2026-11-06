@@ -46,6 +46,13 @@ func notFoundf(format string, args ...any) error {
 //     imported without a file path).
 //
 // edges may be nil (path/name attribution only).
+//
+// OwnershipMap(st) already names the store-reading export, so the
+// row-level export is OwnershipFromRows.
+func OwnershipFromRows(nodes []store.NodeRow, edges []store.EdgeRow) map[int64]*store.NodeRow {
+	return ownershipMap(nodes, edges)
+}
+
 func ownershipMap(nodes []store.NodeRow, edges []store.EdgeRow) map[int64]*store.NodeRow {
 	// Collect services (layer=service, node_type=service).
 	var services []store.NodeRow

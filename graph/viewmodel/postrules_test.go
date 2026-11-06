@@ -27,8 +27,12 @@ func newPRFixture(t *testing.T) *prFixture {
 }
 
 func (f *prFixture) node(key, layer, ntype, name, file string) int64 {
+	return f.nodeMeta(key, layer, ntype, name, file, "{}")
+}
+
+func (f *prFixture) nodeMeta(key, layer, ntype, name, file, meta string) int64 {
 	id, err := f.st.UpsertNode(store.NodeRow{NodeKey: key, Layer: layer, NodeType: ntype, DomainKey: "d", Name: name,
-		FilePath: file, Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}", LastSeenRevisionID: f.rev})
+		FilePath: file, Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: meta, LastSeenRevisionID: f.rev})
 	if err != nil {
 		f.t.Fatal(err)
 	}
