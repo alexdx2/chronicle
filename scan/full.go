@@ -306,7 +306,8 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err != nil {
 		return err
 	}
-	if _, err := r.readConfig(domainRef{key: d.Key, multi: multi}); err != nil {
+	table, err := r.readConfig(domainRef{key: d.Key, multi: multi})
+	if err != nil {
 		return err
 	}
 	if err := r.retireDeleted(d, &dr); err != nil {
@@ -316,6 +317,7 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err != nil {
 		return err
 	}
+	todo, done = forceConfigConsumers(r.o.RepoRoot, table, list, todo, done)
 	dr.AlreadyCovered = len(done)
 	dr.Sent = len(todo)
 	if err := reopenObligations(st, d.Key, r.head, done); err != nil {
@@ -351,6 +353,44 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	unmatched, _ := r.g.FindUnmatchedHTTPCalls(d.Key)
 	dr.UnmatchedHTTPCalls = len(unmatched)
 	return ctx.Err()
+}
+
+// forceConfigConsumers moves the consumers of a config file that is about to be
+// read again from done to todo, as the snapshot build does: a call whose
+// address comes from the config rests on a config_value row that only
+// resolving its consumer rewrites, so re-reading the config alone would retire
+// a call whose code and value did not change.
+func forceConfigConsumers(root string, table *graph.ConfigHosts, list, todo, done []string) ([]string, []string) {
+	changed := map[string]bool{}
+	for _, p := range todo {
+		if IsConfigFile(p) {
+			changed[p] = true
+		}
+	}
+	if len(changed) == 0 {
+		return todo, done
+	}
+	force := map[string]bool{}
+	for _, p := range configConsumers(table, changed) {
+		force[p] = true
+	}
+	for _, p := range keyConsumers(root, table, changed, list) {
+		force[p] = true
+	}
+	inTodo := map[string]bool{}
+	for _, p := range todo {
+		inTodo[p] = true
+	}
+	var still []string
+	for _, p := range done {
+		if force[p] && !inTodo[p] {
+			todo = append(todo, p)
+		} else {
+			still = append(still, p)
+		}
+	}
+	sort.Strings(todo)
+	return todo, still
 }
 
 // retireDeleted takes out of the graph what only files deleted from the tree

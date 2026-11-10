@@ -3005,6 +3005,33 @@ func (g *Graph) ensureNodeID(domainKey string, revisionID int64, nodeKey, name, 
 	return id
 }
 
+// ResolvableFiles lists the files a scan resolve of revisionID would read
+// answers for: its own rows plus readings of other revisions at the current
+// blob (an interrupted run resumed under the same or a new revision). Callers
+// that retire what a re-read file no longer states need them beside the files
+// they sent themselves: a file read before the cut states its facts just as
+// one read now.
+func (g *Graph) ResolvableFiles(domainKey string, revisionID int64) ([]string, error) {
+	wantBlob, err := g.currentBlobsOfExtractedFiles(domainKey)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := g.store.ListResolvableExtractions(revisionID, domainKey, wantBlob)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range rows {
+		if !seen[r.FilePath] {
+			seen[r.FilePath] = true
+			out = append(out, r.FilePath)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // currentBlobsOfExtractedFiles returns the git blob of the on-disk content of
 // every file that has a scan row waiting to be resolved, keyed by repo-relative
 // path — the tree being scanned, as ListResolvableExtractions wants it. A file

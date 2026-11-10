@@ -754,3 +754,117 @@ func TestFullScan_InterruptCommitResumeMatchesUninterrupted(t *testing.T) {
 		t.Errorf("active edges differ:\n got  %v\n want %v", gotE, wantE)
 	}
 }
+
+func configProbeFiles(host string) map[string]string {
+	f := fiveFiles()
+	f["src/environment.ts"] = "export const environment = {\n  apiUrl: 'http://" + host + ":8080',\n};\n"
+	f["src/orders.service.ts"] = "import { environment } from './environment';\nexport class OrdersService {\n  list() { return this.http.get(`${environment.apiUrl}/orders`); }\n}\n"
+	return f
+}
+
+const ordersCallAnswer = `{"status":"extracted","from_type":"provider","facts":[{"kind":"http_call","from":"OrdersService","from_type":"provider","target":"${environment.apiUrl}/orders","method":"GET"}]}`
+
+// activeCallsTo lists the active CALLS_SERVICE edges and active external or
+// service nodes whose key names host.
+func activeCallsTo(t *testing.T, e *scanEnv, host string) (edges, nodes []string) {
+	t.Helper()
+	es, err := e.s.ListEdges(store.EdgeFilter{EdgeType: "CALLS_SERVICE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ed := range es {
+		if ed.Active && strings.Contains(ed.EdgeKey, host) {
+			edges = append(edges, ed.EdgeKey)
+		}
+	}
+	ns, err := e.s.ListNodes(store.NodeFilter{Domain: "d", Status: "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range ns {
+		if strings.Contains(n.NodeKey, host) {
+			nodes = append(nodes, n.NodeKey)
+		}
+	}
+	return
+}
+
+func TestFullScan_ConfigCommentChangeKeepsDerivedCall(t *testing.T) {
+	e := newScanRepoT(t, configProbeFiles("sales-api"), true)
+	b := &answerBackend{answers: map[string]string{"src/orders.service.ts": ordersCallAnswer}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	edges, nodes := activeCallsTo(t, e, "sales-api")
+	if len(edges) == 0 || len(nodes) == 0 {
+		t.Fatalf("setup: derived call missing: edges %v nodes %v", edges, nodes)
+	}
+	writeT(t, e.root, "src/environment.ts", configProbeFiles("sales-api")["src/environment.ts"]+"// a comment\n")
+	commitAllT(t, e.root, "comment in config")
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges2, nodes2 := activeCallsTo(t, e, "sales-api")
+	if !reflect.DeepEqual(edges, edges2) || !reflect.DeepEqual(nodes, nodes2) {
+		t.Errorf("a comment in the config moved the call: edges %v -> %v, nodes %v -> %v", edges, edges2, nodes, nodes2)
+	}
+	if rep.Domains[0].Retired != 0 {
+		t.Errorf("Retired = %d, want 0", rep.Domains[0].Retired)
+	}
+}
+
+func TestFullScan_ConfigValueChangeMovesDerivedCall(t *testing.T) {
+	e := newScanRepoT(t, configProbeFiles("sales-api"), true)
+	b := &answerBackend{answers: map[string]string{"src/orders.service.ts": ordersCallAnswer}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	if edges, _ := activeCallsTo(t, e, "sales-api"); len(edges) == 0 {
+		t.Fatal("setup: derived call missing")
+	}
+	writeT(t, e.root, "src/environment.ts", configProbeFiles("sales-v2")["src/environment.ts"])
+	commitAllT(t, e.root, "new host")
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	if edges, _ := activeCallsTo(t, e, "sales-api"); len(edges) != 0 {
+		t.Errorf("the old call stays active: %v", edges)
+	}
+	if edges, _ := activeCallsTo(t, e, "sales-v2"); len(edges) == 0 {
+		t.Errorf("no active call to sales-v2")
+	}
+}
+
+func TestFullScan_InterruptedRereadRetiresOnResume(t *testing.T) {
+	files := fiveFiles()
+	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	e := newScanRepoT(t, files, true)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 2 || len(edges) != 2 {
+		t.Fatalf("setup: nodes %v edges %v", nodes, edges)
+	}
+	writeT(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	for i := 1; i <= 5; i++ {
+		writeT(t, e.root, fmt.Sprintf("src/f%d.ts", i), fmt.Sprintf("export const f%d = %d00;\n", i, i))
+	}
+	commitAllT(t, e.root, "drop b, edit f1-f5")
+	b.answers["src/ctrl.ts"] = ctrlAnswer("/a")
+	ctx, cancel := context.WithCancel(context.Background())
+	b.cancelAfter, b.cancel = 3, cancel
+	if _, err := FullScan(ctx, e.g, fullOpts(e, b)); err == nil {
+		t.Fatal("the cut run must report the cancellation")
+	}
+	cancel()
+	b.cancelAfter, b.cancel = 0, nil
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	nodes, edges := activeEndpoints(t, e)
+	if len(nodes) != 1 || !strings.HasSuffix(nodes[0], "/a") || len(edges) != 1 || !strings.Contains(edges[0], "/a:") {
+		t.Errorf("after the resume: nodes %v edges %v, want only /a", nodes, edges)
+	}
+}

@@ -357,6 +357,15 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		commitErrs = res.Commit.ErrorMsgs
 	}
 	reread := rereadFiles(res.Files, commitErrs)
+	// Readings of an earlier, interrupted run (same revision, or another at
+	// the current blob) are resolved now and state their files just as a
+	// reading made now does.
+	pending, err := g.ResolvableFiles(in.Domain, rev)
+	if err != nil {
+		return nil, fmt.Errorf("headless: list readings to resolve: %w", err)
+	}
+	reread = dedupe(append(reread, pending...))
+	sort.Strings(reread)
 	if _, _, _, err := st.MarkEvidenceStaleByFiles(reread); err != nil {
 		return nil, fmt.Errorf("headless: mark previous evidence stale: %w", err)
 	}
