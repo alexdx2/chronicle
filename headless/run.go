@@ -498,6 +498,12 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		fail("failed", "read: "+err.Error())
 	default:
 		fu.Bytes = int64(len(content))
+		// The blob of the bytes sent to the model, taken once here: this is
+		// what the reading is a reading of, whatever the working tree becomes
+		// before the commit.
+		if blob, berr := gitutil.BlobSHA(in.RepoRoot, content); berr == nil {
+			art["blob_sha"] = blob
+		}
 		var cands []deterministic.Candidate
 		if item.DeterministicCandidatesPath != "" {
 			if data, err := os.ReadFile(item.DeterministicCandidatesPath); err == nil {

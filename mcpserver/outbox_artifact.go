@@ -18,7 +18,11 @@ type outboxArtifact struct {
 	Domain       string          `json:"domain"`
 	ObligationID int64           `json:"obligation_id"`
 	VoteGroup    string          `json:"vote_group"`
-	VoteIndex    int    `json:"vote_index"`
+	VoteIndex    int             `json:"vote_index"`
+	// BlobSHA is the git blob of the content the reading was made from. The
+	// headless runner writes it from the bytes it sent to the model; an agent
+	// artifact has none and gets the blob of the file on disk at commit time.
+	BlobSHA string `json:"blob_sha"`
 }
 
 func parseOutboxArtifact(data []byte) (outboxArtifact, error) {

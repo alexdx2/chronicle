@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/graph"
 )
 
 // End-to-end regression for the phase-2 flow-artifact drop (otopoint field
@@ -224,7 +227,13 @@ func TestCommitOutbox_DedupDropDoesNotSatisfyObligation(t *testing.T) {
 
 	// Phase-1 row with import facts; identical re-commit → dedup, not written.
 	phase1Facts := `[{"kind":"import","to":"./arena.service","symbols":["ArenaService"]}]`
-	if _, err := st.SaveExtraction(revID, "testdomain", relPath, "resolved", "controller", phase1Facts, ""); err != nil {
+	// The row records the blob it read; the re-commit's artifact has none, so
+	// the commit takes the blob of the file on disk — the same bytes here.
+	blob, berr := gitutil.FileBlobSHA(graph.ProjectRoot(), relPath)
+	if berr != nil {
+		t.Fatalf("blob of %s: %v", relPath, berr)
+	}
+	if _, _, err := st.SaveExtractionAt(revID, "testdomain", relPath, blob, "resolved", "controller", phase1Facts, "", "single", "", 0); err != nil {
 		t.Fatalf("phase1 row: %v", err)
 	}
 	if _, err := st.CreateObligation(revID, "testdomain", "scan_file", relPath, "re-scan"); err != nil {

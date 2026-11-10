@@ -284,6 +284,9 @@ func (s *Store) migrate() error {
 		// records the names it refused to link here (0 or >1 candidates), so a
 		// later pass can ask about exactly those and nothing else.
 		`ALTER TABLE scan_extractions ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'`,
+		// The git blob of the content a reading was made from: a reading is only
+		// reusable for a tree whose file has the same blob. '' = unknown.
+		`ALTER TABLE scan_extractions ADD COLUMN blob_sha TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE scan_runs ADD COLUMN votes_needed INTEGER NOT NULL DEFAULT 1`,
 		// Claim attempt tracking
 		`ALTER TABLE scan_obligations ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,

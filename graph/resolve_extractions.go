@@ -507,7 +507,27 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		}
 	}
 
-	rawExtractions, err := g.store.ListUnresolvedExtractionsByRole(revisionID, domainKey, opts.ExtractionRole)
+	var rawExtractions []store.ExtractionRow
+	var err error
+	var adoptedIDs []int64 // rows of other revisions this resolve takes over
+	if opts.ExtractionRole == "" {
+		// A scan's resolve uses its own revision's readings plus readings of
+		// other revisions made from exactly the content now in the tree (an
+		// interrupted run resumed under a new revision). Revision numbers say
+		// nothing about which tree a reading belongs to — only the blob does.
+		var wantBlob map[string]string
+		wantBlob, err = g.currentBlobsOfExtractedFiles(domainKey)
+		if err == nil {
+			rawExtractions, err = g.store.ListResolvableExtractions(revisionID, domainKey, wantBlob)
+		}
+		for _, r := range rawExtractions {
+			if r.RevisionID != revisionID {
+				adoptedIDs = append(adoptedIDs, r.ExtractionID)
+			}
+		}
+	} else {
+		rawExtractions, err = g.store.ListUnresolvedExtractionsByRole(revisionID, domainKey, opts.ExtractionRole)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ResolveExtractions: %w", err)
 	}
@@ -754,6 +774,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// when it owns only one.
 	if err := g.store.MarkExtractionsResolvedByRole(revisionID, domainKey, opts.ExtractionRole); err != nil {
 		return nil, fmt.Errorf("ResolveExtractions mark resolved: %w", err)
+	}
+	if err := g.store.MarkExtractionIDsResolved(adoptedIDs); err != nil {
+		return nil, fmt.Errorf("ResolveExtractions mark adopted resolved: %w", err)
 	}
 	if opts.ExtractionRole != "" {
 		result.ExtractionsResolved = len(extractions)
@@ -2970,6 +2993,26 @@ func (g *Graph) ensureNodeID(domainKey string, revisionID int64, nodeKey, name, 
 		g.registerClassNameAliases(id, inferNameFromPath(filePath))
 	}
 	return id
+}
+
+// currentBlobsOfExtractedFiles returns the git blob of the on-disk content of
+// every file that has a scan row waiting to be resolved, keyed by repo-relative
+// path — the tree being scanned, as ListResolvableExtractions wants it. A file
+// that cannot be read is absent from the map, so no other revision's reading of
+// it is borrowed.
+func (g *Graph) currentBlobsOfExtractedFiles(domainKey string) (map[string]string, error) {
+	files, err := g.store.ExtractedFilePaths(domainKey)
+	if err != nil {
+		return nil, err
+	}
+	root := ProjectRoot()
+	want := make(map[string]string, len(files))
+	for _, f := range files {
+		if blob, berr := gitutil.FileBlobSHA(root, f); berr == nil {
+			want[f] = blob
+		}
+	}
+	return want, nil
 }
 
 // blobForEvidenceFile computes the git blob of filePath's current on-disk

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alexdx2/chronicle-core/extract/deterministic"
+	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
@@ -105,6 +106,16 @@ func TestRun_FakeBackend_EndToEnd(t *testing.T) {
 	cov, err := e.g.Store().ListCoverage("d")
 	if err != nil || len(cov) != 2 || cov[0].FilePath != "src/a.ts" || cov[0].BlobSHA == "" || cov[1].BlobSHA == "" {
 		t.Errorf("coverage = %+v, err %v; want rows for both files, each with a blob", cov, err)
+	}
+	// Every stored reading is tied to the blob of the bytes it read.
+	rows, err := e.g.Store().ListExtractions(res.RevisionID, "d")
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("extractions = %+v, err %v", rows, err)
+	}
+	for _, r := range rows {
+		if want, _ := gitutil.FileBlobSHA(e.root, r.FilePath); r.BlobSHA == "" || r.BlobSHA != want {
+			t.Errorf("%s: blob_sha = %q, want %q", r.FilePath, r.BlobSHA, want)
+		}
 	}
 	// The outbox was drained.
 	if left, _ := filepath.Glob(filepath.Join(e.root, ".depbot", "scan-outbox", "*", "*.json")); len(left) != 0 {

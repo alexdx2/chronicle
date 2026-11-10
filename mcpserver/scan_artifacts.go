@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"github.com/alexdx2/chronicle-core/manifest"
@@ -229,7 +230,14 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		case ext.VoteGroup != "":
 			role = "llm_vote"
 		}
-		_, written, err := g.Store().SaveExtractionWithOutcome(revisionID, dom, ext.FilePath, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
+		blob := ext.BlobSHA
+		if blob == "" {
+			// MCP agent path: the artifact does not say what it read. The file
+			// on disk now is the best answer; unreadable stays "" (unknown —
+			// never reused by another revision).
+			blob, _ = gitutil.FileBlobSHA(graph.ProjectRoot(), ext.FilePath)
+		}
+		_, written, err := g.Store().SaveExtractionAt(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
 		if err != nil {
 			errors++
 			if len(errMsgs) < 3 {

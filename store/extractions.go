@@ -32,7 +32,12 @@ type ExtractionRow struct {
 	// Metadata is a free-form JSON object attached to the extraction row.
 	// The deterministic resolver writes {"unresolved":[{kind,name,candidates}]}
 	// here — the names it saw but refused to turn into an edge.
-	Metadata  string `json:"metadata,omitempty"`
+	Metadata string `json:"metadata,omitempty"`
+	// BlobSHA is the git blob of the content this reading was made from. ""
+	// means unknown (rows written before the column existed, or a file that
+	// could not be read at commit time); such a row is never reused by another
+	// revision.
+	BlobSHA   string `json:"blob_sha,omitempty"`
 	CreatedAt string `json:"created_at"`
 }
 
@@ -60,15 +65,29 @@ func (s *Store) SaveExtractionWithVote(revisionID int64, domainKey, filePath, st
 //     file (a phase-1 row must never swallow them); re-commit refreshes in place
 //   - anything else: dedup by domain+file against non-flow rows
 func (s *Store) SaveExtractionWithOutcome(revisionID int64, domainKey, filePath, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int) (int64, bool, error) {
+	return s.SaveExtractionAt(revisionID, domainKey, filePath, "", status, fromType, factsJSON, errorMessage, role, voteGroup, voteIndex)
+}
+
+// SaveExtractionAt is SaveExtractionWithOutcome plus the git blob of the content
+// the reading was made from. Dedup (default role): an existing row is reused
+// only when it is in the same revision AND has the same blob. The old function
+// calls it with blob "".
+//
+// Why both: a persistent database serves feature branches and main, so a row
+// of another revision says nothing about the tree being scanned (revision
+// numbers are not git ancestry), and a row of the same revision made from other
+// bytes (the working tree was edited mid-run) is a reading of other content.
+// Deduping against either discarded the model's answer for the file.
+func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int) (int64, bool, error) {
 	if factsJSON == "" {
 		factsJSON = "[]"
 	}
 
 	insert := func() (int64, bool, error) {
 		res, err := s.db.Exec(`
-			INSERT INTO scan_extractions (revision_id, domain_key, file_path, status, from_type, extraction_role, vote_group, vote_index, facts_json, error_message)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, revisionID, domainKey, filePath, status, fromType, role, voteGroup, voteIndex, factsJSON, nullableStr(errorMessage))
+			INSERT INTO scan_extractions (revision_id, domain_key, file_path, blob_sha, status, from_type, extraction_role, vote_group, vote_index, facts_json, error_message)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, revisionID, domainKey, filePath, blobSHA, status, fromType, role, voteGroup, voteIndex, factsJSON, nullableStr(errorMessage))
 		if err != nil {
 			return 0, false, fmt.Errorf("SaveExtraction: %w", err)
 		}
@@ -109,10 +128,10 @@ func (s *Store) SaveExtractionWithOutcome(revisionID int64, domainKey, filePath,
 	var existingFacts string
 	err := s.db.QueryRow(`
 		SELECT extraction_id, facts_json FROM scan_extractions
-		WHERE domain_key = ? AND file_path = ?
+		WHERE domain_key = ? AND file_path = ? AND revision_id = ? AND blob_sha = ?
 		  AND COALESCE(extraction_role,'single') NOT IN ('flow', '`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')
 		ORDER BY extraction_id DESC LIMIT 1
-	`, domainKey, filePath).Scan(&existingID, &existingFacts)
+	`, domainKey, filePath, revisionID, blobSHA).Scan(&existingID, &existingFacts)
 	if err == nil {
 		if factsJSON == "[]" || factsJSON == "" {
 			return existingID, false, nil
@@ -134,10 +153,10 @@ func (s *Store) SaveExtractionWithOutcome(revisionID int64, domainKey, filePath,
 		if primaryKind != "" {
 			s.db.QueryRow(`
 				SELECT extraction_id FROM scan_extractions
-				WHERE domain_key = ? AND file_path = ? AND facts_json LIKE ?
+				WHERE domain_key = ? AND file_path = ? AND revision_id = ? AND blob_sha = ? AND facts_json LIKE ?
 				  AND COALESCE(extraction_role,'single') NOT IN ('flow', '`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')
 				LIMIT 1
-			`, domainKey, filePath, "%\"kind\":\""+primaryKind+"\"%").Scan(&existingWithKind)
+			`, domainKey, filePath, revisionID, blobSHA, "%\"kind\":\""+primaryKind+"\"%").Scan(&existingWithKind)
 			if existingWithKind > 0 {
 				return existingWithKind, false, nil
 			}
@@ -324,7 +343,7 @@ func (s *Store) ListExtractions(revisionID int64, domainKey string) ([]Extractio
 	q := `SELECT extraction_id, revision_id, domain_key, file_path, status,
 	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
 	             COALESCE(vote_group,''), COALESCE(vote_index,0),
-	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), created_at
+	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
 	      FROM scan_extractions
 	      WHERE revision_id = ? AND domain_key = ?
 	      ORDER BY extraction_id`
@@ -340,7 +359,7 @@ func (s *Store) ListExtractions(revisionID int64, domainKey string) ([]Extractio
 		if err := rows.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
 			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
 			&r.VoteGroup, &r.VoteIndex,
-			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.CreatedAt); err != nil {
+			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.BlobSHA, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -367,7 +386,7 @@ func (s *Store) ListStandingExtractionsByRole(domainKey, role string) ([]Extract
 	q := `SELECT extraction_id, revision_id, domain_key, file_path, status,
 	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
 	             COALESCE(vote_group,''), COALESCE(vote_index,0),
-	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), created_at
+	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
 	      FROM scan_extractions
 	      WHERE domain_key = ? AND COALESCE(extraction_role,'single') = ?
 	      ORDER BY extraction_id`
@@ -383,7 +402,7 @@ func (s *Store) ListStandingExtractionsByRole(domainKey, role string) ([]Extract
 		if err := rows.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
 			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
 			&r.VoteGroup, &r.VoteIndex,
-			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.CreatedAt); err != nil {
+			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.BlobSHA, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -409,7 +428,7 @@ func (s *Store) ListUnresolvedExtractionsByRole(revisionID int64, domainKey, rol
 	q := `SELECT extraction_id, revision_id, domain_key, file_path, status,
 	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
 	             COALESCE(vote_group,''), COALESCE(vote_index,0),
-	             facts_json, COALESCE(error_message,''), created_at
+	             facts_json, COALESCE(error_message,''), COALESCE(blob_sha,''), created_at
 	      FROM scan_extractions
 	      WHERE revision_id = ? AND domain_key = ? AND status = 'extracted'`
 	args := []any{revisionID, domainKey}
@@ -436,12 +455,113 @@ func (s *Store) ListUnresolvedExtractionsByRole(revisionID int64, domainKey, rol
 		if err := rows.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
 			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
 			&r.VoteGroup, &r.VoteIndex,
-			&r.FactsJSON, &r.ErrorMessage, &r.CreatedAt); err != nil {
+			&r.FactsJSON, &r.ErrorMessage, &r.BlobSHA, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ListResolvableExtractions returns the scan-owned rows with status 'extracted'
+// that a resolve at revisionID may use: every row of revisionID itself, plus
+// rows of other revisions whose blob_sha is non-empty and equals
+// wantBlob[file_path] (the blob of the file in the tree being scanned). Newest
+// matching row per file. A row with an empty blob from another revision is
+// never returned. Revision numbers are not compared: one database serves
+// several branches, so a lower number is not an ancestor.
+//
+// Several rows of one file in revisionID itself (votes, a mid-run edit) are all
+// returned: they are this run's own account, and when a file has any, no row of
+// another revision is borrowed for it. "Newest per file" applies to the rows
+// adopted from other revisions.
+func (s *Store) ListResolvableExtractions(revisionID int64, domainKey string, wantBlob map[string]string) ([]ExtractionRow, error) {
+	all, err := s.db.Query(`SELECT extraction_id, revision_id, domain_key, file_path, status,
+	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
+	             COALESCE(vote_group,''), COALESCE(vote_index,0),
+	             facts_json, COALESCE(error_message,''), COALESCE(blob_sha,''), created_at
+	      FROM scan_extractions
+	      WHERE domain_key = ? AND status = 'extracted'
+	        AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')
+	      ORDER BY extraction_id`, domainKey)
+	if err != nil {
+		return nil, fmt.Errorf("ListResolvableExtractions: %w", err)
+	}
+	defer all.Close()
+
+	var own, borrowed []ExtractionRow
+	ownFiles := map[string]bool{}
+	adopted := map[string]int{} // file_path -> index in borrowed of the adopted row
+	for all.Next() {
+		var r ExtractionRow
+		if err := all.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
+			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
+			&r.VoteGroup, &r.VoteIndex,
+			&r.FactsJSON, &r.ErrorMessage, &r.BlobSHA, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		if r.RevisionID == revisionID {
+			own = append(own, r)
+			ownFiles[r.FilePath] = true
+			continue
+		}
+		if r.BlobSHA == "" || r.BlobSHA != wantBlob[r.FilePath] {
+			continue
+		}
+		// Rows arrive oldest first: a later one replaces the earlier match.
+		if i, ok := adopted[r.FilePath]; ok {
+			borrowed[i] = r
+			continue
+		}
+		adopted[r.FilePath] = len(borrowed)
+		borrowed = append(borrowed, r)
+	}
+	if err := all.Err(); err != nil {
+		return nil, err
+	}
+	// This run's own reading of a file supersedes any borrowed one.
+	out := borrowed[:0:0]
+	for _, r := range borrowed {
+		if !ownFiles[r.FilePath] {
+			out = append(out, r)
+		}
+	}
+	return append(out, own...), nil
+}
+
+// ExtractedFilePaths lists the files that have a scan-owned row still waiting
+// to be resolved, in any revision of the domain — the set of files whose
+// current blob a resolve has to know (see ListResolvableExtractions).
+func (s *Store) ExtractedFilePaths(domainKey string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT file_path FROM scan_extractions
+		WHERE domain_key = ? AND status = 'extracted'
+		  AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')
+		ORDER BY file_path`, domainKey)
+	if err != nil {
+		return nil, fmt.Errorf("ExtractedFilePaths: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MarkExtractionIDsResolved closes exactly the named rows. A resolve that
+// adopted rows of other revisions (ListResolvableExtractions) closes those by
+// id: the by-revision close would never reach them.
+func (s *Store) MarkExtractionIDsResolved(ids []int64) error {
+	for _, id := range ids {
+		if _, err := s.db.Exec(`UPDATE scan_extractions SET status = 'resolved' WHERE extraction_id = ? AND status = 'extracted'`, id); err != nil {
+			return fmt.Errorf("MarkExtractionIDsResolved: %w", err)
+		}
+	}
+	return nil
 }
 
 // UpdateExtractionMetadata merges patch into scan_extractions.metadata for one
