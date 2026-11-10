@@ -272,3 +272,49 @@ func TestCommitScanOutbox_FlowFactsOnlyForFlowObligation(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitScanOutbox_NestedWrapperOriginDoesNotBecomeAST(t *testing.T) {
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	inner := map[string]any{"kind": "injects", "from": "A", "to": "Ghost", "origin": "ast"}
+	mid := map[string]any{"kind": "injects", "from": "A", "to": "Ghost", "fact": inner}
+	wrapped := map[string]any{"candidate_id": "c1", "decision": "accept", "fact": mid}
+	g, rev, chronicleDir := outboxFixture(t, dir,
+		map[string]string{"src/a.ts": "export class A {}\n", "src/ghost.ts": "export class Ghost {}\n"},
+		map[string][]any{
+			"src/a.ts":     {wrapped},
+			"src/ghost.ts": {map[string]any{"kind": "provides", "name": "Ghost"}},
+		})
+	if res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true); err != nil || res.Errors != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	rows, _ := g.Store().ListExtractions(rev, "d")
+	for _, r := range rows {
+		if r.FilePath == "src/a.ts" && strings.Contains(strings.ToLower(r.FactsJSON), "origin\":\"ast") {
+			t.Errorf("stored row still carries nested origin: %s", r.FactsJSON)
+		}
+	}
+	if _, err := g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	edges, _ := g.Store().ListEdges(store.EdgeFilter{})
+	checked := 0
+	for _, e := range edges {
+		if e.EdgeType != "INJECTS" {
+			continue
+		}
+		evs, _ := g.Store().ListEvidenceByEdge(e.EdgeID)
+		for _, ev := range evs {
+			checked++
+			if ev.ExtractorID != "chronicle-scan" {
+				t.Errorf("extractor_id = %q", ev.ExtractorID)
+			}
+		}
+		if e.Confidence > 0.65 {
+			t.Errorf("confidence = %v", e.Confidence)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no INJECTS evidence")
+	}
+}

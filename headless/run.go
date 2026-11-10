@@ -479,7 +479,6 @@ func dedupe(in []string) []string {
 	return out
 }
 
-// commitFailed reports whether CommitScanOutbox named path in an error message.
 // commitMsg returns the commit error message of path, without the path prefix.
 func commitMsg(msgs []string, path string) string {
 	for _, m := range msgs {
@@ -490,6 +489,7 @@ func commitMsg(msgs []string, path string) string {
 	return "commit failed"
 }
 
+// commitFailed reports whether CommitScanOutbox named path in an error message.
 func commitFailed(msgs []string, path string) bool {
 	safe := strings.ReplaceAll(path, "/", "__")
 	for _, m := range msgs {

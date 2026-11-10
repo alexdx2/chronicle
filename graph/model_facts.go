@@ -10,6 +10,9 @@ import (
 // MaxModelFactsPerFile is the largest answer one file may contribute.
 const MaxModelFactsPerFile = 400
 
+// maxFactWrapperDepth bounds how many candidate wrappers one fact may nest.
+const maxFactWrapperDepth = 4
+
 // ErrTooManyFacts is returned by CleanModelFacts for an answer above the cap.
 var ErrTooManyFacts = errors.New("too many facts")
 
@@ -47,18 +50,39 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 			dropped++
 			continue
 		}
-		// A candidate wrapper holds the fact the resolver reads.
-		if _, wrapped := f["candidate_id"]; wrapped {
+		// The resolver unwraps candidate wrappers ({"candidate_id", "fact": {...}})
+		// to any depth; what is stored must already be flat, so unwrap here the
+		// same way, to a bound.
+		tooDeep, rejected := false, false
+		for depth := 0; ; depth++ {
+			cid, wrapped := f["candidate_id"]
+			if !wrapped {
+				break
+			}
+			var inner map[string]json.RawMessage
+			if json.Unmarshal(f["fact"], &inner) != nil || inner == nil {
+				break
+			}
 			var decision string
 			_ = json.Unmarshal(f["decision"], &decision)
 			if decision == "reject" {
-				dropped++
-				continue
+				rejected = true
+				break
 			}
-			var inner map[string]json.RawMessage
-			if json.Unmarshal(f["fact"], &inner) == nil && inner != nil {
-				inner["candidate_id"] = f["candidate_id"]
-				f = inner
+			if depth >= maxFactWrapperDepth {
+				tooDeep = true
+				break
+			}
+			inner["candidate_id"] = cid
+			f = inner
+		}
+		if tooDeep || rejected {
+			dropped++
+			continue
+		}
+		for k := range f {
+			if strings.EqualFold(k, "fact") || strings.EqualFold(k, "decision") {
+				delete(f, k)
 			}
 		}
 		var kind string

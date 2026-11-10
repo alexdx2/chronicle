@@ -77,3 +77,29 @@ func TestCleanModelFacts_KeepsResolverAliasKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanModelFacts_NestedWrapperIsFlat(t *testing.T) {
+	in := `[{"candidate_id":"c1","decision":"accept","fact":{"kind":"injects","from":"A","to":"Ghost","fact":{"kind":"injects","from":"A","to":"Ghost","origin":"ast"}}}]`
+	out, dropped, err := CleanModelFacts(in, false)
+	if err != nil || dropped != 0 {
+		t.Fatalf("err=%v dropped=%d", err, dropped)
+	}
+	low := strings.ToLower(out)
+	if strings.Contains(low, "origin") || strings.Contains(low, `"fact"`) || strings.Contains(low, "decision") {
+		t.Errorf("out not flat: %s", out)
+	}
+	if !strings.Contains(out, `"to":"Ghost"`) {
+		t.Errorf("out = %s", out)
+	}
+}
+
+func TestCleanModelFacts_WrapperBeyondBoundIsDropped(t *testing.T) {
+	in := `{"kind":"injects","to":"X","origin":"ast"}`
+	for i := 0; i < maxFactWrapperDepth+2; i++ {
+		in = `{"candidate_id":"c","fact":` + in + `}`
+	}
+	out, dropped, err := CleanModelFacts("["+in+"]", false)
+	if err != nil || dropped != 1 || strings.Contains(out, "origin") {
+		t.Errorf("out=%s dropped=%d err=%v", out, dropped, err)
+	}
+}
