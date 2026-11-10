@@ -1,0 +1,1 @@
+{"status":"extracted","from_type":"controller","facts":[{"kind":"endpoint","method":"GET","target":"/jerry/status"},{"kind":"endpoint","method":"GET","target":"/jerry/traps"},{"kind":"endpoint","method":"POST","target":"/jerry/set-trap"}]}

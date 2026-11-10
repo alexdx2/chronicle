@@ -289,6 +289,10 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			EvidenceStatus:   str("status"),
 			Assertion:        str("assertion"),
 			AssertionKind:    str("assertion_kind"),
+			// Absent in journals written before creation-time verification
+			// was recorded: those rows replay as unverified, as they always did.
+			VerificationStatus: str("verification_status"),
+			VerificationReason: str("verification_reason"),
 			// ev.Key is the source row's stable identity — pass it explicitly so
 			// the replayed row carries the SAME uid even if tuple hashing changes.
 			EvidenceUID: ev.Key,

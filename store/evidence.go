@@ -470,6 +470,16 @@ func evidenceEventFields(e EvidenceRow) map[string]any {
 	if e.ColumnEnd != 0 {
 		evFields["column_end"] = e.ColumnEnd
 	}
+	// What verification said at creation (a model's claim checked against the
+	// file as it was written): a rejected row asserts nothing, and the edge
+	// status derived from it ("removed") must replay the same. Omitted when
+	// unverified, so journals written before this field keep their meaning.
+	if e.VerificationStatus != "" && e.VerificationStatus != "unverified" {
+		evFields["verification_status"] = e.VerificationStatus
+		if e.VerificationReason != "" {
+			evFields["verification_reason"] = e.VerificationReason
+		}
+	}
 	return evFields
 }
 

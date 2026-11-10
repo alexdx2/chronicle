@@ -1,0 +1,1 @@
+{"status":"extracted","from_type":"provider","facts":[{"kind":"injects","to":"BattleResultProducer"},{"kind":"calls_service","to":"traps","method":"find"},{"kind":"produces","to":"battle-started","method":"tomAttacksJerry","transport":"kafka"},{"kind":"uses_model","to":"BattleEvent"}]}

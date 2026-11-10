@@ -1,0 +1,1 @@
+{"status":"extracted","from_type":"provider","facts":[{"kind":"http_call","method":"GET","target":"http://jerry-api:3002/jerry/status"},{"kind":"http_call","method":"GET","target":"http://jerry-api:3002/jerry/traps"}]}

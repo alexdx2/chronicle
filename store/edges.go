@@ -752,6 +752,13 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		}); err != nil {
 			return err
 		}
+		// Whatever evidence still reads valid on a retired edge (the synthetic
+		// row of a derived link, a config-value row) goes stale with it: edge
+		// activity is derived from evidence, and a valid row would switch the
+		// edge back on in the replayed db.
+		if err := s.markEvidenceStatusForOwner("edge", sub.id, sub.key, "stale"); err != nil {
+			return err
+		}
 		edges++
 		return nil
 	}
