@@ -343,6 +343,18 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 				verReason = &r
 			}
 		}
+		// The row is the one with this uid ON THE OWNER THE EVENT NAMES. A uid
+		// is derived from the owner's key when the row is created and stays
+		// with the row when its edge is re-keyed (RepointEdge), so a later edge
+		// created under the old key carries rows with the same uid: the uid
+		// alone would move both edges' rows on replay while the live db moved
+		// one. Events without an owner, or whose owner no longer holds such a
+		// row, fall back to the uid.
+		where, whereArgs := "evidence_uid = ?", []any{ev.Key}
+		if col, id := s.replayEvidenceOwner(ev.OwnerKey, ev.Key); col != "" {
+			where, whereArgs = "evidence_uid = ? AND "+col+" = ?", []any{ev.Key, id}
+		}
+		args := append([]any{str("status"), conf, lineStart, lineEnd, assertion, verStatus, verReason}, whereArgs...)
 		_, err := s.db.Exec(`UPDATE graph_evidence
 			SET evidence_status = ?,
 			    confidence = COALESCE(?, confidence),
@@ -351,15 +363,14 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			    assertion = COALESCE(?, assertion),
 			    verification_status = COALESCE(?, verification_status),
 			    verification_reason = COALESCE(?, verification_reason)
-			WHERE evidence_uid = ?`,
-			str("status"), conf, lineStart, lineEnd, assertion, verStatus, verReason, ev.Key)
+			WHERE `+where, args...)
 		if err != nil {
 			return err
 		}
 		if model, ok := fields["model"].(string); ok && model != "" {
 			_, err = s.db.Exec(`UPDATE graph_evidence
 				SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.model', ?)
-				WHERE evidence_uid = ?`, model, ev.Key)
+				WHERE `+where, append([]any{model}, whereArgs...)...)
 		}
 		return err
 
@@ -479,4 +490,26 @@ func (s *Store) MarkJournalConsumed(eventsDir string) error {
 		}
 		return nil
 	})
+}
+
+// replayEvidenceOwner resolves the owner an evidence event names to the column
+// and id that scope the row ("edge_id" or "node_id"), when that owner exists
+// here and holds a row with the uid. Otherwise it returns "".
+func (s *Store) replayEvidenceOwner(ownerKey, uid string) (col string, id int64) {
+	if ownerKey == "" {
+		return "", 0
+	}
+	for _, q := range []struct{ col, lookup string }{
+		{"edge_id", `SELECT edge_id FROM graph_edges WHERE edge_key = ? AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)`},
+		{"node_id", `SELECT node_id FROM graph_nodes WHERE node_key = ? AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)`},
+	} {
+		if err := s.db.QueryRow(q.lookup, ownerKey).Scan(&id); err != nil {
+			continue
+		}
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_evidence WHERE evidence_uid = ? AND `+q.col+` = ?`, uid, id).Scan(&n); err == nil && n > 0 {
+			return q.col, id
+		}
+	}
+	return "", 0
 }
