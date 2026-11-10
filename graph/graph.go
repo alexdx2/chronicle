@@ -43,6 +43,9 @@ type Graph struct {
 	// ensure-node path; the end-of-resolve pass looks at them for rejected-only
 	// support.
 	ensuredNodeIDs map[int64]bool
+	// infraNodes is the domain's active infra layer, listed once per resolve.
+	infraNodes  []store.NodeRow
+	infraLoaded bool
 
 	// currentFilePath is the file whose facts are being resolved; it tells
 	// path-or-package decisions (resolveClassNameTarget) which language the

@@ -764,3 +764,77 @@ func TestRun_OverCapFileFailsOnlyThatFile(t *testing.T) {
 		t.Errorf("extracted/failed = %d/%d", res.Extracted, res.Failed)
 	}
 }
+
+func producesAnswer(topic string) string {
+	if topic == "" {
+		return `{"status":"extracted","from_type":"provider","facts":[]}`
+	}
+	return `{"status":"extracted","from_type":"provider","facts":[{"kind":"produces","to":"` + topic + `","transport":"kafka"}]}`
+}
+
+func topicState(t *testing.T, e *runEnv, contains string) (found, active bool, activeEdges int) {
+	t.Helper()
+	found, active = activeNodeByName(t, e, "topic", contains)
+	edges, err := e.g.Store().ListEdges(store.EdgeFilter{EdgeType: "PUBLISHES_TOPIC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ed := range edges {
+		if ed.Active && strings.Contains(ed.ToNodeKey, contains) {
+			activeEdges++
+		}
+	}
+	return
+}
+
+func TestRun_RetiredTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
+	e := newRunEnv(t)
+	b := &answerBackend{answers: map[string]string{"src/pub.ts": producesAnswer("orders-v2")}}
+	step := func(src string, ans string) {
+		t.Helper()
+		write(t, e.root, "src/pub.ts", src)
+		commitAll(t, e.root, "pub")
+		e.newHead(t)
+		b.set("src/pub.ts", ans)
+		if _, err := Run(context.Background(), e.input(b, "src/pub.ts")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recalc := func() {
+		t.Helper()
+		if err := e.g.RecalculateAllTrust(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step("emit('orders-v2')\n", producesAnswer("orders-v2"))
+	if found, active, n := topicState(t, e, "orders-v2"); !found || !active || n != 1 {
+		t.Fatalf("setup: found=%v active=%v edges=%d", found, active, n)
+	}
+	// run 2: the file no longer states it
+	step("export const x = 1\n", producesAnswer(""))
+	if _, active, n := topicState(t, e, "orders-v2"); active || n != 0 {
+		t.Fatalf("run 2: active=%v edges=%d", active, n)
+	}
+	recalc()
+	// an unrelated third run
+	write(t, e.root, "src/other.ts", "export const o = 1\n")
+	commitAll(t, e.root, "other")
+	e.newHead(t)
+	if _, err := Run(context.Background(), e.input(b, "src/other.ts")); err != nil {
+		t.Fatal(err)
+	}
+	recalc()
+	if _, active, n := topicState(t, e, "orders-v2"); active || n != 0 {
+		t.Errorf("after recalc and a third run: active=%v edges=%d", active, n)
+	}
+	// stated again (revived), then dropped again: ends inactive after a recalc
+	step("emit('orders-v2')\n", producesAnswer("orders-v2"))
+	if _, active, _ := topicState(t, e, "orders-v2"); !active {
+		t.Fatalf("restated topic did not come back")
+	}
+	step("export const y = 2\n", producesAnswer(""))
+	recalc()
+	if _, active, n := topicState(t, e, "orders-v2"); active || n != 0 {
+		t.Errorf("revived then dropped: active=%v edges=%d", active, n)
+	}
+}

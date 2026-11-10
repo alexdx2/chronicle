@@ -544,7 +544,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.pendingExtEndpoints = nil
 	g.evidenceErr = nil
 	g.ensuredNodeIDs = map[int64]bool{}
-	defer func() { g.ensuredNodeIDs = nil }()
+	g.infraNodes, g.infraLoaded = nil, false
+	defer func() { g.ensuredNodeIDs = nil; g.infraNodes, g.infraLoaded = nil, false }()
 
 	// Collect all facts across all files
 	var allFiles []fileFacts
@@ -1666,7 +1667,15 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// A class-shaped name (PaymentGateway) is how a typed client is
 		// written in code, so it keeps its boundary; the rule is for the
 		// function and variable shapes (getDb, update_state, _call).
-		if bareIdentifierRe.MatchString(toName) && !(toName[0] >= 'A' && toName[0] <= 'Z') && !g.callsServiceTargetKnown(domainKey, toName) {
+		bareLocal := bareIdentifierRe.MatchString(toName) && !(toName[0] >= 'A' && toName[0] <= 'Z')
+		known := true
+		if bareLocal {
+			var kerr error
+			if known, kerr = g.callsServiceTargetKnown(domainKey, toName); kerr != nil {
+				return counts, nil, kerr
+			}
+		}
+		if bareLocal && !known {
 			return counts, &UnresolvedRef{
 				FromFile: filePath, Kind: "calls_service", Target: toName,
 				Reason: "bare identifier names no service, alias, configured host or imported package",
@@ -1683,7 +1692,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		callDeriv := "hard"
 		var infraNode *store.NodeRow
 		if existingNode == nil && bareIdentifierRe.MatchString(toName) {
-			infraNode = g.infraNodeByName(domainKey, toName)
+			var ierr error
+			if infraNode, ierr = g.infraNodeByName(domainKey, toName); ierr != nil {
+				return counts, nil, ierr
+			}
 		}
 		if infraNode != nil {
 			// The name is an off-the-shelf piece of the domain's own
@@ -6521,56 +6533,62 @@ func buildFilePackageImports(facts []Fact) map[string]bool {
 // boundary: a service node, an external system already minted for the name,
 // a DNS/service alias of a service, a configured host, or a symbol the file
 // imports from another package.
-func (g *Graph) callsServiceTargetKnown(domainKey, name string) bool {
+func (g *Graph) callsServiceTargetKnown(domainKey, name string) (bool, error) {
 	if g.currentFilePkgImports[name] {
-		return true
+		return true, nil
 	}
 	for _, key := range []string{
 		canonicalNodeKey("service:service:" + domainKey + ":" + normalizePackageName(name)),
 		canonicalNodeKey("service:external_system:" + domainKey + ":" + name),
 	} {
 		if n, _ := g.store.GetNodeByKey(key); n != nil && n.Status != "deleted" && n.Status != "stale" {
-			return true
+			return true, nil
 		}
 	}
 	if aliases, err := g.store.ListAliasesByNormalizedAnyKind(strings.ToLower(name)); err == nil {
 		for _, a := range aliases {
 			if n, err := g.store.GetNodeByID(a.NodeID); err == nil && n.Layer == "service" {
-				return true
+				return true, nil
 			}
 		}
 	}
-	if g.infraNodeByName(domainKey, name) != nil {
-		return true
+	if n, err := g.infraNodeByName(domainKey, name); err != nil {
+		return false, err
+	} else if n != nil {
+		return true, nil
 	}
 	if c := g.domainConfig; c != nil {
 		for _, e := range c.Entries {
 			if strings.EqualFold(e.Host, name) || strings.EqualFold(e.Key, name) {
-				return true
+				return true, nil
 			}
 		}
 		for _, a := range c.Aliases {
 			if strings.EqualFold(a.Host, name) || strings.EqualFold(a.Service, name) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // infraNodeByName returns the active infra-layer node of the domain with this
-// name (case-insensitive), if any.
-func (g *Graph) infraNodeByName(domainKey, name string) *store.NodeRow {
-	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "infra", Status: "active"})
-	if err != nil {
-		return nil
+// name (case-insensitive), if any. The infra nodes are listed once per resolve.
+func (g *Graph) infraNodeByName(domainKey, name string) (*store.NodeRow, error) {
+	if !g.infraLoaded {
+		nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "infra", Status: "active"})
+		if err != nil {
+			return nil, fmt.Errorf("list infra nodes: %w", err)
+		}
+		g.infraNodes, g.infraLoaded = nodes, true
 	}
-	for i := range nodes {
-		if strings.EqualFold(nodes[i].Name, name) {
-			return &nodes[i]
+	for i := range g.infraNodes {
+		if strings.EqualFold(g.infraNodes[i].Name, name) {
+			n := g.infraNodes[i]
+			return &n, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // reconcileFactNodes settles, once the facts are in, the nodes they named
@@ -6629,7 +6647,13 @@ func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 			if err != nil {
 				return err
 			}
-			onlyEnsure := true
+			// Created by a model fact: a live ensure_node row and nothing
+			// else positive. A node with no row at all was declared by the
+			// manifest, the dependency pass or the structural pass.
+			if strings.Contains(n.Metadata, "declared_by") {
+				continue
+			}
+			hasEnsure, onlyEnsure := false, true
 			for _, ev := range evs {
 				if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
 					continue
@@ -6641,8 +6665,9 @@ func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 					onlyEnsure = false
 					break
 				}
+				hasEnsure = true
 			}
-			if !onlyEnsure {
+			if !onlyEnsure || !hasEnsure {
 				continue
 			}
 			allRejected := true

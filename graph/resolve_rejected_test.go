@@ -286,8 +286,11 @@ func TestResolve_CallsServiceKnownBareNames(t *testing.T) {
 	if n != 0 || len(e.activeNamed(t, "getDb")) != 0 {
 		t.Errorf("getDb got a node: %v", to)
 	}
-	if len(to) < 3 {
-		t.Errorf("redis/mailer did not resolve to edges: %v", to)
+	t.Logf("targets: %v", to)
+	for _, k := range []string{"service:external_system:testapp:redis", "service:external_system:testapp:mailer"} {
+		if !to[k] {
+			t.Errorf("no CALLS_SERVICE to %s: %v", k, to)
+		}
 	}
 }
 
@@ -315,5 +318,39 @@ func TestResolve_CallsServiceToInfraNodeLandsOnIt(t *testing.T) {
 	}
 	if len(e.activeOfType(t, "external_system")) != 0 {
 		t.Errorf("external_system minted for an infra node")
+	}
+}
+
+func TestResolve_RejectedCallDoesNotRetireDeclaredInfraNode(t *testing.T) {
+	e := newBlobEnv(t)
+	if _, err := e.s.UpsertNode(store.NodeRow{
+		NodeKey: "infra:cache:testapp:redis", Layer: "infra", NodeType: "cache",
+		DomainKey: "testapp", Name: "redis", Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: `{"declared_by":"manifest"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blob := e.checkout(t, "src/c.ts", "call()\n")
+	r := e.rev(t)
+	e.read(t, r, "src/c.ts", blob, `[{"kind":"calls_service","to":"redis"}]`)
+	e.resolve(t, r)
+	if s := nodeStatusByName(t, e, "redis"); s != "active" {
+		t.Errorf("declared infra node is %s", s)
+	}
+}
+
+func TestResolve_RejectedCallDoesNotRetireExistingServiceNode(t *testing.T) {
+	e := newBlobEnv(t)
+	if _, err := e.s.UpsertNode(store.NodeRow{
+		NodeKey: "service:service:testapp:tom-api", Layer: "service", NodeType: "service",
+		DomainKey: "testapp", Name: "tom-api", Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blob := e.checkout(t, "src/c.ts", "call()\n")
+	r := e.rev(t)
+	e.read(t, r, "src/c.ts", blob, `[{"kind":"calls_service","to":"tom-api"}]`)
+	e.resolve(t, r)
+	if s := nodeStatusByName(t, e, "tom-api"); s != "active" {
+		t.Errorf("existing service node is %s", s)
 	}
 }
