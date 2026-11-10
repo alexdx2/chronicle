@@ -83,3 +83,107 @@ func TestModuleImports_MaskingGaps(t *testing.T) {
 		}
 	}
 }
+
+func TestModuleImports_JSFamilyRealParse(t *testing.T) {
+	k := []string{"kafkajs"}
+	longComment := "/*\n * It's a \"long\" comment with `backticks`, a path a/b/c, // slashes and 'quotes'\n" +
+		" * import x from 'ws'\n * const y = require(\"nats\")\n */\n"
+	nest := "import { Controller, Get } from '@nestjs/common';\nimport { EventPattern } from '@nestjs/microservices';\n\n" +
+		"@Controller('orders')\nexport class OrdersController {\n  constructor(private readonly svc: OrdersService) {}\n\n" +
+		"  @Get(':id')\n  async one(@Param('id') id: string) {\n    const key = `order:${id}:${this.svc.ns ? `{${this.svc.ns}}` : ''}`;\n" +
+		"    return this.svc.get(key);\n  }\n\n  @EventPattern('order.created')\n  handle(@Payload() p: OrderDto) {\n    this.log(`got ${p.id}`);\n  }\n}\n"
+	cases := []struct {
+		name, file, src string
+		want            []string
+	}{
+		// the regressions of the token scan
+		{"bom then import", "a.ts", "\uFEFFimport { Kafka } from 'kafkajs';\n", k},
+		{"after ] without semicolon", "a.ts", "const xs = [1, 2]\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after > without semicolon", "a.ts", "const m = new Map<string, number>\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after template without semicolon", "a.ts", "const s = `a`\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after regex without semicolon", "a.ts", "const r = /a{2}/\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after ++ without semicolon", "a.ts", "let i = 0\ni++\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after nested template", "a.ts", "const ok = true;\nconst s = `a ${ok ? `{` : ''} b`;\nimport { Kafka } from 'kafkajs';\n", k},
+		{"after arrow returning regex with brace", "a.ts", "const f = (x) => /\\{/.test(x);\nimport { Kafka } from 'kafkajs';\n", k},
+
+		// the residual false positives of the token scan
+		{"regex after arrow with backtick then template", "a.ts", "const f = (x) => /`/.test(x);\nconst t = `\nimport k from 'kafkajs'\n`;\n", nil},
+		{"regex after paren with backtick then template", "a.ts", "if (a) /`/.test(b);\nconst t = `\nimport k from 'kafkajs'\n`;\n", nil},
+		{"regex after arrow with backtick then template starting with semicolon", "a.ts", "const f = (x) => /`/.test(x);\nconst t = `;\nimport k from 'kafkajs'\n`;\n", nil},
+		{"regex after paren with backtick then template starting with semicolon", "a.ts", "if (a) /`/.test(b);\nconst t = `;\nimport k from 'kafkajs'\n`;\n", nil},
+		{"jsx text lines in top-level arrow", "a.tsx", "const A = () => (\n<p>\nHow to use\nimport k from 'kafkajs'\n</p>\n);\n", nil},
+
+		// what passed before keeps passing
+		{"named one line", "a.ts", "import { Kafka } from 'kafkajs';\n", k},
+		{"named multi-line type as", "a.ts", "import {\n  Kafka,\n  type Producer,\n  Consumer as C,\n} from 'kafkajs';\n", k},
+		{"default", "a.ts", "import kafka from 'kafkajs';\n", k},
+		{"default and named", "a.ts", "import kafka, { Kafka } from 'kafkajs';\n", k},
+		{"namespace", "a.ts", "import * as kafka from 'kafkajs';\n", k},
+		{"import type", "a.ts", "import type { Kafka } from 'kafkajs';\n", k},
+		{"side effect", "a.ts", "import 'kafkajs';\n", k},
+		{"export star", "a.ts", "export * from 'kafkajs';\n", k},
+		{"export star as", "a.ts", "export * as k from 'kafkajs';\n", k},
+		{"export named from", "a.ts", "export { Kafka } from 'kafkajs';\n", k},
+		{"require top level", "a.js", "const { Kafka } = require('kafkajs');\n", k},
+		{"require in function", "a.cjs", "function connect() {\n  const { Kafka } = require('kafkajs');\n  return new Kafka({});\n}\n", k},
+		{"import equals require", "a.ts", "import k = require('kafkajs');\n", k},
+		{"dynamic import in async function", "a.mjs", "async function load() {\n  const m = await import('kafkajs');\n  return m;\n}\n", k},
+		{"after long block comment", "a.ts", longComment + "import { Kafka } from 'kafkajs';\n", k},
+		{"after use strict with semicolon", "a.js", "'use strict';\nimport { Kafka } from 'kafkajs';\n", k},
+		{"after use strict without semicolon", "a.js", "'use strict'\nimport { Kafka } from 'kafkajs'\n", k},
+		{"shebang then import", "a.mjs", "#!/usr/bin/env node\nimport { Kafka } from 'kafkajs';\n", k},
+		{"crlf", "a.ts", "import {\r\n  Kafka,\r\n} from 'kafkajs';\r\nconst x = 1;\r\n", k},
+		{"nestjs decorators and templates", "a.ts", nest + "import { Kafka } from 'kafkajs';\n", []string{"@nestjs/common", "@nestjs/microservices", "kafkajs"}},
+		{"division and regex then require", "a.js", "function f(a, b) {\n  const r = a / b / 2;\n  const ok = /['\"`]/g.test(String(r));\n  const k = require('kafkajs');\n  return ok && k;\n}\n", k},
+		{"tsx self-closing then require", "a.tsx", "export const A = () => <div><br /><Foo bar=\"x\" /></div>;\nconst k = require('kafkajs');\n", k},
+		{"jsx in js then require", "a.jsx", "export const A = () => <div><br /></div>;\nconst k = require('kafkajs');\n", k},
+		{"after class body", "a.ts", "class A {\n  m() { return 1 }\n}\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after declare global", "a.ts", "declare global {\n  interface Window { x: number }\n}\nimport { Kafka } from 'kafkajs';\n", k},
+		{"after as const", "a.ts", "const xs = ['a', 'b'] as const\nimport { Kafka } from 'kafkajs'\n", k},
+		{"after generics", "a.ts", "function id<T extends Record<string, Array<number>>>(x: T): T { return x }\nconst y = id<{ a: number[] }>({ a: [] })\nimport { Kafka } from 'kafkajs'\n", k},
+		{"import attributes", "a.ts", "import cfg from 'kafkajs' with { type: 'json' };\n", k},
+		{"mts and cts imports", "a.mts", "import { Kafka } from 'kafkajs';\n", k},
+		{"cts require", "a.cts", "import k = require('kafkajs');\nconst n = require('nats');\n", []string{"kafkajs", "nats"}},
+
+		// negatives
+		{"object key from", "a.ts", "const o = {\n  from: 'kafkajs',\n};\n", nil},
+		{"import text in string", "a.ts", "const s = \"import k from 'kafkajs'\";\nconst r = 'require(\"kafkajs\")';\n", nil},
+		{"import text in template", "a.ts", "const s = `\nimport k from 'kafkajs';\nconst x = require('kafkajs');\n`;\n", nil},
+		{"line comment", "a.ts", "// import { Kafka } from 'kafkajs'\n// require('kafkajs')\n", nil},
+		{"block comment", "a.ts", "/*\nimport { Kafka } from 'kafkajs'\n*/\n", nil},
+		{"mts line comment", "a.mts", "// import { Kafka } from 'kafkajs'\n", nil},
+		{"cts block comment", "a.cts", "/* const k = require('kafkajs') */\n", nil},
+		{"jsx pre text", "a.tsx", "const A = () => <pre>import k from 'kafkajs'</pre>;\n", nil},
+		{"member require", "a.js", "const k = loader.require('kafkajs');\n", nil},
+	}
+	for _, c := range cases {
+		got := moduleImports(c.file, []byte(c.src))
+		if len(got) == 0 && len(c.want) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+	// a relative specifier is read as written and never classifies a channel
+	if got := ClassifyChannel("", moduleImports("a.ts", []byte("import { producer } from './kafka';\n")), false); got != ChannelUnknown {
+		t.Errorf("relative ./kafka: class %s", got)
+	}
+}
+
+func TestModuleImports_StringMaskResiduals(t *testing.T) {
+	cases := []struct {
+		name, file, src string
+		want            []string
+	}{
+		{"cs interpolated verbatim @$", "A.cs", "using System;\nclass A { string s = @$\"\nusing Confluent.Kafka;\n\"; }\n", []string{"System"}},
+		{"cs interpolated verbatim $@", "A.cs", "using System;\nclass A { string s = $@\"\nusing Confluent.Kafka;\n\"; }\n", []string{"System"}},
+		{"go raw string ending in backslash", "a.go", "package x\n\nimport \"fmt\"\n\nvar a = `C:\\`\nvar b = `\nimport \"github.com/segmentio/kafka-go\"\n`\n", []string{"fmt"}},
+	}
+	for _, c := range cases {
+		got := moduleImports(c.file, []byte(c.src))
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+}
