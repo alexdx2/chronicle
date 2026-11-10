@@ -23,6 +23,7 @@ const (
 	tierManual     = 0.95 // explicit human assertion
 	tierRuntime    = 0.92 // observed at runtime / from live data
 	tierStructural = 0.85 // deterministic structural extraction (AST, schemas, manifests)
+	tierTokenMatch = 0.70 // verified only by a text_contains token match: the token occurs, nothing structural
 	tierLLM        = 0.65 // LLM-asserted, unverified
 	tierDerived    = 0.60 // system-derived (resolution, flow derivation, synthetic)
 	tierDefault    = 0.65 // unknown asserter — treated like LLM
@@ -82,8 +83,12 @@ func asserterTier(e store.EvidenceRow) float64 {
 	}
 	// Verification promotion: a verified row counts as structural evidence,
 	// regardless of who originally asserted it. Never demotes a higher tier.
-	if e.VerificationStatus == "verified" && tier < tierStructural {
-		tier = tierStructural
+	// A text_contains verification proves only that a token occurs in the
+	// file, so it unlocks tierTokenMatch, not the structural tier.
+	if e.VerificationStatus == "verified" {
+		if p := verifiedTier(e); tier < p {
+			tier = p
+		}
 	}
 	return tier
 }
@@ -140,13 +145,24 @@ func CombineConfidence(confidences []float64) float64 {
 // at least as trustworthy as a structural extraction.
 const verifiedConfidenceFloor = tierStructural
 
+// verifiedTier is the tier a verified row is promoted to: a token match is
+// weaker proof than any other mechanical verification.
+func verifiedTier(e store.EvidenceRow) float64 {
+	if e.AssertionKind == "text_contains" {
+		return tierTokenMatch
+	}
+	return tierStructural
+}
+
 // effectiveRowConfidence returns the confidence a single evidence row
 // contributes to positive confidence. Verified rows are floored at the
 // structural tier — a mechanically confirmed assertion is no longer the
 // asserter's uncertainty.
 func effectiveRowConfidence(e store.EvidenceRow) float64 {
-	if e.VerificationStatus == "verified" && e.Confidence < verifiedConfidenceFloor {
-		return verifiedConfidenceFloor
+	if e.VerificationStatus == "verified" {
+		if f := verifiedTier(e); e.Confidence < f {
+			return f
+		}
 	}
 	return e.Confidence
 }

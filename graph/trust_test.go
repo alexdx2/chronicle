@@ -628,3 +628,33 @@ func TestRecalculateNodeTrustHandlesEmptyAndDeclaredOnly(t *testing.T) {
 		t.Fatalf("a declaration moved node trust to %v", row.TrustScore)
 	}
 }
+
+func TestTier_VerifiedTextContainsIsTokenMatch(t *testing.T) {
+	row := store.EvidenceRow{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file",
+		ExtractorID: "chronicle-scan", VerificationStatus: "verified", AssertionKind: "text_contains", Confidence: 0.6}
+	if got := asserterTier(row); math.Abs(got-0.70) > 0.001 {
+		t.Errorf("asserterTier = %v, want 0.70", got)
+	}
+	if got := effectiveRowConfidence(row); math.Abs(got-0.70) > 0.001 {
+		t.Errorf("effectiveRowConfidence = %v, want 0.70", got)
+	}
+}
+
+func TestTier_VerifiedImportStaysStructural(t *testing.T) {
+	row := store.EvidenceRow{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file",
+		ExtractorID: "chronicle-scan", VerificationStatus: "verified", AssertionKind: "import_specifier", Confidence: 0.6}
+	if got := asserterTier(row); math.Abs(got-0.85) > 0.001 {
+		t.Errorf("asserterTier = %v, want 0.85", got)
+	}
+	if got := effectiveRowConfidence(row); math.Abs(got-0.85) > 0.001 {
+		t.Errorf("effectiveRowConfidence = %v, want 0.85", got)
+	}
+}
+
+func TestTier_StructuralTextContainsNotDemoted(t *testing.T) {
+	row := store.EvidenceRow{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file",
+		ExtractorID: "chronicle-ast", VerificationStatus: "verified", AssertionKind: "text_contains", Confidence: 0.6}
+	if got := asserterTier(row); math.Abs(got-0.85) > 0.001 {
+		t.Errorf("asserterTier = %v, want 0.85", got)
+	}
+}
