@@ -16,6 +16,7 @@ import (
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
+	"github.com/alexdx2/chronicle-core/scan"
 	"github.com/spf13/cobra"
 )
 
@@ -141,6 +142,11 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 		return 1, fmt.Errorf("chronicle extract: resolve %q: %w", head, err)
 	}
 
+	// The config pass of a full scan, without which a call whose address comes
+	// from configuration cannot be restated.
+	if err := scan.UseConfigHosts(g, repoRoot, m, domain); err != nil {
+		return 1, fmt.Errorf("chronicle extract: %w", err)
+	}
 	res, runErr := headless.Run(ctx, headless.RunInput{
 		G: g, RepoRoot: repoRoot, ChronicleDir: chronicleDir, Domain: domain, Manifest: m,
 		HeadSHA: headSHA, Files: files, Backend: backend, Concurrency: opts.Concurrency, ContextWindow: opts.ContextWindow,

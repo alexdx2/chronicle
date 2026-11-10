@@ -17,6 +17,7 @@ import (
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/truth/scancfg"
 )
@@ -431,22 +432,10 @@ func balancedArg(s string) string {
 // calls, records a coverage row for each config file it read (they are not sent
 // to the model, but they are covered) and returns the table.
 func (r *fullRun) readConfig(d domainRef) (*graph.ConfigHosts, error) {
-	out, err := gitutil.RunRaw(r.o.RepoRoot, "-c", "core.quotePath=false", "ls-files", "-z")
+	table, parsed, err := domainConfigHosts(r.g, r.o.RepoRoot, r.m, d)
 	if err != nil {
-		return nil, fmt.Errorf("scan: list tracked files: %w", err)
+		return nil, err
 	}
-	var files []string
-	for _, p := range strings.Split(out, "\x00") {
-		if p == "" {
-			continue
-		}
-		if d.multi && r.m.DomainForFile(p) != d.key {
-			continue
-		}
-		files = append(files, p)
-	}
-	table, parsed := ReadConfigHosts(r.o.RepoRoot, files)
-	r.g.SetConfigHosts(d.key, table)
 	if r.configs == nil {
 		r.configs = map[string]*graph.ConfigHosts{}
 	}
@@ -462,6 +451,40 @@ func (r *fullRun) readConfig(d domainRef) (*graph.ConfigHosts, error) {
 		}
 	}
 	return table, nil
+}
+
+// domainConfigHosts reads the config table of a domain from the tracked files
+// it owns and makes the graph use it when it resolves the domain's calls.
+// parsed lists the config files that were read.
+func domainConfigHosts(g *graph.Graph, root string, m *manifest.Manifest, d domainRef) (*graph.ConfigHosts, []string, error) {
+	out, err := gitutil.RunRaw(root, "-c", "core.quotePath=false", "ls-files", "-z")
+	if err != nil {
+		return nil, nil, fmt.Errorf("scan: list tracked files: %w", err)
+	}
+	var files []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p == "" {
+			continue
+		}
+		if d.multi && m.DomainForFile(p) != d.key {
+			continue
+		}
+		files = append(files, p)
+	}
+	table, parsed := ReadConfigHosts(root, files)
+	g.SetConfigHosts(d.key, table)
+	return table, parsed, nil
+}
+
+// UseConfigHosts gives the graph the config table of domainKey, read from the
+// tracked files, the way a full scan does before it extracts. Every path that
+// resolves model readings needs it: a call whose address comes from
+// configuration is resolved, and vouched for by its config_value row, only
+// while the table is installed. Without it a re-read file loses that row and
+// the call is retired although neither the code nor the value changed.
+func UseConfigHosts(g *graph.Graph, root string, m *manifest.Manifest, domainKey string) error {
+	_, _, err := domainConfigHosts(g, root, m, domainRef{key: domainKey, multi: m != nil && len(m.Domains) > 1})
+	return err
 }
 
 // domainRef is what readConfig needs of a domain.
