@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/headless"
 	"github.com/alexdx2/chronicle-core/llm"
@@ -62,51 +61,24 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 		}
 	}
 
-	domain := opts.Domain
-	if domain == "" && plan != nil {
-		domain = plan.Domain
-	}
-	if domain == "" {
-		switch len(m.Domains) {
-		case 1:
-			domain = m.Domains[0].Name
-		default:
-			return 1, fmt.Errorf("chronicle extract: manifest has %d domains — pass --domain", len(m.Domains))
+	base := opts.Base
+	if base == "" && len(opts.Files) == 0 && plan == nil {
+		if base, err = defaultBaseRef(repoRoot); err != nil {
+			return 1, err
 		}
 	}
-
-	head := opts.Head
-	if head == "" {
-		head = "HEAD"
+	xo := scan.ExtractOptions{
+		RepoRoot: repoRoot, ChronicleDir: chronicleDir, Manifest: m, Domain: opts.Domain,
+		Files: opts.Files, Plan: plan, Base: base, Head: opts.Head,
+		Radius: opts.Radius, MaxFiles: opts.MaxFiles, MaxBytes: opts.MaxBytes,
+		Concurrency: opts.Concurrency, ContextWindow: opts.ContextWindow,
 	}
-
-	var files []string
-	switch {
-	case len(opts.Files) > 0:
-		files = opts.Files
-	case plan != nil:
-		files = plan.Paths()
-	default:
-		base := opts.Base
-		if base == "" {
-			if base, err = defaultBaseRef(repoRoot); err != nil {
-				return 1, err
-			}
-		}
-		scan, ok := m.ScanConfigFor(domain)
-		if !ok {
-			merged := m.MergedScanConfig()
-			scan = &merged
-		}
-		plan, err = headless.BuildPlan(headless.PlanInput{
-			G: g, RepoRoot: repoRoot, Domain: domain, Scan: scan,
-			Base: base, Head: head, Radius: opts.Radius, MaxFiles: opts.MaxFiles, MaxBytes: opts.MaxBytes,
-		})
-		if err != nil {
-			return 1, fmt.Errorf("chronicle extract: plan: %w", err)
-		}
-		files = plan.Paths()
+	planned, err := scan.PlanExtract(g, xo)
+	if err != nil {
+		return 1, fmt.Errorf("chronicle extract: %w", err)
 	}
+	domain, head, files := planned.Domain, planned.Head, planned.Files
+	plan = planned.Plan
 
 	if opts.PlanOnly {
 		if plan == nil {
@@ -137,20 +109,8 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 		return 1, fmt.Errorf("chronicle extract: %w", err)
 	}
 
-	headSHA, err := gitutil.Run(repoRoot, "rev-parse", "--verify", "--end-of-options", head+"^{commit}")
-	if err != nil {
-		return 1, fmt.Errorf("chronicle extract: resolve %q: %w", head, err)
-	}
-
-	// The config pass of a full scan, without which a call whose address comes
-	// from configuration cannot be restated.
-	if err := scan.UseConfigHosts(g, repoRoot, m, domain); err != nil {
-		return 1, fmt.Errorf("chronicle extract: %w", err)
-	}
-	res, runErr := headless.Run(ctx, headless.RunInput{
-		G: g, RepoRoot: repoRoot, ChronicleDir: chronicleDir, Domain: domain, Manifest: m,
-		HeadSHA: headSHA, Files: files, Backend: backend, Concurrency: opts.Concurrency, ContextWindow: opts.ContextWindow,
-	})
+	xo.Backend = backend
+	res, runErr := scan.Extract(ctx, g, xo, planned)
 	if res != nil {
 		cost := "unknown"
 		if res.CostKnown {

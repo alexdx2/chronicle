@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
@@ -15,13 +14,7 @@ import (
 // refreshOutput is what one `chronicle refresh` did, in both phases. The
 // verification result is embedded so its JSON shape is unchanged for anything
 // already reading it; the structural phase adds one key.
-type refreshOutput struct {
-	*graph.RefreshResult
-	Structural      *graph.StructuralResult `json:"structural,omitempty"`
-	StructuralError string                  `json:"structural_error,omitempty"`
-	// Sweep is set when --sweep widened both phases to every in-scope file.
-	Sweep bool `json:"sweep,omitempty"`
-}
+type refreshOutput = scan.RefreshOutput
 
 // structuralFn is phase 2 as a package variable so a test can make it fail
 // where the real thing would crash. The whole two-pointer design exists for
@@ -80,36 +73,11 @@ func runRefresh(quiet, noStructural bool, structuralBatch int, sweep bool) {
 	g := openGraph()
 	defer g.Store().Close()
 
-	rev, err := refreshBase(g.Store(), repoDirForGit())
+	out, quietLine, humanLine, structuralErr, err := cliEnv().Refresh(g, scan.RefreshOptions{
+		NoStructural: noStructural, StructuralBatch: structuralBatch, Sweep: sweep,
+	})
 	if err != nil {
 		outputError(err)
-	}
-	head, err := gitOutput("rev-parse", "HEAD")
-	if err != nil {
-		outputError(fmt.Errorf("not a git repository or no HEAD: %w", err))
-	}
-	head = strings.TrimSpace(head)
-
-	out := &refreshOutput{Sweep: sweep}
-	var quietLine, humanLine string
-	out.RefreshResult, quietLine, humanLine, err = verifyPhase(g, rev.DomainKey, rev.GitAfterSHA, head, sweep)
-	if err != nil {
-		outputError(err)
-	}
-	if out.RefreshResult == nil {
-		// Embedding a nil pointer is a marshalling panic, and a hook that
-		// panics looks exactly like a broken install.
-		out.RefreshResult = &graph.RefreshResult{HeadSHA: head}
-	}
-
-	// Phase 2 never undoes phase 1: whatever it does or fails to do, the
-	// verification above is already recorded.
-	var structuralErr error
-	if !noStructural {
-		out.Structural, structuralErr = structuralPhase(g, rev.DomainKey, head, structuralBatch, sweep)
-		if structuralErr != nil {
-			out.StructuralError = structuralErr.Error()
-		}
 	}
 
 	switch {
