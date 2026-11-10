@@ -458,3 +458,31 @@ func TestPostRules_ClasslessGraphUnchanged(t *testing.T) {
 		t.Errorf("classless topic changed: %+v", o)
 	}
 }
+
+// two old classless edges plus one newly classed edge: the topic is not fully rescanned
+func mixedFixture(t *testing.T, class string) *prFixture {
+	f := channelFixture(t, map[string]string{"orders": ""})
+	f.node("service:service:d:third", "service", "service", "third", "third/package.json")
+	if _, err := f.st.UpsertEdge(store.EdgeRow{EdgeKey: "service:service:d:third->contract:topic:d:orders:CONSUMES_TOPIC", FromNodeID: f.ids["service:service:d:third"], ToNodeID: f.ids["contract:topic:d:orders"],
+		FromNodeKey: "service:service:d:third", ToNodeKey: "contract:topic:d:orders", EdgeType: "CONSUMES_TOPIC", DerivationKind: "hard", Active: true, Confidence: 0.9, Freshness: 1, TrustScore: 0.9,
+		Metadata: `{"channel_class":"` + class + `"}`, LastSeenRevisionID: f.rev}); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestPostRules_MixedClasslessAndUnknownKeepsOldRendering(t *testing.T) {
+	f := mixedFixture(t, "unknown")
+	c2, _ := BuildPreset(f.st, "c2", "d", "")
+	if o := nodeNamed(c2, "orders"); o == nil || o.Group != "infra:broker:d:kafka" || o.Signal != "" || o.ChannelClass != "" {
+		t.Errorf("%+v", o)
+	}
+}
+
+func TestPostRules_MixedClasslessAndLocalIsNotHidden(t *testing.T) {
+	f := mixedFixture(t, "local")
+	c2, _ := BuildPreset(f.st, "c2", "d", "")
+	if o := nodeNamed(c2, "orders"); o == nil || o.RenderMode == "hidden" {
+		t.Errorf("%+v", o)
+	}
+}

@@ -310,28 +310,37 @@ func declaredTransport(n store.NodeRow) (string, bool) {
 }
 
 // topicChannelClasses folds, per topic, the channel_class its publish and
-// consume edges carry (broker > unknown > local). A topic none of whose edges
-// carries a class is absent from the map: its graph was scanned before
-// channels were classified.
+// consume edges carry (broker > unknown > local). A topic with ANY active
+// edge that carries no class is absent from the map: it was scanned before
+// channels were classified, or only partly rescanned since, and keeps its old
+// rendering (no hide, no signal, same frame inference).
 func topicChannelClasses(edges []store.EdgeRow, nodeByID map[int64]*store.NodeRow) map[int64]string {
 	rank := map[string]int{"local": 1, "unknown": 2, "broker": 3}
 	out := map[int64]string{}
+	classless := map[int64]bool{}
 	for i := range edges {
 		e := &edges[i]
-		if !e.Active || (e.EdgeType != "PUBLISHES_TOPIC" && e.EdgeType != "CONSUMES_TOPIC") || e.Metadata == "" || e.Metadata == "{}" {
+		if !e.Active || (e.EdgeType != "PUBLISHES_TOPIC" && e.EdgeType != "CONSUMES_TOPIC") {
 			continue
 		}
 		if n := nodeByID[e.ToNodeID]; n == nil || n.NodeType != "topic" {
 			continue
 		}
 		var meta map[string]any
-		if json.Unmarshal([]byte(e.Metadata), &meta) != nil {
-			continue
+		if e.Metadata != "" {
+			_ = json.Unmarshal([]byte(e.Metadata), &meta)
 		}
 		c, _ := meta["channel_class"].(string)
+		if rank[c] == 0 {
+			classless[e.ToNodeID] = true
+			continue
+		}
 		if rank[c] > rank[out[e.ToNodeID]] {
 			out[e.ToNodeID] = c
 		}
+	}
+	for id := range classless {
+		delete(out, id)
 	}
 	return out
 }

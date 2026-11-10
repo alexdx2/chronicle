@@ -1,10 +1,10 @@
 package graph
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
-	"encoding/json"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -90,5 +90,57 @@ func TestResolve_ChannelClassReadsPackageImportsFromSource(t *testing.T) {
 	es, _ := s.ListEdges(store.EdgeFilter{EdgeType: "PUBLISHES_TOPIC"})
 	if len(es) != 1 || !strings.Contains(es[0].Metadata, `"broker"`) {
 		t.Fatalf("%+v", es)
+	}
+}
+
+func TestChannelClass_InProcessQueueLibIsNotBroker(t *testing.T) {
+	if got := ClassifyChannel("", []string{"p-queue", "events"}, false); got != ChannelLocal {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestChannelClass_LocalTransportStrings(t *testing.T) {
+	for _, tr := range []string{"websocket", "WS", "socket.io", "in-process", "inprocess", "Local", "event-emitter", "eventemitter"} {
+		if got := ClassifyChannel(tr, nil, false); got != ChannelLocal {
+			t.Errorf("%s: %s", tr, got)
+		}
+	}
+	if got := ClassifyChannel("kafka", nil, false); got != ChannelBroker {
+		t.Errorf("kafka: %s", got)
+	}
+}
+
+func TestResolve_ChannelClassPerEcosystem(t *testing.T) {
+	cases := []struct{ file, src, class, transport string }{
+		{"svc/A.java", "package x;\nimport org.apache.kafka.clients.producer.KafkaProducer;\nclass A {}\n", "broker", "kafka"},
+		{"svc/a.py", "from confluent_kafka import Producer\n", "broker", "kafka"},
+		{"svc/b.py", "import faust\n", "broker", "kafka"},
+		{"svc/a.go", "package x\n\nimport (\n\t\"fmt\"\n\t\"github.com/nats-io/nats.go\"\n)\n", "broker", "nats"},
+		{"svc/A.cs", "using Confluent.Kafka;\nclass A {}\n", "broker", "kafka"},
+		{"svc/c.ts", "// moved from 'kafkajs'\nconst a = 1;\n", "unknown", ""},
+		{"svc/d.ts", "const m = \"message from 'ws' dropped\";\n", "unknown", ""},
+	}
+	for _, c := range cases {
+		g, s, revID := setupTestGraph(t)
+		root := t.TempDir()
+		g.SetConfigHosts("testapp", &ConfigHosts{Root: root})
+		_ = os.MkdirAll(filepath.Join(root, "svc"), 0o755)
+		if err := os.WriteFile(filepath.Join(root, c.file), []byte(c.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		g.SaveFileExtraction(revID, "testapp", c.file, "extracted", "provider", `[{"kind":"produces","to":"orders","from_type":"provider"}]`, "")
+		if _, err := g.ResolveExtractions("testapp", revID); err != nil {
+			t.Fatal(err)
+		}
+		es, _ := s.ListEdges(store.EdgeFilter{EdgeType: "PUBLISHES_TOPIC"})
+		if len(es) != 1 {
+			t.Fatalf("%s: %d edges", c.file, len(es))
+		}
+		var m map[string]any
+		_ = json.Unmarshal([]byte(es[0].Metadata), &m)
+		tr, _ := m["transport"].(string)
+		if m["channel_class"] != c.class || tr != c.transport {
+			t.Errorf("%s: %v", c.file, m)
+		}
 	}
 }

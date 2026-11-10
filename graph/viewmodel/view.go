@@ -1125,6 +1125,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		}
 		sort.Slice(brokers, func(i, j int) bool { return brokers[i].NodeKey < brokers[j].NodeKey })
 		if len(brokers) > 0 {
+			// An explicit BELONGS_TO edge is evidence of membership, so it frames
+			// even an unknown-class topic; only INFERRED membership is withheld
+			// below (topicIDs).
 			for i := range domEdges {
 				e := &domEdges[i]
 				if e.EdgeType != "BELONGS_TO" {

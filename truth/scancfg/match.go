@@ -242,22 +242,36 @@ var importLineRe = regexp.MustCompile(`(?m)^\s*(?:import\b|from\b|using\b|#inclu
 // require, #include, use). A token that only occurs in a string or an
 // identifier somewhere else does not open the gate.
 func importsAny(code string, tokens []string) bool {
-	for _, ln := range importLineRe.FindAllString(code, -1) {
+	for _, ln := range importStatements(code) {
 		for _, t := range tokens {
 			if strings.Contains(ln, t) {
 				return true
 			}
 		}
 	}
-	// Go-style grouped imports: import ( ... ) spans lines
-	for _, blk := range goImportBlock.FindAllString(code, -1) {
-		for _, t := range tokens {
-			if strings.Contains(blk, t) {
-				return true
-			}
-		}
-	}
 	return false
+}
+
+// importStatements lists the import-like lines of comment-free code, and the
+// Go-style grouped imports (import ( ... ) spans lines) as one entry each.
+func importStatements(code string) []string {
+	out := importLineRe.FindAllString(code, -1)
+	return append(out, goImportBlock.FindAllString(code, -1)...)
+}
+
+// ImportStatements lists the import statements a source file states: the
+// repository's language-neutral import matcher (import, from, using, use,
+// require, #include, Go import blocks) run over the file with its comments
+// blanked. Line-anchored, so a string or a comment that merely mentions a
+// package is not an import.
+func ImportStatements(file string, src []byte) []string {
+	res := lex.Scan(src, lex.FamilyFor(file))
+	var sb strings.Builder
+	for _, l := range res.Lines {
+		sb.WriteString(l.Code)
+		sb.WriteByte('\n')
+	}
+	return importStatements(sb.String())
 }
 
 var goImportBlock = regexp.MustCompile(`(?s)\bimport\s*\(.*?\)`)
