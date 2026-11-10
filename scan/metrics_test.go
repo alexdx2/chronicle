@@ -25,3 +25,10 @@ func TestMetricsFrom(t *testing.T) {
 		t.Fatalf("MetricsFrom(nil) = %#v, want empty non-nil slice", empty)
 	}
 }
+
+func TestMetricsFrom_CarriesDropped(t *testing.T) {
+	got := MetricsFrom("m", []headless.FileUsage{{Path: "a.ts", Status: "extracted", Dropped: 3, ModelEmpty: true}}, time.Time{})
+	if got[0].Dropped != 3 || !got[0].ModelEmpty {
+		t.Fatalf("MetricsFrom = %+v", got[0])
+	}
+}

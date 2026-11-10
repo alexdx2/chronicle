@@ -453,7 +453,7 @@ func prepareConfigFiles(depDir, manPath, typesPath string, base *Base, projectPa
 // between the base commit and HEAD (and only those). Like FullScan, the report
 // is returned even with an error.
 func incrementalScan(ctx context.Context, g *graph.Graph, o FullOptions, baseSha, manPath string, baseManifest []byte, retry []string) (*FullReport, error) {
-	rep := &FullReport{Domains: []DomainReport{}, Failed: []FailedFile{}, Skipped: []FailedFile{}, Metrics: []FileMetric{}, Limitations: []string{}}
+	rep := &FullReport{Domains: []DomainReport{}, Failed: []FailedFile{}, Skipped: []FailedFile{}, Metrics: []FileMetric{}, Limitations: []string{}, QualityWarnings: []string{}}
 	if o.Concurrency <= 0 {
 		o.Concurrency = 2
 	}
@@ -488,8 +488,7 @@ func incrementalScan(ctx context.Context, g *graph.Graph, o FullOptions, baseSha
 			break
 		}
 	}
-	rep.Limitations = append(run.extra, limitationsFor(run.structuralOK, len(rep.Failed))...)
-	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && run.structuralOK
+	run.finish(ctx, runErr)
 	return rep, runErr
 }
 

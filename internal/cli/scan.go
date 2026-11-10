@@ -89,6 +89,9 @@ func runScanFull(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot stri
 		if err := writeJSON(w, rep); err != nil {
 			return 1, fmt.Errorf("chronicle scan: write report: %w", err)
 		}
+		c := rep.ModelCoverage
+		fmt.Fprintf(os.Stderr, "model_coverage: sent=%d with_facts=%d empty=%d empty_with_candidates=%d failed=%d\n",
+			c.Sent, c.WithFacts, c.Empty, c.EmptyWithCandidates, c.Failed)
 		if opts.UsageOut != "" {
 			if data, err := json.MarshalIndent(rep, "", "  "); err != nil {
 				return 1, fmt.Errorf("chronicle scan: encode usage: %w", err)

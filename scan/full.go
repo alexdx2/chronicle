@@ -102,9 +102,54 @@ type FullReport struct {
 	Metrics         []FileMetric   `json:"metrics"`
 	Limitations     []string       `json:"limitations"`
 	Checks          []LayerCheck   `json:"checks,omitempty"`
-	// Complete: no failed files, the structural pass finished everywhere and
-	// the context was not cancelled.
+	// ModelCoverage says how much the model found; QualityWarnings are the
+	// limitations that are about answer quality (they are also in Limitations).
+	ModelCoverage   ModelCoverage `json:"model_coverage"`
+	QualityWarnings []string      `json:"quality_warnings"`
+	// Complete: every planned file was processed without failure, the
+	// structural pass finished everywhere and the context was not cancelled.
+	// It says nothing about how much the model found, except that a run of
+	// allEmptyIncomplete or more files in which it found nothing at all is not
+	// complete.
 	Complete bool `json:"complete"`
+}
+
+// allEmptyIncomplete is the number of files sent from which an answer of no
+// facts at all makes the run incomplete.
+const allEmptyIncomplete = 10
+
+// ModelCoverage counts the files sent to the model by what came back. Empty
+// counts the answers that held no fact (whatever the deterministic merge then
+// added); EmptyWithCandidates those among them where the parser found facts.
+type ModelCoverage struct {
+	Sent                int `json:"sent"`
+	WithFacts           int `json:"with_facts"`
+	Empty               int `json:"empty"`
+	EmptyWithCandidates int `json:"empty_with_candidates"`
+	Failed              int `json:"failed"`
+}
+
+// qualityWarnings are the limitations about answer quality.
+func qualityWarnings(c ModelCoverage) []string {
+	var out []string
+	if c.EmptyWithCandidates > 0 {
+		out = append(out, fmt.Sprintf("%d files: the model found nothing where the deterministic pass found facts", c.EmptyWithCandidates))
+	}
+	if c.Sent > 0 && c.WithFacts == 0 && c.Empty > 0 {
+		out = append(out, fmt.Sprintf("the model returned no facts for any of %d files", c.Sent))
+	}
+	return out
+}
+
+// finish fills the report's closing fields from what the run accumulated.
+func (r *fullRun) finish(ctx context.Context, runErr error) {
+	rep := r.rep
+	cov := r.coverage
+	rep.ModelCoverage = cov
+	rep.QualityWarnings = qualityWarnings(cov)
+	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
+	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK &&
+		!(cov.Sent >= allEmptyIncomplete && cov.WithFacts == 0 && cov.Empty > 0)
 }
 
 // scanExtractorID and the version string are the coverage identity the
@@ -117,7 +162,7 @@ const scanExtractorID = "chronicle-scan"
 // bootstrap, structural pass, then LLM extraction of every in-scope file that
 // has no coverage at its current blob.
 func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, error) {
-	rep := &FullReport{Domains: []DomainReport{}, Failed: []FailedFile{}, Skipped: []FailedFile{}, Metrics: []FileMetric{}, Limitations: []string{}}
+	rep := &FullReport{Domains: []DomainReport{}, Failed: []FailedFile{}, Skipped: []FailedFile{}, Metrics: []FileMetric{}, Limitations: []string{}, QualityWarnings: []string{}}
 	if g == nil {
 		return rep, errors.New("scan: FullScan needs a graph")
 	}
@@ -176,8 +221,7 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 			break
 		}
 	}
-	rep.Limitations = append(run.extra, limitationsFor(run.structuralOK, len(rep.Failed))...)
-	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && run.structuralOK
+	run.finish(ctx, runErr)
 	return rep, runErr
 }
 
@@ -213,6 +257,7 @@ type fullRun struct {
 	env       Env
 	head      string
 	rep       *FullReport
+	coverage  ModelCoverage
 
 	extra        []string // limitations beyond limitationsFor's
 	cat          *prompts.Catalog
@@ -647,12 +692,23 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 		for _, f := range res.Files {
 			switch {
 			case f.Status == "failed" || f.Status == "provider_error":
+				r.coverage.Sent++
+				r.coverage.Failed++
 				r.rep.Failed = append(r.rep.Failed, FailedFile{Path: f.Path, Error: f.Error, Domain: d.Key})
 			case f.Status == "skipped" && f.Error != "":
 				r.rep.Skipped = append(r.rep.Skipped, FailedFile{Path: f.Path, Error: f.Error, Domain: d.Key})
 			case f.Status == "cancelled", f.Status == "skipped":
 				// not done, not an error: the next run picks it up
 			default:
+				r.coverage.Sent++
+				if f.Facts > 0 && !f.ModelEmpty {
+					r.coverage.WithFacts++
+				} else {
+					r.coverage.Empty++
+					if f.ModelEmpty {
+						r.coverage.EmptyWithCandidates++
+					}
+				}
 				dr.Extracted++
 				r.extracted = append(r.extracted, f.Path)
 			}

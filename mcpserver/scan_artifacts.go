@@ -180,7 +180,10 @@ type OutboxCommitResult struct {
 	ErrorMsgs    []string `json:"error_msgs"`
 	Errors       int      `json:"errors"`
 	Imported     int      `json:"imported"`
-	RowsWritten  int      `json:"rows_written"`
+	// ModelEmpty lists the files whose answer held no fact and to which the
+	// deterministic merge added at least one.
+	ModelEmpty  []string `json:"model_empty,omitempty"`
+	RowsWritten int      `json:"rows_written"`
 }
 
 // CommitScanOutbox imports every artifact in <chronicleDir>/scan-outbox/<revisionID>/
@@ -205,6 +208,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	rowsWritten := 0
 	deduped := 0
 	droppedFacts := 0
+	var modelEmpty []string
 	errors := 0
 	var errMsgs []string
 	for _, entry := range entries {
@@ -260,8 +264,18 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		// Merge server-side AST facts with LLM facts for TypeScript and Prisma files.
 		// This ensures deterministic AST imports/from_type are present regardless of
 		// extractor model quality (evidence-first principle).
-		if ext.Status == "extracted" && !isFlow {
+		// An answer that says there is nothing to extract (no_runtime_architecture,
+		// config_only, type_only) does not erase what the parser found: the merge
+		// runs for those too, and a file that then holds facts is "extracted".
+		if mergesASTFacts[ext.Status] && !isFlow {
+			modelFacts := countFactsJSON(factsJSON)
 			factsJSON, ext.FromType = graph.MergeASTFactsJSON(ext.FilePath, factsJSON, ext.FromType, manifestTech)
+			if merged := countFactsJSON(factsJSON); merged > modelFacts && modelFacts == 0 {
+				modelEmpty = append(modelEmpty, ext.FilePath)
+			}
+			if ext.Status != "extracted" && countFactsJSON(factsJSON) > 0 {
+				ext.Status = "extracted"
+			}
 		}
 
 		errMsg := ext.ErrorMessage
@@ -333,7 +347,22 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		Dir:          outboxDir,
 		ErrorMsgs:    errMsgs,
 		DroppedFacts: droppedFacts,
+		ModelEmpty:   modelEmpty,
 	}, nil
+}
+
+// mergesASTFacts are the artifact statuses whose file gets the parser's facts.
+var mergesASTFacts = map[string]bool{
+	"extracted": true, "no_runtime_architecture": true, "config_only": true, "type_only": true,
+}
+
+// countFactsJSON is the number of elements of a JSON array of facts.
+func countFactsJSON(factsJSON string) int {
+	var fs []json.RawMessage
+	if json.Unmarshal([]byte(factsJSON), &fs) != nil {
+		return 0
+	}
+	return len(fs)
 }
 
 func commitScanOutboxHandler(g *graph.Graph) server.ToolHandlerFunc {

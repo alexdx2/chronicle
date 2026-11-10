@@ -637,3 +637,79 @@ func TestCommitScanOutbox_CandidateDecisionsAloneIsNoFacts(t *testing.T) {
 		t.Errorf("result = %+v", res)
 	}
 }
+
+const twoRouteController = `import { Controller, Get, Post } from '@nestjs/common';
+
+@Controller('tom')
+export class TomController {
+  @Get('status')
+  status() { return 'ok'; }
+
+  @Post('feed')
+  feed() { return 'fed'; }
+}
+`
+
+func TestCommitScanOutbox_NonExtractedStatusKeepsASTFacts(t *testing.T) {
+	for _, status := range []string{"no_runtime_architecture", "config_only", "type_only"} {
+		t.Run(status, func(t *testing.T) {
+			dir := t.TempDir()
+			setProjectRootForTest(t, dir)
+			g, rev, chronicleDir := outboxFixture(t, dir, map[string]string{"src/tom.controller.ts": twoRouteController}, nil)
+			outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
+			data, _ := json.Marshal(map[string]any{
+				"file_path": "src/tom.controller.ts", "status": status, "from_type": "",
+				"facts": []any{}, "revision_id": rev, "domain": "d",
+			})
+			if err := os.WriteFile(graph.OutboxArtifactPath(outboxDir, "src/tom.controller.ts"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+			if err != nil || res.Errors != 0 {
+				t.Fatalf("commit: %v %+v", err, res)
+			}
+			if len(res.ModelEmpty) != 1 || res.ModelEmpty[0] != "src/tom.controller.ts" {
+				t.Errorf("ModelEmpty = %v", res.ModelEmpty)
+			}
+			rows, err := g.Store().ListUnresolvedExtractions(rev, "d")
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows = %v err %v", rows, err)
+			}
+			if rows[0].Status != "extracted" {
+				t.Errorf("stored status = %q, want extracted", rows[0].Status)
+			}
+			var facts []map[string]any
+			if err := json.Unmarshal([]byte(rows[0].FactsJSON), &facts); err != nil {
+				t.Fatal(err)
+			}
+			endpoints := 0
+			for _, f := range facts {
+				if f["kind"] == "endpoint" && f["origin"] == "ast" {
+					endpoints++
+				}
+			}
+			if endpoints != 2 {
+				t.Errorf("ast endpoints = %d in %s, want 2", endpoints, rows[0].FactsJSON)
+			}
+		})
+	}
+}
+
+func TestCommitScanOutbox_NonExtractedWithoutASTFactsKeepsItsStatus(t *testing.T) {
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir, map[string]string{"README.md": "# hi\n"}, nil)
+	outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
+	data, _ := json.Marshal(map[string]any{"file_path": "README.md", "status": "no_runtime_architecture", "facts": []any{}, "revision_id": rev, "domain": "d"})
+	if err := os.WriteFile(graph.OutboxArtifactPath(outboxDir, "README.md"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+	if err != nil || res.Errors != 0 || len(res.ModelEmpty) != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	rows, _ := g.Store().ListExtractions(rev, "d")
+	if len(rows) != 1 || rows[0].Status != "no_runtime_architecture" {
+		t.Errorf("rows = %+v", rows)
+	}
+}

@@ -935,3 +935,119 @@ func TestFullScan_InterruptedConfigRereadKeepsDerivedCall(t *testing.T) {
 		t.Errorf("Retired = %d, want 0", rep.Domains[0].Retired)
 	}
 }
+
+const emptyAnswer = `{"status":"no_runtime_architecture","facts":[]}`
+
+func manyFiles(n int) map[string]string {
+	f := map[string]string{}
+	for i := 1; i <= n; i++ {
+		f[fmt.Sprintf("src/f%d.ts", i)] = fmt.Sprintf("export const f%d = %d;\n", i, i)
+	}
+	return f
+}
+
+func allAnswers(files map[string]string, answer string) *answerBackend {
+	b := &answerBackend{answers: map[string]string{}}
+	for p := range files {
+		b.answers[p] = answer
+	}
+	return b
+}
+
+func TestFullScan_AllEmptyAnswersIsIncomplete(t *testing.T) {
+	files := manyFiles(12)
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete {
+		t.Fatal("a run in which the model found nothing for 12 files must not be complete")
+	}
+	if !containsStr(rep.Limitations, "the model returned no facts for any of 12 files") {
+		t.Fatalf("limitations = %v", rep.Limitations)
+	}
+	if !containsStr(rep.QualityWarnings, "the model returned no facts for any of 12 files") {
+		t.Fatalf("quality_warnings = %v", rep.QualityWarnings)
+	}
+}
+
+func TestFullScan_FewerThanTenFilesAllEmptyWarns(t *testing.T) {
+	files := fiveFiles()
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Complete {
+		t.Fatalf("five empty files stay complete: limitations = %v", rep.Limitations)
+	}
+	if want := (ModelCoverage{Sent: 5, WithFacts: 0, Empty: 5}); rep.ModelCoverage != want {
+		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+	if !containsStr(rep.QualityWarnings, "the model returned no facts for any of 5 files") {
+		t.Fatalf("quality_warnings = %v", rep.QualityWarnings)
+	}
+}
+
+const astRouteSource = `import { Controller, Get } from '@nestjs/common';
+
+@Controller('tom')
+export class TomController {
+  @Get('status')
+  status() { return 'ok'; }
+}
+`
+
+func coverageFiles() map[string]string {
+	f := fiveFiles()
+	f["src/tom.controller.ts"] = astRouteSource
+	return f
+}
+
+func TestFullScan_ModelCoverageCounts(t *testing.T) {
+	files := coverageFiles()
+	e := newScanRepoT(t, files, true)
+	// f1..f3 have facts, f4 is empty, tom.controller.ts is empty but the parser finds its route, f5 fails.
+	ab := &answerBackend{answers: map[string]string{
+		"src/f1.ts": ctrlAnswer("/a"), "src/f2.ts": ctrlAnswer("/b"), "src/f3.ts": ctrlAnswer("/c"),
+		"src/f4.ts": emptyAnswer, "src/tom.controller.ts": emptyAnswer, "src/f5.ts": "not json",
+	}}
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ModelCoverage{Sent: 6, WithFacts: 3, Empty: 2, EmptyWithCandidates: 1, Failed: 1}
+	if rep.ModelCoverage != want {
+		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+}
+
+func TestFullScan_ModelEmptyIsReported(t *testing.T) {
+	files := fiveFiles()
+	files["src/tom.controller.ts"] = astRouteSource
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/tom.controller.ts"] = emptyAnswer
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range rep.Metrics {
+		if m.Path == "src/tom.controller.ts" {
+			found = m.ModelEmpty
+		} else if m.ModelEmpty {
+			t.Errorf("%s is marked model_empty", m.Path)
+		}
+	}
+	if !found {
+		t.Fatalf("metrics = %+v", rep.Metrics)
+	}
+	if !containsStr(rep.Limitations, "1 files: the model found nothing where the deterministic pass found facts") {
+		t.Fatalf("limitations = %v", rep.Limitations)
+	}
+	if !rep.Complete {
+		t.Fatalf("one empty answer keeps the run complete: %v", rep.Limitations)
+	}
+}

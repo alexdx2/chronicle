@@ -15,6 +15,8 @@ type FileMetric struct {
 	Bytes      int64     `json:"bytes"`
 	Parts      int       `json:"parts"` // number of window parts; 1 = the file whole
 	Facts      int       `json:"facts"`
+	ModelEmpty bool      `json:"model_empty,omitempty"`
+	Dropped    int       `json:"dropped_facts,omitempty"`
 	At         time.Time `json:"at"`
 }
 
@@ -24,7 +26,7 @@ func MetricsFrom(model string, files []headless.FileUsage, at time.Time) []FileM
 	out := make([]FileMetric, 0, len(files))
 	for _, f := range files {
 		out = append(out, FileMetric{Path: f.Path, Status: f.Status, Model: model,
-			DurationMS: f.DurationMS, Bytes: f.Bytes, Parts: f.Parts, Facts: f.Facts, At: at})
+			DurationMS: f.DurationMS, Bytes: f.Bytes, Parts: f.Parts, Facts: f.Facts, ModelEmpty: f.ModelEmpty, Dropped: f.Dropped, At: at})
 	}
 	return out
 }

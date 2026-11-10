@@ -101,6 +101,9 @@ type FileUsage struct {
 	Parts int `json:"parts,omitempty"`
 	// Facts is the number of facts left after sanitizeFacts.
 	Facts int `json:"facts,omitempty"`
+	// ModelEmpty: the model returned no fact and the deterministic merge added
+	// at least one.
+	ModelEmpty bool `json:"model_empty,omitempty"`
 }
 
 // RunResult summarizes a headless run.
@@ -338,6 +341,16 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			res.Commit.Deduped += cr.Deduped
 			res.Commit.Errors += cr.Errors
 			res.Commit.DroppedFacts += cr.DroppedFacts
+			res.Commit.ModelEmpty = append(res.Commit.ModelEmpty, cr.ModelEmpty...)
+			for _, list := range [][]FileUsage{res.Files, files} {
+				for i := range list {
+					for _, p := range cr.ModelEmpty {
+						if list[i].Path == p {
+							list[i].ModelEmpty = true
+						}
+					}
+				}
+			}
 			res.Commit.Dir = cr.Dir
 			res.Commit.ErrorMsgs = append(res.Commit.ErrorMsgs, cr.ErrorMsgs...)
 			// A file whose answer the commit refused (too many facts) is a
