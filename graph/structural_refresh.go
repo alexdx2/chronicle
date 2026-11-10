@@ -267,6 +267,10 @@ func (g *Graph) StructuralRefresh(in StructuralInput) (*StructuralResult, error)
 	}
 
 	if len(extracted) > 0 {
+		// The commit being read is the source of record: a channel's file is
+		// classified from that commit's bytes, not from the working tree.
+		g.channelSourceReader = readFile
+		defer func() { g.channelSourceReader = nil }()
 		rr, err := structuralResolveFn(g, in.DomainKey, revID, ResolveOptions{
 			Deterministic:    true,
 			ExtractorID:      structural.ExtractorID,

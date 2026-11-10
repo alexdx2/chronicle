@@ -520,6 +520,9 @@ func nodeProvenanceText(n *VNode) string {
 	if n.Status != "" && n.Status != "active" && !(n.Domain != "" && n.Status == "external") {
 		parts = append(parts, n.Status)
 	}
+	if n.Type == "topic" && n.ChannelClass == "unknown" {
+		parts = append(parts, "transport unknown")
+	}
 	if n.EvidenceCount == 0 && n.EvidenceRejected > 0 {
 		parts = append(parts, "evidence rejected")
 		return strings.Join(parts, " · ")

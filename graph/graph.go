@@ -39,6 +39,12 @@ type Graph struct {
 	// being resolved imports from outside the repository: a call that names
 	// one of them reaches another package, not a local function.
 	currentFilePkgImports map[string]bool
+	// currentFileImportSpecs are the import specifiers of the file being
+	// resolved, as stated (channel classification matches them by package).
+	currentFileImportSpecs []string
+	// channelSourceReader, when set (the structural phase), reads a file's
+	// source from the commit being scanned for channel classification.
+	channelSourceReader func(path string) ([]byte, error)
 	// ensuredNodeIDs are the nodes the facts of this resolve named through the
 	// ensure-node path; the end-of-resolve pass looks at them for rejected-only
 	// support.

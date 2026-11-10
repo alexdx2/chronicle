@@ -67,6 +67,8 @@ var infraImages = map[string]string{
 	"clickhouse": "database", "cockroachdb": "database", "timescaledb": "database", "mssql": "database", "sqlserver": "database",
 	"redis": "cache", "memcached": "cache", "valkey": "cache", "keydb": "cache",
 	"kafka": "broker", "redpanda": "broker", "rabbitmq": "broker", "nats": "broker", "pulsar": "broker", "activemq": "broker",
+	// broker client packages: a file that imports one talks to a broker
+	"kafkajs": "broker", "amqplib": "broker", "bullmq": "broker", "@nestjs/microservices": "broker",
 	"zookeeper": "infrastructure", "minio": "infrastructure", "nginx": "infrastructure", "traefik": "infrastructure",
 	"caddy": "infrastructure", "haproxy": "infrastructure", "mailhog": "infrastructure", "localstack": "infrastructure",
 	"centrifugo": "infrastructure", "prometheus": "infrastructure", "grafana": "infrastructure", "jaeger": "infrastructure",
@@ -79,6 +81,9 @@ var infraImages = map[string]string{
 // are looked through ("orders-db" → database).
 func InfraTypeForName(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
+	if t, ok := infraImages[n]; ok { // a scoped package name is matched whole
+		return t
+	}
 	if i := strings.LastIndex(n, "/"); i >= 0 {
 		n = n[i+1:]
 	}

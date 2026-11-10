@@ -19,6 +19,7 @@ const (
 	reasonBudget     = "budget"
 	reasonDependency = "dependency"
 	reasonDeclared   = "declared"
+	reasonLocalEvent = "local event"
 )
 
 // PresetBudget is the number of cards (free nodes, framed members and
@@ -95,6 +96,24 @@ func applyUnownedCodeRule(view *View, pinned map[string]bool) {
 			continue
 		}
 		hideNode(n, reasonUnowned)
+		hidden[n.Key] = true
+	}
+	stripEdgesTouching(view, hidden)
+}
+
+// applyLocalChannelRule hides, on container views (c1/c2/services), a topic
+// the scan proved to be an in-process or socket event: it is not a
+// conversation between containers. Only a recorded "local" class hides; an
+// unknown channel is drawn (and says so), and a topic with no recorded class
+// is left as it was.
+func applyLocalChannelRule(view *View, keep map[string]bool) {
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.Type != "topic" || n.ChannelClass != "local" || keep[n.Key] || n.RenderMode == string(salience.RenderHidden) {
+			continue
+		}
+		hideNode(n, reasonLocalEvent)
 		hidden[n.Key] = true
 	}
 	stripEdgesTouching(view, hidden)

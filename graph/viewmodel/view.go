@@ -170,6 +170,10 @@ type VNode struct {
 	// never disagree; empty for a healthy card.
 	Signal string    `json:"signal,omitempty"`
 	Marks  []MarkRef `json:"marks,omitempty"`
+	// ChannelClass is, for a topic, what the scan proved about its
+	// transport: "broker", "local" or "unknown". Empty on a graph scanned
+	// before channels were classified.
+	ChannelClass string `json:"channel_class,omitempty"`
 }
 
 // VEdge is a rendered arrow. With collapse=true, From/To are group keys (or
@@ -1109,6 +1113,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// Membership is computed for every grouping (C1 needs it to tell a
 	// broker that carries topics from one nobody uses); only service
 	// grouping turns the broker into a frame.
+	topicClass := topicChannelClasses(domEdges, nodeByID)
 	brokerOf := make(map[int64]int64)     // topic id → broker id
 	brokerBasis := make(map[int64]string) // broker id → basis note ("" = evidence)
 	{
@@ -1134,7 +1139,10 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			// basis (the only declared broker) says that, not the strongest.
 			topicIDs := make([]int64, 0)
 			for id := range inView {
-				if n := nodeByID[id]; n.NodeType == "topic" && brokerOf[id] == 0 {
+				// A channel whose class is recorded and is not "broker" has no
+				// transport to be framed by; a topic with no recorded class
+				// (a graph scanned before classes) keeps today's inference.
+				if n := nodeByID[id]; n.NodeType == "topic" && brokerOf[id] == 0 && (topicClass[id] == "" || topicClass[id] == "broker") {
 					topicIDs = append(topicIDs, id)
 				}
 			}
@@ -2270,6 +2278,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			RenderMode: string(sal.RenderMode),
 
 			SalienceReason: sal.Reason,
+			ChannelClass:   topicClass[id],
 		}
 		nodeProvenance(&vn, n, nodeEvidence(id))
 		view.Nodes = append(view.Nodes, vn)
@@ -2720,6 +2729,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	}
 	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
 		applyUnownedCodeRule(view, keepKeys)
+	}
+	if spec.Layout.Preset == "c1" || spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
+		applyLocalChannelRule(view, keepKeys)
 	}
 	// Only a grouped view has frames to be missing from: a path, a flow or
 	// a hand-picked selection draws every card free by design.

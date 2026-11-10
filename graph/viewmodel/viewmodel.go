@@ -309,6 +309,33 @@ func declaredTransport(n store.NodeRow) (string, bool) {
 	return t, ok && t != ""
 }
 
+// topicChannelClasses folds, per topic, the channel_class its publish and
+// consume edges carry (broker > unknown > local). A topic none of whose edges
+// carries a class is absent from the map: its graph was scanned before
+// channels were classified.
+func topicChannelClasses(edges []store.EdgeRow, nodeByID map[int64]*store.NodeRow) map[int64]string {
+	rank := map[string]int{"local": 1, "unknown": 2, "broker": 3}
+	out := map[int64]string{}
+	for i := range edges {
+		e := &edges[i]
+		if !e.Active || (e.EdgeType != "PUBLISHES_TOPIC" && e.EdgeType != "CONSUMES_TOPIC") || e.Metadata == "" || e.Metadata == "{}" {
+			continue
+		}
+		if n := nodeByID[e.ToNodeID]; n == nil || n.NodeType != "topic" {
+			continue
+		}
+		var meta map[string]any
+		if json.Unmarshal([]byte(e.Metadata), &meta) != nil {
+			continue
+		}
+		c, _ := meta["channel_class"].(string)
+		if rank[c] > rank[out[e.ToNodeID]] {
+			out[e.ToNodeID] = c
+		}
+	}
+	return out
+}
+
 // topicTransport returns the transport string for a topic node.
 // Falls back to: metadata.transport → "queue" if name contains "queue" → "kafka".
 func topicTransport(n store.NodeRow) string {

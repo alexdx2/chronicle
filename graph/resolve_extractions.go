@@ -641,6 +641,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		// making CONTAINS edges deterministic and immune to same-class-name collisions.
 		g.currentFileImportMap = buildFileImportMap(ff.filePath, ff.facts)
 		g.currentFilePkgImports = buildFilePackageImports(ff.facts)
+		g.currentFileImportSpecs = fileImportSpecifiers(ff.facts)
 		g.currentFilePath = ff.filePath
 		g.detSetFile(ff.filePath, ff.extractionID)
 		// Definitions before references within a file: a model_relation processed
@@ -673,6 +674,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		}
 		g.currentFileImportMap = nil
 		g.currentFilePkgImports = nil
+		g.currentFileImportSpecs = nil
 		g.currentFilePath = ""
 	}
 
@@ -2080,7 +2082,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			FromNodeID: fromID, ToNodeID: toID,
 			EdgeType: "PUBLISHES_TOPIC", DerivationKind: "hard", Active: true,
 			LastSeenRevisionID: revisionID, Confidence: 0.95, Freshness: 1.0, TrustScore: 0.95,
-			Metadata: "{}", ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
+			Metadata: g.channelEdgeMetadata(fact, edgeKey, revisionID), ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
 		})
 		if err == nil {
 			counts.edges++
@@ -2155,7 +2157,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			ToNodeID:   toID,
 			EdgeType:   "CONSUMES_TOPIC", DerivationKind: "hard", Active: true,
 			LastSeenRevisionID: revisionID, Confidence: 0.95, Freshness: 1.0, TrustScore: 0.95,
-			Metadata: "{}", ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
+			Metadata: g.channelEdgeMetadata(fact, edgeKey, revisionID), ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
 		})
 		if err == nil {
 			counts.edges++

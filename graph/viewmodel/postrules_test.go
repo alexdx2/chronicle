@@ -368,3 +368,93 @@ func TestPostRules_DeclaredRuleKeepsSubjects(t *testing.T) {
 		t.Fatalf("subject not in view: %+v", v.Nodes)
 	}
 }
+
+func (f *prFixture) classedTopic(key, name, class string) {
+	id := f.nodeMeta(key, "contract", "topic", name, "", "{}")
+	if _, err := f.st.AddEvidence(store.EvidenceRow{TargetKind: "node", NodeID: id, SourceKind: "file", FilePath: "api/src/x.ts", LineStart: 1,
+		ExtractorID: "ts", ExtractorVersion: "1", Confidence: 0.9, EvidenceStatus: "valid", EvidencePolarity: "positive", Metadata: "{}"}); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, svc := range []string{"service:service:d:api", "service:service:d:web"} {
+		meta := "{}"
+		if class != "" {
+			meta = `{"channel_class":"` + class + `"}`
+		}
+		if _, err := f.st.UpsertEdge(store.EdgeRow{EdgeKey: svc + "->" + key + ":PUBLISHES_TOPIC", FromNodeID: f.ids[svc], ToNodeID: f.ids[key],
+			FromNodeKey: svc, ToNodeKey: key, EdgeType: "PUBLISHES_TOPIC", DerivationKind: "hard", Active: true, Confidence: 0.9, Freshness: 1, TrustScore: 0.9,
+			Metadata: meta, LastSeenRevisionID: f.rev}); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func channelFixture(t *testing.T, classes map[string]string) *prFixture {
+	f := newPRFixture(t)
+	f.node("service:service:d:api", "service", "service", "api", "api/package.json")
+	f.node("service:service:d:web", "service", "service", "web", "web/package.json")
+	f.node("infra:broker:d:kafka", "infra", "broker", "kafka", "")
+	for name, c := range classes {
+		f.classedTopic("contract:topic:d:"+name, name, c)
+	}
+	return f
+}
+
+func nodeNamed(v *View, name string) *VNode {
+	for i := range v.Nodes {
+		if v.Nodes[i].Name == name {
+			return &v.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func TestPostRules_LocalEventHiddenOnC2(t *testing.T) {
+	f := channelFixture(t, map[string]string{"message": "local", "orders": "broker"})
+	c2, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nodeNamed(c2, "message"); n == nil || n.RenderMode != "hidden" || n.SalienceReason != "local event" {
+		t.Fatalf("c2 message: %+v", n)
+	}
+	if n := nodeNamed(c2, "orders"); n == nil || n.RenderMode == "hidden" {
+		t.Fatalf("c2 orders must be drawn: %+v", n)
+	}
+	c3, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nodeNamed(c3, "message"); n == nil || n.RenderMode == "hidden" {
+		t.Fatalf("c3 message must be drawn: %+v", n)
+	}
+}
+
+func TestPostRules_UnknownChannelDrawnWithSignal(t *testing.T) {
+	f := channelFixture(t, map[string]string{"close": "unknown", "orders": "broker"})
+	c2, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := nodeNamed(c2, "close")
+	if n == nil || n.RenderMode == "hidden" {
+		t.Fatalf("unknown channel must be drawn: %+v", n)
+	}
+	if n.Signal != "transport unknown" {
+		t.Errorf("signal %q", n.Signal)
+	}
+	if n.Group == "infra:broker:d:kafka" {
+		t.Errorf("unknown channel inside the broker frame")
+	}
+	if o := nodeNamed(c2, "orders"); o == nil || o.Group != "infra:broker:d:kafka" || o.Signal != "" {
+		t.Errorf("broker topic keeps its frame: %+v", o)
+	}
+}
+
+// A graph scanned before channel classes existed keeps today's rendering.
+func TestPostRules_ClasslessGraphUnchanged(t *testing.T) {
+	f := channelFixture(t, map[string]string{"orders": ""})
+	c2, _ := BuildPreset(f.st, "c2", "d", "")
+	if o := nodeNamed(c2, "orders"); o == nil || o.Group != "infra:broker:d:kafka" || o.Signal != "" || o.RenderMode == "hidden" {
+		t.Errorf("classless topic changed: %+v", o)
+	}
+}
