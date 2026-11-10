@@ -103,3 +103,39 @@ func TestCleanModelFacts_WrapperBeyondBoundIsDropped(t *testing.T) {
 		t.Errorf("out=%s dropped=%d err=%v", out, dropped, err)
 	}
 }
+
+func TestCleanModelFacts_ObjectFormIsExpandedAndFlat(t *testing.T) {
+	in := `{"candidate_decisions":[{"candidate_id":"c1","decision":"accept","fact":{"kind":"injects","to":"A","origin":"ast"}}],"additional_facts":[{"kind":"injects","to":"B","origin":"ast"}]}`
+	out, dropped, err := CleanModelFacts(in, false)
+	if err != nil || dropped != 0 {
+		t.Fatalf("err=%v dropped=%d", err, dropped)
+	}
+	if !strings.HasPrefix(out, "[") || strings.Contains(out, "origin") || strings.Contains(out, "additional_facts") {
+		t.Errorf("out = %s", out)
+	}
+	if strings.Count(out, `"kind":"injects"`) != 2 {
+		t.Errorf("out = %s", out)
+	}
+}
+
+func TestCleanModelFacts_ObjectFormCapped(t *testing.T) {
+	facts := make([]string, 401)
+	for i := range facts {
+		facts[i] = fmt.Sprintf(`{"kind":"import","to":"m%d"}`, i)
+	}
+	_, _, err := CleanModelFacts(`{"candidate_decisions":[],"additional_facts":[`+strings.Join(facts, ",")+`]}`, false)
+	if !errors.Is(err, ErrTooManyFacts) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestCleanModelFacts_NotFactsIsAnError(t *testing.T) {
+	for _, in := range []string{`42`, `"x"`, `{"foo":1}`, `true`} {
+		if _, _, err := CleanModelFacts(in, false); !errors.Is(err, ErrNotFacts) {
+			t.Errorf("%s: err = %v", in, err)
+		}
+	}
+	if out, _, err := CleanModelFacts(`{"candidate_decisions":[],"additional_facts":[]}`, false); err != nil || out != "[]" && out != "null" {
+		t.Errorf("empty structured: out=%q err=%v", out, err)
+	}
+}

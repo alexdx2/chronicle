@@ -10,6 +10,9 @@ import (
 // MaxModelFactsPerFile is the largest answer one file may contribute.
 const MaxModelFactsPerFile = 400
 
+// ErrNotFacts is returned for an answer that is not a list of facts.
+var ErrNotFacts = errors.New("facts are not a list of facts")
+
 // maxFactWrapperDepth bounds how many candidate wrappers one fact may nest.
 const maxFactWrapperDepth = 4
 
@@ -30,15 +33,16 @@ var modelFactKinds = map[string]bool{
 // drops facts whose kind is neither a schema kind nor an alias spelling the
 // resolver maps (flow facts are kept only when allowFlow), and fails with
 // ErrTooManyFacts above MaxModelFactsPerFile. dropped counts removed facts.
-// Input that is not a JSON array is returned unchanged: later stages report it
-// as they always did.
+// Empty input stays empty; input that cannot be read as facts is ErrNotFacts.
 func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped int, err error) {
-	if strings.TrimSpace(factsJSON) == "" {
-		return factsJSON, 0, nil
+	if t := strings.TrimSpace(factsJSON); t == "" || t == "null" {
+		return "", 0, nil
 	}
+	// Expand the object form the way the resolver does, then clean: the
+	// result is always a flat array of flat facts.
 	var facts []json.RawMessage
-	if json.Unmarshal([]byte(factsJSON), &facts) != nil {
-		return factsJSON, 0, nil
+	if json.Unmarshal([]byte(expandStructuredFacts(factsJSON)), &facts) != nil {
+		return factsJSON, 0, ErrNotFacts
 	}
 	if len(facts) > MaxModelFactsPerFile {
 		return factsJSON, 0, fmt.Errorf("%w: %d facts, at most %d", ErrTooManyFacts, len(facts), MaxModelFactsPerFile)

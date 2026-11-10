@@ -318,3 +318,112 @@ func TestCommitScanOutbox_NestedWrapperOriginDoesNotBecomeAST(t *testing.T) {
 		t.Fatal("no INJECTS evidence")
 	}
 }
+
+// commitAndResolveInjects commits one artifact whose raw "facts" value is given
+// and checks the INJECTS evidence is the model's, not the structural tier's.
+func commitAndResolveInjects(t *testing.T, rawFacts any) (*graph.Graph, int64) {
+	t.Helper()
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir,
+		map[string]string{"src/a.ts": "export class A {}\n", "src/ghost.ts": "export class Ghost {}\n"},
+		map[string][]any{"src/ghost.ts": {map[string]any{"kind": "provides", "name": "Ghost"}}})
+	data, _ := json.Marshal(map[string]any{
+		"file_path": "src/a.ts", "status": "extracted", "from_type": "provider",
+		"facts": rawFacts, "revision_id": rev, "domain": "d",
+	})
+	outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
+	if err := os.WriteFile(graph.OutboxArtifactPath(outboxDir, "src/a.ts"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true); err != nil || res.Errors != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	rows, _ := g.Store().ListExtractions(rev, "d")
+	for _, r := range rows {
+		if r.FilePath != "src/a.ts" {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(r.FactsJSON), "[") || strings.Contains(strings.ToLower(r.FactsJSON), "origin\":\"ast") {
+			t.Errorf("stored facts_json must be a flat array without origin ast: %s", r.FactsJSON)
+		}
+	}
+	if _, err := g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	edges, _ := g.Store().ListEdges(store.EdgeFilter{})
+	checked := 0
+	for _, e := range edges {
+		if e.EdgeType != "INJECTS" {
+			continue
+		}
+		evs, _ := g.Store().ListEvidenceByEdge(e.EdgeID)
+		for _, ev := range evs {
+			checked++
+			if ev.ExtractorID != "chronicle-scan" {
+				t.Errorf("extractor_id = %q; want chronicle-scan", ev.ExtractorID)
+			}
+		}
+		if e.Confidence > 0.65 {
+			t.Errorf("confidence = %v", e.Confidence)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no INJECTS evidence")
+	}
+	return g, rev
+}
+
+func TestCommitScanOutbox_ObjectFormOriginDoesNotBecomeAST(t *testing.T) {
+	spoof := map[string]any{"kind": "injects", "from": "A", "to": "Ghost", "origin": "ast"}
+	obj := map[string]any{"candidate_decisions": []any{}, "additional_facts": []any{spoof}}
+	t.Run("additional_facts", func(t *testing.T) { commitAndResolveInjects(t, obj) })
+	t.Run("wrapper in candidate_decisions", func(t *testing.T) {
+		commitAndResolveInjects(t, map[string]any{
+			"candidate_decisions": []any{map[string]any{"candidate_id": "c1", "decision": "accept", "fact": spoof}},
+			"additional_facts":    []any{},
+		})
+	})
+	t.Run("object as a JSON string", func(t *testing.T) {
+		b, _ := json.Marshal(obj)
+		commitAndResolveInjects(t, string(b))
+	})
+}
+
+func commitOneArtifactRaw(t *testing.T, rawFacts any) *OutboxCommitResult {
+	t.Helper()
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir, map[string]string{"src/a.ts": "export class A {}\n"}, nil)
+	data, _ := json.Marshal(map[string]any{
+		"file_path": "src/a.ts", "status": "extracted", "from_type": "provider",
+		"facts": rawFacts, "revision_id": rev, "domain": "d",
+	})
+	outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
+	if err := os.WriteFile(graph.OutboxArtifactPath(outboxDir, "src/a.ts"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestCommitScanOutbox_ObjectFormIsCapped(t *testing.T) {
+	facts := make([]any, 401)
+	for i := range facts {
+		facts[i] = map[string]any{"kind": "import", "to": fmt.Sprintf("m%d", i)}
+	}
+	res := commitOneArtifactRaw(t, map[string]any{"candidate_decisions": []any{}, "additional_facts": facts})
+	if res.Errors != 1 || len(res.ErrorMsgs) == 0 || !strings.Contains(res.ErrorMsgs[0], "too many facts") {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestCommitScanOutbox_GarbageFactsFailTheFile(t *testing.T) {
+	res := commitOneArtifactRaw(t, 42)
+	if res.Errors != 1 || res.Imported != 0 {
+		t.Errorf("result = %+v", res)
+	}
+}

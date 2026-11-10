@@ -3866,11 +3866,11 @@ func (g *Graph) detectContainsCycles(domainKey string, revisionID int64) {
 	}
 }
 
-// normalizeFacts rewrites common LLM field name variations to canonical names.
-// LLMs (especially cheap models) invent field names like "from", "module", "source",
-// "specifier", "url", "path", "items", "queue", "event_type" instead of the canonical
-// "to", "target", "symbols". This normalizes them before JSON unmarshal.
-func normalizeFacts(raw string) string {
+// expandStructuredFacts turns the structured enrichment form
+// {"candidate_decisions":[...], "additional_facts":[...]} into one array of
+// facts. Anything else is returned trimmed and unchanged. CleanModelFacts uses
+// the same step, so what is cleaned is what the resolver reads.
+func expandStructuredFacts(raw string) string {
 	raw = strings.TrimSpace(raw)
 
 	// Handle structured enrichment output: {"candidate_decisions":[], "additional_facts":[]}
@@ -3898,7 +3898,15 @@ func normalizeFacts(raw string) string {
 			}
 		}
 	}
+	return raw
+}
 
+// normalizeFacts rewrites common LLM field name variations to canonical names.
+// LLMs (especially cheap models) invent field names like "from", "module", "source",
+// "specifier", "url", "path", "items", "queue", "event_type" instead of the canonical
+// "to", "target", "symbols". This normalizes them before JSON unmarshal.
+func normalizeFacts(raw string) string {
+	raw = expandStructuredFacts(raw)
 	var arr []map[string]any
 	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
 		return raw // not an array of objects, return as-is

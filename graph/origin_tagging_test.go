@@ -133,3 +133,34 @@ func TestResolveExtractions_OriginDrivesEvidenceExtractorID(t *testing.T) {
 		}
 	}
 }
+
+// An AST fact vouches for a model fact only when they speak of the same
+// source: a matching target with a different "from" is a different claim.
+func TestUnionFacts_DifferentFromIsNotCorroborated(t *testing.T) {
+	astFacts := []map[string]any{{"kind": "injects", "from": "A", "to": "Ghost"}}
+	llmFacts := []map[string]any{{"kind": "injects", "from": "B", "to": "Ghost"}}
+	result := unionFacts(astFacts, llmFacts)
+	if len(result) != 2 {
+		t.Fatalf("want the AST fact and the model fact, got %v", result)
+	}
+	for _, f := range result {
+		from, _ := f["from"].(string)
+		origin, _ := f["origin"].(string)
+		switch from {
+		case "A":
+			if origin != "ast" {
+				t.Errorf("AST fact origin = %q; want ast", origin)
+			}
+		case "B":
+			if origin != "" {
+				t.Errorf("model fact with another source got origin %q; want untagged", origin)
+			}
+		}
+	}
+	// Absent or equal from still corroborates.
+	llmFacts = []map[string]any{{"kind": "injects", "to": "Ghost"}}
+	result = unionFacts([]map[string]any{{"kind": "injects", "from": "A", "to": "Ghost"}}, llmFacts)
+	if len(result) != 1 || result[0]["origin"] != "ast+llm" {
+		t.Errorf("absent from must corroborate: %v", result)
+	}
+}

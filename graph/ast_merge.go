@@ -259,12 +259,21 @@ func unionFacts(astFacts, llmFacts []map[string]any) []map[string]any {
 	}
 
 	// For each AST fact that matches an LLM fact, copy AST-only fields to the LLM fact.
-	for _, astF := range astFacts {
+	corroborated := make([]bool, len(astFacts))
+	for ai, astF := range astFacts {
 		idx, dup := llmByKey[factKey(astF)]
 		if !dup {
 			continue
 		}
 		llmF := llmFacts[idx]
+		// Same target is not enough: a model fact about another source is
+		// another claim and must not inherit the structural tier.
+		if lf, _ := llmF["from"].(string); lf != "" {
+			if af, _ := astF["from"].(string); af != lf {
+				continue
+			}
+		}
+		corroborated[ai] = true
 		// The surviving LLM fact is corroborated by AST — mark it.
 		llmF["origin"] = "ast+llm"
 		// Copy fields present in AST but absent in LLM.
@@ -284,12 +293,8 @@ func unionFacts(astFacts, llmFacts []map[string]any) []map[string]any {
 
 	var result []map[string]any
 	// Add AST facts that don't have a matching LLM fact.
-	llmKeys := make(map[string]bool, len(llmFacts))
-	for _, f := range llmFacts {
-		llmKeys[factKey(f)] = true
-	}
-	for _, f := range astFacts {
-		if !llmKeys[factKey(f)] {
+	for i, f := range astFacts {
+		if !corroborated[i] {
 			f["origin"] = "ast"
 			result = append(result, f)
 		}

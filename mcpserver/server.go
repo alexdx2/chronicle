@@ -1135,6 +1135,7 @@ func importExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 
 		imported := 0
 		errors := 0
+		gates := map[int64]flowGate{}
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
@@ -1177,7 +1178,12 @@ func importExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 				role = "llm_vote"
 			}
 
-			cleanFacts, _, cerr := cleanModelFacts(newFlowGate(g, rev), ext.FilePath, 0, ext.Facts)
+			fg, ok := gates[rev]
+			if !ok {
+				fg = newFlowGate(g, rev)
+				gates[rev] = fg
+			}
+			cleanFacts, _, cerr := cleanModelFacts(fg, ext.FilePath, 0, ext.Facts)
 			if cerr != nil {
 				errors++
 				if errors <= 3 {
