@@ -273,3 +273,27 @@ func TestSaveExtraction_RowWithModelFactsStillDedups(t *testing.T) {
 		t.Fatalf("parser-only over parser-only: written=%v id=%d first=%d err=%v", written, id, first, err)
 	}
 }
+
+func TestListUnresolvedExtractions_CarriesMetadata(t *testing.T) {
+	s := openTestDB(t)
+	rev, _ := s.CreateRevision("d", "", "m1", "manual", "full", "{}")
+	id, _, err := s.SaveExtractionAt(rev, "d", "a.ts", "blobA", "extracted", "", `[{"kind":"endpoint","to":"/a"}]`, "", "single", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateExtractionMetadata(id, map[string]any{"model": "fake:fake"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, list := range map[string]func() ([]ExtractionRow, error){
+		"ListUnresolvedExtractions":       func() ([]ExtractionRow, error) { return s.ListUnresolvedExtractions(rev, "d") },
+		"ListUnresolvedExtractionsByRole": func() ([]ExtractionRow, error) { return s.ListUnresolvedExtractionsByRole(rev, "d", "single") },
+	} {
+		rows, err := list()
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s: %v %v", name, rows, err)
+		}
+		if !strings.Contains(rows[0].Metadata, `"model":"fake:fake"`) {
+			t.Errorf("%s: metadata = %q, want the model", name, rows[0].Metadata)
+		}
+	}
+}

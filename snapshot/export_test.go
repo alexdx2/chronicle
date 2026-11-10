@@ -634,16 +634,16 @@ func TestExport_ScanCoverageKeepsItsOwnBlob(t *testing.T) {
 	}
 }
 
-// A snapshot without per-extractor blobs keeps its content id: the optional
-// field is omitted when empty, so re-encoding is byte-identical.
+// A snapshot without per-extractor blobs keeps its content id: the expected
+// value was computed by the code before per-extractor blobs existed (commit
+// 0430dc9~1), from oldFormatGraph.
 func TestContentID_NoExtractorBlobsUnchangedEncoding(t *testing.T) {
-	snap := &Snapshot{
-		Header: Header{Kind: "header", Format: Format, Version: Version, Seq: 1, FactSchema: FactSchema, Domains: []string{"d"}},
-		Coverage: []Coverage{{Kind: "coverage", Path: "a.ts", Blob: "b1",
-			Extractors: []ExtractorRun{{ID: "chronicle-scan", Version: "v1", Status: "ok"}}}},
+	const wasBefore = "5075e4869f5722715c8804e353537e0ddad576b3ecec04bd87de0ae1b5bc57e7"
+	id, err := ContentID([]byte(oldFormatGraph), []byte("domains: {}\n"), []byte("types: {}\n"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	enc := encodeSnapshotT(t, snap)
-	if strings.Contains(enc, `"status":"ok","blob"`) {
-		t.Fatalf("empty extractor blob must not be encoded: %s", enc)
+	if id != wasBefore {
+		t.Fatalf("content id = %s, want %s", id, wasBefore)
 	}
 }

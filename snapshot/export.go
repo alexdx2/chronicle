@@ -341,6 +341,23 @@ func groupCoverage(rows []store.CoverageRow) []Coverage {
 		}
 		return a.BlobSHA != "" && b.BlobSHA == ""
 	}
+	// fileBlobOf is the file-level blob a row speaks for: the one a restore
+	// kept (exactly as exported), else the row's own blob.
+	fileBlobOf := func(r store.CoverageRow) string {
+		if r.HasFileBlob {
+			return r.FileBlobSHA
+		}
+		return r.BlobSHA
+	}
+	betterFile := func(a, b store.CoverageRow) bool {
+		if a.ObservedAt != b.ObservedAt {
+			return a.ObservedAt > b.ObservedAt
+		}
+		if a.HasFileBlob != b.HasFileBlob {
+			return a.HasFileBlob // a restored record is exact, a bare blob may be an extractor's
+		}
+		return fileBlobOf(a) != "" && fileBlobOf(b) == ""
+	}
 	var out []Coverage
 	for i := 0; i < len(rows); {
 		j := i
@@ -363,12 +380,12 @@ func groupCoverage(rows []store.CoverageRow) []Coverage {
 			cov.Extractors = append(cov.Extractors, ExtractorRun{
 				ID: pick.ExtractorID, Version: pick.ExtractorVersion, Status: pick.Status, Blob: pick.BlobSHA,
 			})
-			if best == nil || better(*pick, *best) {
+			if best == nil || betterFile(*pick, *best) {
 				best = pick
 			}
 			k = m
 		}
-		cov.Blob = best.BlobSHA
+		cov.Blob = fileBlobOf(*best)
 		out = append(out, cov)
 		i = j
 	}

@@ -644,3 +644,33 @@ func TestRunGraphShow_ReportsPublicationIdentity(t *testing.T) {
 		t.Fatalf("runGraphShowWith: %+v %v", res2, err)
 	}
 }
+
+func TestPrintFreshnessText_NamesTheModelLayer(t *testing.T) {
+	fr := snapshot.Freshness{Files: []snapshot.FileFreshness{
+		{Path: "a.ts", State: snapshot.Fresh, Model: snapshot.ModelCurrent},
+		{Path: "b.ts", State: snapshot.Fresh, Model: snapshot.ModelStale},
+		{Path: "c.ts", State: snapshot.Fresh, Model: snapshot.ModelUnread, ModelStatus: "skipped"},
+		{Path: "d.ts", State: snapshot.Fresh, Model: snapshot.ModelUnknown},
+	}}
+	r, w, _ := os.Pipe()
+	old := os.Stdout
+	os.Stdout = w
+	printFreshnessText(fr)
+	w.Close()
+	os.Stdout = old
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	out := buf.String()
+	for _, want := range []string{
+		"b.ts: fresh, but model did not re-read this blob",
+		"c.ts: fresh, model did not read this file: skipped",
+		"d.ts: fresh, model coverage unknown (snapshot predates per-extractor blobs)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "a.ts") || strings.Contains(out, "graph is fresh") {
+		t.Errorf("output = %s", out)
+	}
+}

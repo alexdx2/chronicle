@@ -55,6 +55,16 @@ func Merge(base, ours, theirs *Snapshot) *Snapshot {
 	for path := range staleFiles {
 		if c, ok := coverage[path]; ok {
 			c.Blob = ""
+			// The extractors' blobs go with the file's: a restore would
+			// otherwise rebuild the file blob from them.
+			if len(c.Extractors) > 0 {
+				runs := make([]ExtractorRun, len(c.Extractors))
+				copy(runs, c.Extractors)
+				for i := range runs {
+					runs[i].Blob = ""
+				}
+				c.Extractors = runs
+			}
 			coverage[path] = c
 		} else {
 			// No existing Coverage entry for this path: create one with an

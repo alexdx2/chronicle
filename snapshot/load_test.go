@@ -339,14 +339,14 @@ func TestLoad_TermsAndCoverage(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing coverage row for chronicle-ast: %+v", coverage)
 	}
-	if ast.FilePath != "src/order.service.ts" || ast.ExtractorVersion != "1" || ast.Status != "extracted" || ast.BlobSHA != "abc123" {
-		t.Errorf("chronicle-ast coverage row = %+v, want the fields from the snapshot's Coverage record", ast)
+	if ast.FilePath != "src/order.service.ts" || ast.ExtractorVersion != "1" || ast.Status != "extracted" || ast.BlobSHA != "" || ast.FileBlobSHA != "abc123" {
+		t.Errorf("chronicle-ast coverage row = %+v, want the fields from the snapshot's Coverage record (no extractor blob in the record: none restored; the file blob kept apart)", ast)
 	}
 	scan, ok := byExtractor["chronicle-scan"]
 	if !ok {
 		t.Fatalf("missing coverage row for chronicle-scan: %+v", coverage)
 	}
-	if scan.FilePath != "src/order.service.ts" || scan.ExtractorVersion != "fact-schema@1" || scan.Status != "extracted" || scan.BlobSHA != "abc123" {
+	if scan.FilePath != "src/order.service.ts" || scan.ExtractorVersion != "fact-schema@1" || scan.Status != "extracted" || scan.BlobSHA != "" || scan.FileBlobSHA != "abc123" {
 		t.Errorf("chronicle-scan coverage row = %+v, want the fields from the snapshot's Coverage record", scan)
 	}
 

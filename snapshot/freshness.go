@@ -54,6 +54,10 @@ const (
 	// ModelUnknown: the entry carries no blob (a snapshot that predates
 	// per-extractor blobs). Neither fresh nor stale.
 	ModelUnknown ModelState = "unknown"
+	// ModelUnread: the chronicle-scan entry is not a completed reading — the
+	// file was skipped (too large, binary) or the extraction failed — whatever
+	// blob it recorded.
+	ModelUnread ModelState = "unread"
 )
 
 // ModelExtractorID is the extractor whose coverage means "a model read this file".
@@ -68,6 +72,9 @@ type FileFreshness struct {
 	Path  string
 	State FileState
 	Model ModelState
+	// ModelStatus is the status of the chronicle-scan entry when Model is
+	// ModelUnread ("skipped", "failed"), else "".
+	ModelStatus string
 }
 
 // Freshness is ComputeFreshness's report: which graph version it compared
@@ -187,15 +194,15 @@ func ComputeFreshness(repoRoot string, snap *Snapshot, graphVer GraphVersion, ma
 		if err != nil {
 			return Freshness{}, fmt.Errorf("snapshot: ComputeFreshness: %s: %w", path, err)
 		}
-		model := ModelNone
+		model, modelStatus := ModelNone, ""
 		if state != Unscanned {
 			blob, err := blobOf(path)
 			if err != nil {
 				return Freshness{}, fmt.Errorf("snapshot: ComputeFreshness: %s: blob: %w", path, err)
 			}
-			model = modelState(byPath[path], blob)
+			model, modelStatus = modelState(byPath[path], blob)
 		}
-		files = append(files, FileFreshness{Path: path, State: state, Model: model})
+		files = append(files, FileFreshness{Path: path, State: state, Model: model, ModelStatus: modelStatus})
 	}
 
 	// Deleted: independent of scan scope entirely — a Coverage path outside
@@ -322,29 +329,47 @@ func freshnessState(path string, matches []Coverage, all []Coverage, blobOf func
 	return Fresh, nil
 }
 
+// completedReading says whether a chronicle-scan coverage status is a finished
+// reading of the file. A skipped file (too large, binary) and a failed
+// extraction are recorded at the file's blob too, but nothing was read.
+var completedReading = map[string]bool{
+	"extracted": true, "no_runtime_architecture": true, "type_only": true,
+	"config_only": true, "generated": true,
+}
+
 // modelState judges the chronicle-scan entries of a file against its current
-// blob. Covered by the model only when an entry's blob equals the file's blob;
-// an entry with no blob is unknown (never a match, never a mismatch).
-func modelState(matches []Coverage, blob string) ModelState {
-	state := ModelNone
+// blob. Covered by the model only when an entry's blob equals the file's blob
+// and its status is a completed reading; a skipped or failed entry is unread
+// whatever blob it recorded; an entry with no blob is unknown (never a match,
+// never a mismatch). The second result is the status of an unread entry.
+func modelState(matches []Coverage, blob string) (ModelState, string) {
+	rank := map[ModelState]int{ModelNone: 0, ModelUnknown: 1, ModelUnread: 2, ModelStale: 3}
+	state, status := ModelNone, ""
 	for _, c := range matches {
 		for _, e := range c.Extractors {
 			if e.ID != ModelExtractorID {
 				continue
 			}
+			var st ModelState
 			switch {
-			case e.Blob == blob && blob != "":
-				return ModelCurrent
+			case !completedReading[e.Status]:
+				st = ModelUnread
 			case e.Blob == "":
-				if state != ModelStale {
-					state = ModelUnknown
-				}
+				st = ModelUnknown
+			case e.Blob == blob && blob != "":
+				return ModelCurrent, ""
 			default:
-				state = ModelStale
+				st = ModelStale
+			}
+			if rank[st] > rank[state] {
+				state, status = st, ""
+				if st == ModelUnread {
+					status = e.Status
+				}
 			}
 		}
 	}
-	return state
+	return state, status
 }
 
 // extractorVersionNewer reports whether candidate is a newer extractor

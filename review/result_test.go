@@ -404,14 +404,15 @@ func TestReview_E2E_Fixture(t *testing.T) {
 }
 
 func TestUnknownFindings_ModelLayer(t *testing.T) {
-	changed := []gitdiff.ChangedFile{{Path: "a.ts"}, {Path: "b.ts"}, {Path: "c.ts"}}
+	changed := []gitdiff.ChangedFile{{Path: "a.ts"}, {Path: "b.ts"}, {Path: "c.ts"}, {Path: "d.ts"}}
 	head := snapshot.Freshness{Files: []snapshot.FileFreshness{
 		{Path: "a.ts", State: snapshot.Fresh, Model: snapshot.ModelStale},
 		{Path: "b.ts", State: snapshot.Fresh, Model: snapshot.ModelUnknown},
 		{Path: "c.ts", State: snapshot.Fresh, Model: snapshot.ModelCurrent},
+		{Path: "d.ts", State: snapshot.Fresh, Model: snapshot.ModelUnread, ModelStatus: "skipped"},
 	}}
 	got := unknownFindings(changed, snapshot.Freshness{}, head)
-	if len(got) != 2 || got[0].Reason != ReasonModelNotReread || got[1].Reason != ReasonModelCoverageUnknown {
+	if len(got) != 3 || got[0].Reason != ReasonModelNotReread || got[1].Reason != ReasonModelCoverageUnknown || got[2].Reason != ReasonModelUnread {
 		t.Fatalf("findings = %+v", got)
 	}
 }

@@ -443,7 +443,7 @@ func (s *Store) ListUnresolvedExtractionsByRole(revisionID int64, domainKey, rol
 	q := `SELECT extraction_id, revision_id, domain_key, file_path, status,
 	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
 	             COALESCE(vote_group,''), COALESCE(vote_index,0),
-	             facts_json, COALESCE(error_message,''), COALESCE(blob_sha,''), created_at
+	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
 	      FROM scan_extractions
 	      WHERE revision_id = ? AND domain_key = ? AND status = 'extracted'`
 	args := []any{revisionID, domainKey}
@@ -470,7 +470,7 @@ func (s *Store) ListUnresolvedExtractionsByRole(revisionID int64, domainKey, rol
 		if err := rows.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
 			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
 			&r.VoteGroup, &r.VoteIndex,
-			&r.FactsJSON, &r.ErrorMessage, &r.BlobSHA, &r.CreatedAt); err != nil {
+			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.BlobSHA, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

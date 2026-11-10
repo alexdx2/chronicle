@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -51,6 +52,24 @@ type EvidenceRow struct {
 	AssertionVersion   string `json:"assertion_version,omitempty"`
 	VerificationStatus string `json:"verification_status,omitempty"`
 	VerificationReason string `json:"verification_reason,omitempty"`
+}
+
+// setEvidenceModelSQL sets metadata.model on one evidence row, keeping the
+// other metadata keys. Args: model, evidence_id.
+const setEvidenceModelSQL = `UPDATE graph_evidence
+	SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.model', ?)
+	WHERE evidence_id = ?`
+
+// metadataModel reads the "model" key of an evidence metadata object.
+func metadataModel(metadata string) string {
+	if metadata == "" || metadata == "{}" {
+		return ""
+	}
+	var m struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal([]byte(metadata), &m)
+	return m.Model
 }
 
 // AddEvidence deduplicates by (target_kind, node_id/edge_id, source_kind, repo_name, file_path,
@@ -159,6 +178,15 @@ func (s *Store) AddEvidence(e EvidenceRow) (int64, error) {
 			return 0, fmt.Errorf("AddEvidence update: %w", err)
 		}
 		fields := map[string]any{"status": "valid", "confidence": e.Confidence}
+		// The model that asserts the fact now is the one the row names; the
+		// rest of the metadata is left as it is. Journaled with the refresh so
+		// a replay lands on the same model.
+		if model := metadataModel(e.Metadata); model != "" {
+			if _, err := s.db.Exec(setEvidenceModelSQL, model, existingID); err != nil {
+				return 0, fmt.Errorf("AddEvidence model refresh: %w", err)
+			}
+			fields["model"] = model
+		}
 		if e.Assertion != "" {
 			fields["assertion"] = e.Assertion
 		}

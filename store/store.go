@@ -233,6 +233,7 @@ func (s *Store) migrate() error {
 	// SQLite doesn't support IF NOT EXISTS for ALTER TABLE,
 	// so we attempt each and ignore "duplicate column" errors.
 	alters := []string{
+		`ALTER TABLE file_coverage ADD COLUMN file_blob_sha TEXT`,
 		`ALTER TABLE graph_evidence ADD COLUMN evidence_status TEXT NOT NULL DEFAULT 'valid'`,
 		`ALTER TABLE graph_evidence ADD COLUMN evidence_polarity TEXT NOT NULL DEFAULT 'positive'`,
 		`ALTER TABLE graph_evidence ADD COLUMN valid_from_revision_id INTEGER`,
@@ -880,6 +881,7 @@ CREATE TABLE IF NOT EXISTS file_coverage (
   status            TEXT NOT NULL DEFAULT '',
   blob_sha          TEXT NOT NULL DEFAULT '',
   observed_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  file_blob_sha     TEXT,
   PRIMARY KEY (domain_key, file_path, extractor_id)
 );
 

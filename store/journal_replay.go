@@ -349,6 +349,14 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			    verification_reason = COALESCE(?, verification_reason)
 			WHERE evidence_uid = ?`,
 			str("status"), conf, lineStart, lineEnd, assertion, verStatus, verReason, ev.Key)
+		if err != nil {
+			return err
+		}
+		if model, ok := fields["model"].(string); ok && model != "" {
+			_, err = s.db.Exec(`UPDATE graph_evidence
+				SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.model', ?)
+				WHERE evidence_uid = ?`, model, ev.Key)
+		}
 		return err
 
 	case EvAliasAdd:

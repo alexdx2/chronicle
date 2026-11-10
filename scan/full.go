@@ -696,7 +696,15 @@ func pendingFiles(st *store.Store, domainKey, root string, candidates []string, 
 			continue
 		}
 		own[c.FilePath] = own[c.FilePath] || c.DomainKey != ""
-		covered[c.FilePath] = coveredAt{c.BlobSHA, c.ExtractorVersion}
+		blob := c.BlobSHA
+		if blob == "" && c.HasFileBlob {
+			// Restored from a snapshot that did not say which blob the model
+			// read: whether the file is pending is decided from the file-level
+			// blob, as it was before snapshots named one per extractor. Only
+			// the freshness report calls that coverage unknown.
+			blob = c.FileBlobSHA
+		}
+		covered[c.FilePath] = coveredAt{blob, c.ExtractorVersion}
 	}
 	for _, p := range candidates {
 		blob, berr := gitutil.FileBlobSHA(root, p)

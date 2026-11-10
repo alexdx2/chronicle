@@ -89,47 +89,14 @@ Exit code 0: compared (also when facts are missing, unless --strict).
 5: --strict and at least one class has missing facts.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if graphPath == "" {
-				return fmt.Errorf("--graph is required")
-			}
-			f, err := os.Open(graphPath)
+			code, err := runTruthCompare(cmd, truthCompareOptions{
+				Root: root, Sha: sha, GraphPath: graphPath, ReportPath: reportPath, JSON: jsonOut, Strict: strict,
+			})
 			if err != nil {
-				return fmt.Errorf("open graph: %w", err)
-			}
-			snap, warns, err := snapshot.Decode(f, snapshot.DefaultLimits())
-			f.Close()
-			if err != nil {
-				return fmt.Errorf("decode graph %s: %w", graphPath, err)
-			}
-			if len(warns) > 0 {
-				fmt.Fprintf(cmd.ErrOrStderr(), "snapshot decoder warnings: %d\n", len(warns))
-			}
-
-			var rep *truth.Report
-			if reportPath != "" {
-				data, err := os.ReadFile(reportPath)
-				if err != nil {
-					return fmt.Errorf("read report: %w", err)
-				}
-				rep = &truth.Report{}
-				if err := json.Unmarshal(data, rep); err != nil {
-					return fmt.Errorf("parse report %s: %w", reportPath, err)
-				}
-			} else if rep, err = truthExtract(cmd.Context(), truthRoot(root), sha); err != nil {
 				return err
 			}
-
-			v := compare.Compare(rep, snap)
-			if jsonOut {
-				if err := writeIndentedJSON(cmd.OutOrStdout(), v); err != nil {
-					return err
-				}
-			} else {
-				printVerdict(cmd.OutOrStdout(), v)
-			}
-			if strict && verdictHasMissing(v) {
-				cmd.SilenceUsage = true
-				truthExit(5)
+			if code != 0 {
+				os.Exit(code)
 			}
 			return nil
 		},
@@ -143,8 +110,58 @@ Exit code 0: compared (also when facts are missing, unless --strict).
 	return cmd
 }
 
-// truthExit is os.Exit; tests replace it.
-var truthExit = os.Exit
+type truthCompareOptions struct {
+	Root, Sha, GraphPath, ReportPath string
+	JSON, Strict                     bool
+}
+
+// runTruthCompare is truth compare's testable core. It returns the process
+// exit code: 0 compared, 5 --strict and some class has missing facts; errors
+// come back as err (exit 1).
+func runTruthCompare(cmd *cobra.Command, o truthCompareOptions) (int, error) {
+	if o.GraphPath == "" {
+		return 0, fmt.Errorf("--graph is required")
+	}
+	f, err := os.Open(o.GraphPath)
+	if err != nil {
+		return 0, fmt.Errorf("open graph: %w", err)
+	}
+	snap, warns, err := snapshot.Decode(f, snapshot.DefaultLimits())
+	f.Close()
+	if err != nil {
+		return 0, fmt.Errorf("decode graph %s: %w", o.GraphPath, err)
+	}
+	if len(warns) > 0 {
+		fmt.Fprintf(cmd.ErrOrStderr(), "snapshot decoder warnings: %d\n", len(warns))
+	}
+
+	var rep *truth.Report
+	if o.ReportPath != "" {
+		data, err := os.ReadFile(o.ReportPath)
+		if err != nil {
+			return 0, fmt.Errorf("read report: %w", err)
+		}
+		rep = &truth.Report{}
+		if err := json.Unmarshal(data, rep); err != nil {
+			return 0, fmt.Errorf("parse report %s: %w", o.ReportPath, err)
+		}
+	} else if rep, err = truthExtract(cmd.Context(), truthRoot(o.Root), o.Sha); err != nil {
+		return 0, err
+	}
+
+	v := compare.Compare(rep, snap)
+	if o.JSON {
+		if err := writeIndentedJSON(cmd.OutOrStdout(), v); err != nil {
+			return 0, err
+		}
+	} else {
+		printVerdict(cmd.OutOrStdout(), v)
+	}
+	if o.Strict && verdictHasMissing(v) {
+		return 5, nil
+	}
+	return 0, nil
+}
 
 func verdictHasMissing(v *truth.Verdict) bool {
 	for _, c := range v.Classes {

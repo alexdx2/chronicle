@@ -279,6 +279,8 @@ func printFreshnessText(f snapshot.Freshness) {
 			line = fmt.Sprintf("%s: %s", ff.Path, ff.State)
 		case ff.Model == snapshot.ModelStale:
 			line = fmt.Sprintf("%s: fresh, but model did not re-read this blob", ff.Path)
+		case ff.Model == snapshot.ModelUnread:
+			line = fmt.Sprintf("%s: fresh, model did not read this file: %s", ff.Path, ff.ModelStatus)
 		case ff.Model == snapshot.ModelUnknown:
 			line = fmt.Sprintf("%s: fresh, %s", ff.Path, snapshot.ModelUnknownNote)
 		default:

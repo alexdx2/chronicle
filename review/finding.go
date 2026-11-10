@@ -53,6 +53,9 @@ const (
 	// ReasonModelNotReread: the structural pass saw this blob, the model
 	// layer's last read was of another one.
 	ReasonModelNotReread = "model_not_reread"
+	// ReasonModelUnread: the model's entry for this blob is a skipped or failed
+	// reading, not a completed one.
+	ReasonModelUnread = "model_unread"
 	// ReasonModelCoverageUnknown: the snapshot predates per-extractor blobs,
 	// so whether the model read this blob cannot be told.
 	ReasonModelCoverageUnknown = "model_coverage_unknown"

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/alexdx2/chronicle-core/snapshot"
 	"github.com/alexdx2/chronicle-core/truth"
 )
@@ -189,8 +191,8 @@ func TestPctRoundsDown(t *testing.T) {
 	}
 }
 
-func TestTruthCompare_StrictExitsFiveOnMissing(t *testing.T) {
-	dir := writeCats(t)
+func writeCoverageOnlyGraph(t *testing.T, dir string) string {
+	t.Helper()
 	// The graph covers the file but holds no endpoint: the reference fact is missing.
 	s := &snapshot.Snapshot{
 		Header:   snapshot.Header{Kind: "header", Format: snapshot.Format, Version: snapshot.Version, FactSchema: snapshot.FactSchema, Domains: []string{"d"}},
@@ -207,17 +209,38 @@ func TestTruthCompare_StrictExitsFiveOnMissing(t *testing.T) {
 	if err := os.WriteFile(gp, buf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var codes []int
-	old := truthExit
-	truthExit = func(c int) { codes = append(codes, c) }
-	defer func() { truthExit = old }()
+	return gp
+}
 
-	runTruth(t, "compare", "--root", dir, "--graph", gp, "--json")
-	if len(codes) != 0 {
-		t.Fatalf("without --strict must exit 0, got %v", codes)
+func compareCode(t *testing.T, o truthCompareOptions) int {
+	t.Helper()
+	cmd := &cobra.Command{}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	code, err := runTruthCompare(cmd, o)
+	if err != nil {
+		t.Fatalf("runTruthCompare: %v", err)
 	}
-	runTruth(t, "compare", "--root", dir, "--graph", gp, "--json", "--strict")
-	if len(codes) != 1 || codes[0] != 5 {
-		t.Fatalf("--strict with missing facts: exit codes %v, want [5]", codes)
+	return code
+}
+
+func TestTruthCompare_StrictExitsFiveOnMissing(t *testing.T) {
+	dir := writeCats(t)
+	gp := writeCoverageOnlyGraph(t, dir)
+	if c := compareCode(t, truthCompareOptions{Root: dir, GraphPath: gp, JSON: true}); c != 0 {
+		t.Fatalf("without --strict: exit %d, want 0", c)
+	}
+	if c := compareCode(t, truthCompareOptions{Root: dir, GraphPath: gp, JSON: true, Strict: true}); c != 5 {
+		t.Fatalf("--strict with a missing endpoint: exit %d, want 5", c)
+	}
+}
+
+// A class with no data (nothing known on either side) is not a missing fact.
+func TestTruthCompare_StrictNoDataClassIsNotMissing(t *testing.T) {
+	empty := t.TempDir() // no source files: every class has no data
+	gp := writeCoverageOnlyGraph(t, empty)
+	if c := compareCode(t, truthCompareOptions{Root: empty, GraphPath: gp, JSON: true, Strict: true}); c != 0 {
+		t.Fatalf("--strict with no data in any class: exit %d, want 0", c)
 	}
 }

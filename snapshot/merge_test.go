@@ -227,3 +227,41 @@ func TestMerge_DeleteVsChange(t *testing.T) {
 		t.Errorf("Coverage(orders/a.go).Blob = %q, want \"\" (stale) — delete-vs-change is a conflict too", cov.Blob)
 	}
 }
+
+// A disputed file loses its file blob so the next scan reads it again; the
+// per-extractor blobs go with it, or a restore would resurrect the file blob
+// from them and report the model as current.
+func TestMerge_ConflictClearsExtractorBlobs(t *testing.T) {
+	const id = "code:module:orders:disputed"
+	runs := []ExtractorRun{
+		{ID: "chronicle-scan", Version: "v1", Status: "extracted", Blob: "blob-ours"},
+		{ID: "chronicle-structural", Version: "v1", Status: "extracted", Blob: "blob-ours"},
+	}
+	base := &Snapshot{Header: Header{Format: Format, Version: Version, FactSchema: FactSchema}, Nodes: []Node{mergeNode(id, "orders/disputed.go")}}
+	oursNode := mergeNode(id, "orders/disputed.go")
+	oursNode.Name = "OursName"
+	theirsNode := mergeNode(id, "orders/disputed.go")
+	theirsNode.Name = "TheirsName"
+	ours := &Snapshot{
+		Header:   Header{Format: Format, Version: Version, FactSchema: FactSchema, Seq: 1},
+		Nodes:    []Node{oursNode},
+		Coverage: []Coverage{{Kind: "coverage", Path: "orders/disputed.go", Blob: "blob-ours", Extractors: runs}},
+	}
+	theirs := &Snapshot{Header: Header{Format: Format, Version: Version, FactSchema: FactSchema, Seq: 1}, Nodes: []Node{theirsNode}}
+	got := Merge(base, ours, theirs)
+	cov, ok := findCoverage(got, "orders/disputed.go")
+	if !ok || cov.Blob != "" {
+		t.Fatalf("coverage = %+v, want blob cleared", cov)
+	}
+	for _, e := range cov.Extractors {
+		if e.Blob != "" {
+			t.Errorf("extractor %s keeps blob %q after a dispute", e.ID, e.Blob)
+		}
+	}
+	if len(cov.Extractors) != 2 {
+		t.Errorf("extractor entries dropped: %+v", cov.Extractors)
+	}
+	if len(runs[0].Blob) == 0 {
+		t.Error("merge mutated its input")
+	}
+}

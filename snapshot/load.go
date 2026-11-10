@@ -440,17 +440,19 @@ func loadAliasesTermsCoverage(st *store.Store, s *Snapshot, nodeIDs map[string]i
 			domain = d
 		}
 		for _, ext := range c.Extractors {
-			blob := c.Blob
-			if ext.Blob != "" {
-				blob = ext.Blob
-			}
 			if err := st.UpsertCoverage(store.CoverageRow{
 				DomainKey:        domain,
 				FilePath:         c.Path,
 				ExtractorID:      ext.ID,
 				ExtractorVersion: ext.Version,
 				Status:           ext.Status,
-				BlobSHA:          blob,
+				// The extractor's own blob, as recorded: none in a snapshot that
+				// predates per-extractor blobs, which must stay unknown rather
+				// than become the file's blob. The file's blob is kept apart so
+				// an export reproduces the record.
+				BlobSHA:     ext.Blob,
+				HasFileBlob: true,
+				FileBlobSHA: c.Blob,
 			}); err != nil {
 				return fmt.Errorf("coverage %q/%q: %w", c.Path, ext.ID, err)
 			}

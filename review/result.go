@@ -362,6 +362,8 @@ func modelFinding(file string, st snapshot.FileState, m snapshot.ModelState) *Re
 	switch m {
 	case snapshot.ModelStale:
 		return &ReviewFinding{Severity: SeverityUnknown, File: file, Reason: ReasonModelNotReread}
+	case snapshot.ModelUnread:
+		return &ReviewFinding{Severity: SeverityUnknown, File: file, Reason: ReasonModelUnread}
 	case snapshot.ModelUnknown:
 		return &ReviewFinding{Severity: SeverityUnknown, File: file, Reason: ReasonModelCoverageUnknown}
 	}

@@ -443,16 +443,20 @@ func TestComputeFreshness_NoCommitAnchor(t *testing.T) {
 	}
 }
 
-func modelFreshnessFixture(t *testing.T, scanBlob func(cur string) string) (Freshness, string) {
+func modelFreshnessFixture(t *testing.T, scanBlob func(cur string) string, status ...string) (Freshness, string) {
 	t.Helper()
 	dir := initGitRepoT(t)
 	writeFileT(t, dir, "a.ts", "v1")
 	commitAllT(t, dir, "content")
 	cur := captureGitT(t, dir, "rev-parse", "HEAD:a.ts")
+	scanStatus := "extracted"
+	if len(status) > 0 {
+		scanStatus = status[0]
+	}
 	snap := &Snapshot{
 		Header: Header{Kind: "header", Format: Format, Version: Version, Seq: 1, FactSchema: FactSchema, Domains: []string{"d"}},
 		Coverage: []Coverage{{Kind: "coverage", Path: "a.ts", Blob: cur, Extractors: []ExtractorRun{
-			{ID: "chronicle-scan", Version: "fact-schema@1", Status: "extracted", Blob: scanBlob(cur)},
+			{ID: "chronicle-scan", Version: "fact-schema@1", Status: scanStatus, Blob: scanBlob(cur)},
 			{ID: "chronicle-structural", Version: "fact-schema@1", Status: "extracted", Blob: cur},
 		}}},
 	}
@@ -491,5 +495,30 @@ func TestFreshness_OldSnapshotWithoutExtractorBlobIsUnknown(t *testing.T) {
 	}
 	if f.State != Fresh {
 		t.Fatalf("state = %s: unknown model coverage must not turn the file stale", f.State)
+	}
+}
+
+func TestFreshness_SkippedModelEntryIsUnread(t *testing.T) {
+	fr, _ := modelFreshnessFixture(t, func(cur string) string { return cur }, "skipped")
+	f := fr.Files[0]
+	if f.Model != ModelUnread || f.ModelStatus != "skipped" {
+		t.Fatalf("file = %+v, want model unread (skipped)", f)
+	}
+}
+
+func TestFreshness_FailedModelEntryIsUnread(t *testing.T) {
+	fr, _ := modelFreshnessFixture(t, func(cur string) string { return cur }, "failed")
+	f := fr.Files[0]
+	if f.Model != ModelUnread || f.ModelStatus != "failed" {
+		t.Fatalf("file = %+v, want model unread (failed)", f)
+	}
+}
+
+func TestFreshness_CompletedStatusesAreCurrent(t *testing.T) {
+	for _, st := range []string{"extracted", "no_runtime_architecture", "type_only", "config_only", "generated"} {
+		fr, _ := modelFreshnessFixture(t, func(cur string) string { return cur }, st)
+		if fr.Files[0].Model != ModelCurrent {
+			t.Errorf("status %s: file = %+v, want current", st, fr.Files[0])
+		}
 	}
 }
