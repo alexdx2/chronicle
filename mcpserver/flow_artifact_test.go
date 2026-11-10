@@ -147,6 +147,12 @@ func TestCommitOutbox_PrettyPrintedFlowArtifactSurvives(t *testing.T) {
 		t.Fatalf("phase1 row: %v", err)
 	}
 
+	// Phase 2 creates a trace_flow obligation per trigger file; only such a
+	// file's answer may carry flow facts.
+	if _, err := st.CreateObligation(revID, "testdomain", "trace_flow", relPath, "trigger file"); err != nil {
+		t.Fatalf("trace_flow obligation: %v", err)
+	}
+
 	outboxDir := filepath.Join(root, ".depbot", "scan-outbox", fmt.Sprintf("%d", revID))
 	if err := os.MkdirAll(outboxDir, 0o755); err != nil {
 		t.Fatalf("mkdir outbox: %v", err)

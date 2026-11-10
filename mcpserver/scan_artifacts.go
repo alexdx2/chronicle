@@ -126,11 +126,37 @@ func hasFlowFacts(factsJSON string) bool {
 	return false
 }
 
+// flowGate knows which files of a revision are being read for flow tracing
+// (phase 2): only their answers may carry flow facts.
+type flowGate struct {
+	files map[string]bool
+	ids   map[int64]bool
+}
+
+func newFlowGate(g *graph.Graph, revisionID int64) flowGate {
+	fg := flowGate{files: map[string]bool{}, ids: map[int64]bool{}}
+	obs, err := g.Store().ListAllObligations(revisionID)
+	if err != nil {
+		return fg
+	}
+	for _, o := range obs {
+		if o.ObligationType == "trace_flow" {
+			fg.files[o.TargetKey] = true
+			fg.ids[o.ObligationID] = true
+		}
+	}
+	return fg
+}
+
+func (fg flowGate) allows(filePath string, obligationID int64) bool {
+	return fg.files[filePath] || (obligationID > 0 && fg.ids[obligationID])
+}
+
 // cleanModelFacts is the one gate between a model's answer and the store:
 // origin is stripped, unknown kinds dropped, the count capped. Flow facts
-// survive only in an artifact that carries them (phase 2).
-func cleanModelFacts(factsJSON string) (string, int, error) {
-	return graph.CleanModelFacts(factsJSON, hasFlowFacts(factsJSON))
+// survive only for a file with a trace_flow obligation (phase 2).
+func cleanModelFacts(fg flowGate, filePath string, obligationID int64, factsJSON string) (string, int, error) {
+	return graph.CleanModelFacts(factsJSON, fg.allows(filePath, obligationID))
 }
 
 func commitScanOutboxTool() mcp.Tool {
@@ -174,6 +200,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		manifestTech = m.Tech
 	}
 
+	fg := newFlowGate(g, revisionID)
 	imported := 0
 	rowsWritten := 0
 	deduped := 0
@@ -211,11 +238,14 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 
 		// What a model may send: no origin, schema kinds only, a bounded count.
 		// Before the merge, which is the only writer of origin.
-		factsJSON, dropped, err := cleanModelFacts(factsJSON)
+		// An answer over the cap closes the file as failed (row, obligations,
+		// artifact) so the run goes on and the next run reads it again.
+		var overCap error
+		factsJSON, dropped, err := cleanModelFacts(fg, ext.FilePath, ext.ObligationID, factsJSON)
 		if err != nil {
-			errors++
-			errMsgs = append(errMsgs, ext.FilePath+": "+err.Error())
-			continue
+			overCap = err
+			ext.Status, ext.FromType, factsJSON = "failed", "", ""
+			ext.ErrorMessage, ext.Error = err.Error(), ""
 		}
 		droppedFacts += dropped
 
@@ -281,6 +311,11 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		if removeAfter {
 			_ = os.Remove(path)
 		}
+		if overCap != nil {
+			errors++
+			errMsgs = append(errMsgs, ext.FilePath+": "+overCap.Error())
+			continue
+		}
 		imported++
 	}
 
@@ -291,12 +326,13 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	}
 
 	return &OutboxCommitResult{
-		Imported:    imported,
-		RowsWritten: rowsWritten,
-		Deduped:     deduped,
-		Errors:      errors,
-		Dir:         outboxDir,
-		ErrorMsgs:   errMsgs,
+		Imported:     imported,
+		RowsWritten:  rowsWritten,
+		Deduped:      deduped,
+		Errors:       errors,
+		Dir:          outboxDir,
+		ErrorMsgs:    errMsgs,
+		DroppedFacts: droppedFacts,
 	}, nil
 }
 
@@ -350,11 +386,13 @@ func fileExtractedBatchHandler(g *graph.Graph) server.ToolHandlerFunc {
 		}
 
 		committed := 0
+		droppedFacts := 0
 		var failures []string
 		for _, item := range items {
 			item["revision_id"] = float64(revisionID)
 			item["domain"] = domain
-			res, err := commitOneFileExtracted(g, ctx, item)
+			res, dropped, err := commitOneFileExtractedCounting(g, ctx, item)
+			droppedFacts += dropped
 			if err != nil {
 				failures = append(failures, fmt.Sprintf("%v: %v", item["file_path"], err))
 				continue
@@ -369,9 +407,10 @@ func fileExtractedBatchHandler(g *graph.Graph) server.ToolHandlerFunc {
 		}
 
 		return jsonResult(map[string]any{
-			"committed": committed,
-			"total":     len(items),
-			"failures":  failures,
+			"committed":     committed,
+			"total":         len(items),
+			"failures":      failures,
+			"dropped_facts": droppedFacts,
 		}), nil
 	}
 }
@@ -437,18 +476,24 @@ func errorResultText(res *mcp.CallToolResult) string {
 }
 
 func commitOneFileExtracted(g *graph.Graph, ctx context.Context, item map[string]any) (*mcp.CallToolResult, error) {
+	res, _, err := commitOneFileExtractedCounting(g, ctx, item)
+	return res, err
+}
+
+// commitOneFileExtractedCounting also reports how many model facts were dropped.
+func commitOneFileExtractedCounting(g *graph.Graph, ctx context.Context, item map[string]any) (*mcp.CallToolResult, int, error) {
 	filePath, _ := item["file_path"].(string)
 	status, _ := item["status"].(string)
 	revisionID := int64Param(item, "revision_id")
 	domain, _ := item["domain"].(string)
 	if filePath == "" || status == "" || revisionID == 0 || domain == "" {
-		return errorResult(fmt.Errorf("each item needs file_path, status, revision_id, domain")), nil
+		return errorResult(fmt.Errorf("each item needs file_path, status, revision_id, domain")), 0, nil
 	}
 	// Validate status HERE with an actionable message — the store's CHECK
 	// constraint otherwise surfaces as an opaque SQLite error the agent
 	// cannot self-correct on (2026-07-18 Codex field test: "ok" → dead run).
 	if !validExtractionStatus[status] {
-		return errorResult(fmt.Errorf("invalid status %q — allowed: extracted, no_runtime_architecture, config_only, type_only, generated, skipped, failed", status)), nil
+		return errorResult(fmt.Errorf("invalid status %q — allowed: extracted, no_runtime_architecture, config_only, type_only, generated, skipped, failed", status)), 0, nil
 	}
 
 	fromType, _ := item["from_type"].(string)
@@ -471,9 +516,9 @@ func commitOneFileExtracted(g *graph.Graph, ctx context.Context, item map[string
 	voteIndex := int(int64Param(item, "vote_index"))
 	obligationID := int64Param(item, "obligation_id")
 
-	factsJSON, _, cerr := cleanModelFacts(factsJSON)
+	factsJSON, dropped, cerr := cleanModelFacts(newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
 	if cerr != nil {
-		return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
+		return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), 0, nil
 	}
 
 	// Same server-side AST merge as the outbox commit path — clients reporting
@@ -495,7 +540,7 @@ func commitOneFileExtracted(g *graph.Graph, ctx context.Context, item map[string
 		id, err = g.SaveFileExtraction(revisionID, domain, filePath, status, fromType, factsJSON, errorMsg)
 	}
 	if err != nil {
-		return errorResult(err), nil
+		return errorResult(err), 0, nil
 	}
 	recordScanCoverage(g, domain, filePath, status)
 
@@ -515,11 +560,15 @@ func commitOneFileExtracted(g *graph.Graph, ctx context.Context, item map[string
 		g.Store().IncrementScanRunExtracted(run.RunID)
 	}
 
-	return jsonResult(map[string]any{
+	out := map[string]any{
 		"extraction_id": id,
 		"file_path":     filePath,
 		"status":        status,
-	}), nil
+	}
+	if dropped > 0 {
+		out["dropped_facts"] = dropped
+	}
+	return jsonResult(out), dropped, nil
 }
 
 func scanReviewCandidatesHandler(g *graph.Graph) server.ToolHandlerFunc {

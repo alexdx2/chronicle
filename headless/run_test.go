@@ -34,6 +34,7 @@ func newRunEnv(t *testing.T) *runEnv {
 	t.Helper()
 	root := newRepo(t)
 	write(t, root, "src/bad.ts", "export const bad = 1;\n")
+	write(t, root, "src/big.ts", "export const big = 1;\n")
 	write(t, root, "src/arr.ts", "export const arr = 1;\n")
 	write(t, root, "src/app/[id]/page.tsx", "export default function P() { return null }\n")
 	commitAll(t, root, "more sources")
@@ -732,5 +733,34 @@ func TestRun_FactStillStatedElsewhereSurvives(t *testing.T) {
 	}
 	if active != 1 {
 		t.Errorf("active CONSUMES edges = %d, want 1 (b's): %+v", active, edges)
+	}
+}
+
+func TestRun_OverCapFileFailsOnlyThatFile(t *testing.T) {
+	e := newRunEnv(t)
+	res, err := Run(context.Background(), e.input(llm.NewFake("testdata/fake"), "src/big.ts", "src/a.ts"))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var big, a *FileUsage
+	for i := range res.Files {
+		switch res.Files[i].Path {
+		case "src/big.ts":
+			big = &res.Files[i]
+		case "src/a.ts":
+			a = &res.Files[i]
+		}
+	}
+	if big == nil || a == nil {
+		t.Fatalf("files = %+v", res.Files)
+	}
+	if big.Status != "failed" || !strings.Contains(big.Error, "too many facts") {
+		t.Errorf("big = %+v; want failed with too many facts", big)
+	}
+	if a.Status != "extracted" {
+		t.Errorf("a = %+v; want extracted", a)
+	}
+	if res.Extracted != 1 || res.Failed != 1 {
+		t.Errorf("extracted/failed = %d/%d", res.Extracted, res.Failed)
 	}
 }

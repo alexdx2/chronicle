@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -21,11 +22,13 @@ var modelFactKinds = map[string]bool{
 	"model_relation": true, "declares_service": true, "dependency": true,
 }
 
-// CleanModelFacts removes "origin" from every fact (only the merge sets it),
-// drops facts whose kind is not a schema kind (flow facts are kept only when
-// allowFlow), and fails with ErrTooManyFacts above MaxModelFactsPerFile.
-// dropped counts removed facts. Input that is not a JSON array is returned
-// unchanged: later stages report it as they always did.
+// CleanModelFacts removes "origin" from every fact (only the merge sets it;
+// any capitalisation, since the resolver decodes keys case-insensitively),
+// drops facts whose kind is neither a schema kind nor an alias spelling the
+// resolver maps (flow facts are kept only when allowFlow), and fails with
+// ErrTooManyFacts above MaxModelFactsPerFile. dropped counts removed facts.
+// Input that is not a JSON array is returned unchanged: later stages report it
+// as they always did.
 func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped int, err error) {
 	if strings.TrimSpace(factsJSON) == "" {
 		return factsJSON, 0, nil
@@ -35,7 +38,7 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 		return factsJSON, 0, nil
 	}
 	if len(facts) > MaxModelFactsPerFile {
-		return factsJSON, 0, ErrTooManyFacts
+		return factsJSON, 0, fmt.Errorf("%w: %d facts, at most %d", ErrTooManyFacts, len(facts), MaxModelFactsPerFile)
 	}
 	out := make([]map[string]json.RawMessage, 0, len(facts))
 	for _, raw := range facts {
@@ -44,13 +47,36 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 			dropped++
 			continue
 		}
+		// A candidate wrapper holds the fact the resolver reads.
+		if _, wrapped := f["candidate_id"]; wrapped {
+			var decision string
+			_ = json.Unmarshal(f["decision"], &decision)
+			if decision == "reject" {
+				dropped++
+				continue
+			}
+			var inner map[string]json.RawMessage
+			if json.Unmarshal(f["fact"], &inner) == nil && inner != nil {
+				inner["candidate_id"] = f["candidate_id"]
+				f = inner
+			}
+		}
 		var kind string
-		_ = json.Unmarshal(f["kind"], &kind)
-		if !(modelFactKinds[kind] || (allowFlow && kind == "flow")) {
+		for k, v := range f {
+			switch {
+			case strings.EqualFold(k, "origin"):
+				delete(f, k)
+			case strings.EqualFold(k, "kind"):
+				delete(f, k)
+				_ = json.Unmarshal(v, &kind)
+			}
+		}
+		_, alias := factKindAliases[kind]
+		if !(modelFactKinds[kind] || alias || (allowFlow && kind == "flow")) {
 			dropped++
 			continue
 		}
-		delete(f, "origin")
+		f["kind"], _ = json.Marshal(kind)
 		out = append(out, f)
 	}
 	b, merr := json.Marshal(out)

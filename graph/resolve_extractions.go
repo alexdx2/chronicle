@@ -4009,8 +4009,9 @@ func normalizeFacts(raw string) string {
 		}
 
 		// Normalize kind aliases
-		switch kind {
-		case "dependency_injection", "constructor_injection", "di":
+		canonKind := factKindAliases[kind]
+		switch {
+		case canonKind == "injects" && kind != "depends_on":
 			// Normalize to "injects" — constructor DI
 			fact["kind"] = "injects"
 			if _, ok := fact["to"]; !ok {
@@ -4022,7 +4023,7 @@ func normalizeFacts(raw string) string {
 					}
 				}
 			}
-		case "dependency":
+		case kind == "dependency":
 			// Normalize "dependency" to "import" — agents confuse npm deps with
 			// imports. EXCEPT: a manifest dependency fact (Task 4, SQ-Contract 2)
 			// carries `section` (dependencies/optionalDependencies/peerDependencies/
@@ -4036,7 +4037,7 @@ func normalizeFacts(raw string) string {
 			if _, hasSection := fact["section"]; !hasSection {
 				fact["kind"] = "import"
 			}
-		case "depends_on":
+		case kind == "depends_on":
 			// Normalize "depends_on" to "injects" — agents mean constructor injection
 			fact["kind"] = "injects"
 			if _, ok := fact["to"]; !ok {
@@ -4046,7 +4047,7 @@ func normalizeFacts(raw string) string {
 					delete(fact, "from")
 				}
 			}
-		case "service_call", "method_call", "member_call_service":
+		case canonKind == "calls_service":
 			// Normalize to "calls_service"
 			fact["kind"] = "calls_service"
 			if _, ok := fact["to"]; !ok {
@@ -4055,7 +4056,7 @@ func normalizeFacts(raw string) string {
 					delete(fact, "target")
 				}
 			}
-		case "model_access", "uses_modal", "model_usage":
+		case canonKind == "uses_model":
 			// Normalize to "uses_model"
 			fact["kind"] = "uses_model"
 			if _, ok := fact["to"]; !ok {
@@ -4064,10 +4065,7 @@ func normalizeFacts(raw string) string {
 					delete(fact, "model")
 				}
 			}
-		case "module_controller", "module_provider", "class_definition", "class",
-			"uses_interceptor", "component", "uses_component", "hook_export",
-			"hoc_export", "config_export", "hybrid_auth", "guard_strategy",
-			"note", "config":
+		case droppedFactKinds[kind]:
 			// Drop non-standard kinds that don't map to edges
 			arr[i] = nil
 			continue
@@ -4089,6 +4087,24 @@ func normalizeFacts(raw string) string {
 		return raw
 	}
 	return string(out)
+}
+
+// factKindAliases maps the alias spellings the resolver accepts to the schema
+// kind they stand for. CleanModelFacts keeps these facts: the resolver decides
+// what they mean.
+var factKindAliases = map[string]string{
+	"dependency_injection": "injects", "constructor_injection": "injects", "di": "injects",
+	"depends_on":   "injects",
+	"service_call": "calls_service", "method_call": "calls_service", "member_call_service": "calls_service",
+	"model_access": "uses_model", "uses_modal": "uses_model", "model_usage": "uses_model",
+}
+
+// droppedFactKinds are non-standard kinds the resolver discards.
+var droppedFactKinds = map[string]bool{
+	"module_controller": true, "module_provider": true, "class_definition": true, "class": true,
+	"uses_interceptor": true, "component": true, "uses_component": true, "hook_export": true,
+	"hoc_export": true, "config_export": true, "hybrid_auth": true, "guard_strategy": true,
+	"note": true, "config": true,
 }
 
 // mergeVotedExtractions combines multiple LLM vote extractions into one per file.

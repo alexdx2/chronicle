@@ -337,8 +337,21 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			res.Commit.RowsWritten += cr.RowsWritten
 			res.Commit.Deduped += cr.Deduped
 			res.Commit.Errors += cr.Errors
+			res.Commit.DroppedFacts += cr.DroppedFacts
 			res.Commit.Dir = cr.Dir
 			res.Commit.ErrorMsgs = append(res.Commit.ErrorMsgs, cr.ErrorMsgs...)
+			// A file whose answer the commit refused (too many facts) is a
+			// failed file, whatever the model said.
+			for i := range res.Files {
+				if f := &res.Files[i]; f.Status == "extracted" && commitFailed(cr.ErrorMsgs, f.Path) {
+					f.Status, f.Error = "failed", commitMsg(cr.ErrorMsgs, f.Path)
+				}
+			}
+			for i := range files {
+				if f := &files[i]; f.Status == "extracted" && commitFailed(cr.ErrorMsgs, f.Path) {
+					f.Status, f.Error = "failed", commitMsg(cr.ErrorMsgs, f.Path)
+				}
+			}
 			if covErr := recordCoverage(files, cr.ErrorMsgs); covErr != nil {
 				return fail(covErr)
 			}
@@ -467,6 +480,16 @@ func dedupe(in []string) []string {
 }
 
 // commitFailed reports whether CommitScanOutbox named path in an error message.
+// commitMsg returns the commit error message of path, without the path prefix.
+func commitMsg(msgs []string, path string) string {
+	for _, m := range msgs {
+		if strings.HasPrefix(m, path+":") {
+			return strings.TrimSpace(strings.TrimPrefix(m, path+":"))
+		}
+	}
+	return "commit failed"
+}
+
 func commitFailed(msgs []string, path string) bool {
 	safe := strings.ReplaceAll(path, "/", "__")
 	for _, m := range msgs {

@@ -1021,7 +1021,7 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 			return errorResult(fmt.Errorf("file_path, status, revision_id, and domain are required")), nil
 		}
 
-		factsJSON, _, cerr := cleanModelFacts(factsJSON)
+		factsJSON, dropped, cerr := cleanModelFacts(newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
 		if cerr != nil {
 			return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
 		}
@@ -1058,11 +1058,15 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 			g.Store().IncrementScanRunExtracted(run.RunID)
 		}
 
-		return jsonResult(map[string]any{
+		out := map[string]any{
 			"extraction_id": id,
 			"file_path":     filePath,
 			"status":        status,
-		}), nil
+		}
+		if dropped > 0 {
+			out["dropped_facts"] = dropped
+		}
+		return jsonResult(out), nil
 	}
 }
 
@@ -1173,7 +1177,7 @@ func importExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 				role = "llm_vote"
 			}
 
-			cleanFacts, _, cerr := cleanModelFacts(ext.Facts)
+			cleanFacts, _, cerr := cleanModelFacts(newFlowGate(g, rev), ext.FilePath, 0, ext.Facts)
 			if cerr != nil {
 				errors++
 				if errors <= 3 {

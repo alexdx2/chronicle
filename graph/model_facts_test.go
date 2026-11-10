@@ -50,3 +50,30 @@ func TestCleanModelFacts_TooMany(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestCleanModelFacts_StripsOriginAnyCase(t *testing.T) {
+	out, dropped, err := CleanModelFacts(`[{"kind":"injects","to":"X","Origin":"ast"},{"kind":"injects","to":"Y","ORIGIN":"ast"}]`, false)
+	if err != nil || dropped != 0 {
+		t.Fatalf("err=%v dropped=%d", err, dropped)
+	}
+	if strings.Contains(strings.ToLower(out), "origin") {
+		t.Errorf("out = %s", out)
+	}
+}
+
+func TestCleanModelFacts_KindKeyAnyCase(t *testing.T) {
+	out, dropped, _ := CleanModelFacts(`[{"Kind":"endpoint","path":"/a"}]`, false)
+	if dropped != 0 || !strings.Contains(out, `"kind":"endpoint"`) || strings.Contains(out, `"Kind"`) {
+		t.Errorf("out=%s dropped=%d", out, dropped)
+	}
+}
+
+func TestCleanModelFacts_KeepsResolverAliasKinds(t *testing.T) {
+	for alias := range factKindAliases {
+		in := `[{"kind":"` + alias + `","to":"X"}]`
+		out, dropped, _ := CleanModelFacts(in, false)
+		if dropped != 0 || !strings.Contains(out, alias) {
+			t.Errorf("alias %q: out=%s dropped=%d", alias, out, dropped)
+		}
+	}
+}

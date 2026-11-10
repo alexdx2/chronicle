@@ -165,17 +165,110 @@ func TestCommitScanOutbox_TooManyFactsFailsTheFile(t *testing.T) {
 	g, rev, chronicleDir := outboxFixture(t, dir,
 		map[string]string{"src/a.ts": "export class A {}\n"},
 		map[string][]any{"src/a.ts": facts})
+	if _, err := g.Store().CreateObligation(rev, "d", "scan_file", "src/a.ts", "test"); err != nil {
+		t.Fatal(err)
+	}
 	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Errors != 1 || res.Imported != 0 || res.RowsWritten != 0 {
+	if res.Errors != 1 || res.Imported != 0 {
 		t.Errorf("result = %+v", res)
 	}
 	if len(res.ErrorMsgs) == 0 || !strings.Contains(res.ErrorMsgs[0], "too many facts") {
 		t.Errorf("error msgs = %v", res.ErrorMsgs)
 	}
-	if rows, _ := g.Store().ListExtractions(rev, "d"); len(rows) != 0 {
-		t.Errorf("rows written: %d", len(rows))
+	rows, _ := g.Store().ListExtractions(rev, "d")
+	if len(rows) != 1 || rows[0].Status != "failed" || !strings.Contains(rows[0].ErrorMessage, "too many facts") || strings.Contains(rows[0].FactsJSON, "kind") {
+		t.Errorf("rows = %+v; want one failed row without facts", rows)
+	}
+	if _, err := os.Stat(graph.OutboxArtifactPath(filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev)), "src/a.ts")); !os.IsNotExist(err) {
+		t.Errorf("over-cap artifact must leave the outbox (stat err = %v)", err)
+	}
+	if pending, _ := g.Store().CountPendingObligations(rev, "scan_file"); pending != 0 {
+		t.Errorf("scan_file obligations pending = %d; want 0", pending)
+	}
+}
+
+func TestCommitScanOutbox_CapitalisedOriginDoesNotBecomeAST(t *testing.T) {
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir,
+		map[string]string{"src/a.ts": "export class A {}\n", "src/ghost.ts": "export class Ghost {}\n"},
+		map[string][]any{
+			"src/a.ts":     {map[string]any{"kind": "injects", "from": "A", "to": "Ghost", "Origin": "ast"}},
+			"src/ghost.ts": {map[string]any{"kind": "provides", "name": "Ghost"}},
+		})
+	if res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true); err != nil || res.Errors != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	if _, err := g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	edges, _ := g.Store().ListEdges(store.EdgeFilter{})
+	checked := 0
+	for _, e := range edges {
+		if e.EdgeType != "INJECTS" {
+			continue
+		}
+		evs, _ := g.Store().ListEvidenceByEdge(e.EdgeID)
+		for _, ev := range evs {
+			checked++
+			if ev.ExtractorID != "chronicle-scan" {
+				t.Errorf("extractor_id = %q", ev.ExtractorID)
+			}
+		}
+		if e.Confidence > 0.65 {
+			t.Errorf("confidence = %v", e.Confidence)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no INJECTS evidence")
+	}
+}
+
+func TestCommitScanOutbox_ReportsDroppedFacts(t *testing.T) {
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir,
+		map[string]string{"src/a.ts": "export class A {}\n"},
+		map[string][]any{"src/a.ts": {
+			map[string]any{"kind": "teleports", "to": "X"},
+			map[string]any{"kind": "import", "to": "./b"},
+		}})
+	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+	if err != nil || res.DroppedFacts != 1 {
+		t.Fatalf("err=%v result=%+v; want DroppedFacts 1", err, res)
+	}
+}
+
+// A phase-1 (scan_file) answer may not carry flow facts; a file with a
+// trace_flow obligation may.
+func TestCommitScanOutbox_FlowFactsOnlyForFlowObligation(t *testing.T) {
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	flow := map[string]any{"kind": "flow", "name": "f", "trigger": "A.x"}
+	g, rev, chronicleDir := outboxFixture(t, dir,
+		map[string]string{"src/a.ts": "export class A {}\n", "src/b.ts": "export class B {}\n"},
+		map[string][]any{"src/a.ts": {flow}, "src/b.ts": {flow}})
+	if _, err := g.Store().CreateObligation(rev, "d", "trace_flow", "src/b.ts", "test"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+	if err != nil || res.Errors != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	if res.DroppedFacts != 1 {
+		t.Errorf("dropped = %d; want 1 (the phase-1 flow fact)", res.DroppedFacts)
+	}
+	rows, _ := g.Store().ListExtractions(rev, "d")
+	for _, r := range rows {
+		hasFlow := strings.Contains(r.FactsJSON, `"flow"`)
+		if r.FilePath == "src/a.ts" && hasFlow {
+			t.Errorf("phase-1 row kept a flow fact: %s", r.FactsJSON)
+		}
+		if r.FilePath == "src/b.ts" && !hasFlow {
+			t.Errorf("flow row lost its flow fact: %s", r.FactsJSON)
+		}
 	}
 }
