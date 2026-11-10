@@ -78,8 +78,6 @@ var peerDomains = func() map[string]bool {
 }()
 
 var (
-	// "scheme://" or "scheme:" followed by something that is not a port.
-	peerSchemeRe     = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.\-]*):(?://|[^0-9/])`)
 	peerLowerLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?$`)
 	peerPortRe       = regexp.MustCompile(`^[0-9]{1,5}$`)
 	peerPascalRe     = regexp.MustCompile(`^[A-Z][A-Za-z0-9]*$`)
@@ -121,7 +119,7 @@ var (
 // that does not end in an address word (MAX_RETRY_PORT, QA_API_SH), and any
 // unknown env-like name in a calls_service; a bare word in an http_call.
 func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
-	t := strings.TrimSpace(target)
+	t := stripCallMethod(target)
 	if kind == peerHTTPCall {
 		t = cleanCallTarget(t)
 	}
@@ -129,68 +127,60 @@ func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
 		return false, "the target is empty"
 	}
 	resolves := func(n string) bool { return n != "" && k.resolves != nil && k.resolves(n) }
-
 	if resolves(t) || (k.configSymbol != nil && k.configSymbol(t)) {
 		return true, ""
 	}
 
+	a := parseCallAddress(t)
+	if a.scheme != "" && !peerCallSchemes[a.scheme] {
+		return false, "the scheme " + a.scheme + " is not one a service is called through"
+	}
+	if a.env != "" {
+		return peerEnvSymbol(kind, a.env, k)
+	}
+	host := a.host
+	if resolves(host) || (k.configSymbol != nil && k.configSymbol(host)) {
+		return true, ""
+	}
+	if a.bad != "" {
+		return false, a.bad
+	}
+	if host == "" {
+		return false, "the address has no host"
+	}
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil {
+		return true, ""
+	}
+	if strings.ContainsAny(host, "${}()[]<>|,;") {
+		return false, "the host is an expression, not a name"
+	}
+	first := strings.SplitN(host, ".", 2)[0]
+	dotted := strings.Contains(host, ".")
+
 	// An address with a scheme.
-	if m := peerSchemeRe.FindStringSubmatch(t); m != nil {
-		scheme, rest := strings.ToLower(m[1]), t[len(m[1])+1:]
-		if !peerCallSchemes[scheme] || !strings.HasPrefix(rest, "//") {
-			return false, "the scheme " + scheme + " is not one a service is called through"
-		}
-		host := peerHostOf(rest[2:])
+	if a.scheme != "" {
 		switch {
-		case host == "":
-			return false, "the address has a scheme and no host"
-		case resolves(host):
-			return true, ""
-		case strings.ContainsAny(host, "${}()[]<>|,;"):
-			if sym, isEnv := peerEnvName(host); isEnv {
-				return peerEnvSymbol(kind, sym, k)
-			}
-			return false, "the host of the address is an expression, not a name"
-		case strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")) != nil:
-			return true, ""
-		case peerLocalReceivers[strings.SplitN(host, ".", 2)[0]]:
-			return false, "a member of " + strings.SplitN(host, ".", 2)[0] + ", not a host"
+		case dotted && peerLocalReceivers[first]:
+			return false, "a member of " + first + ", not a host"
 		case !peerLowerDNS(host):
 			return false, "the host of the address is an identifier, not a host name"
-		case !strings.Contains(host, ".") && peerPlaceholderHosts[host]:
+		case !dotted && peerPlaceholderHosts[host]:
 			return false, "the host of the address is a placeholder (" + host + ")"
 		}
 		return true, ""
 	}
 
-	host := t
-	if kind == peerHTTPCall || strings.ContainsAny(t, "/:") {
-		host = peerHostOf(t)
-	}
-	if resolves(host) {
-		return true, ""
-	}
-	if k.configSymbol != nil && (k.configSymbol(t) || k.configSymbol(host)) {
-		return true, ""
-	}
-	if sym, isEnv := peerEnvName(host); isEnv {
-		return peerEnvSymbol(kind, sym, k)
-	}
-	if strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")) != nil {
-		return true, ""
-	}
 	// A file: by its own name, or by the path it is written with.
 	if ext := strings.ToLower(path.Ext(host)); peerFileExt[ext] {
 		return false, "the name is a file (" + ext + "), not a host"
 	}
-	hasPort := peerHasPort(t, host)
-	dotted := strings.Contains(host, ".")
+	hasPort := a.hasPort
 	if ext := strings.ToLower(path.Ext(strings.SplitN(t, "?", 2)[0])); peerFileExt[ext] && !(dotted && peerLowerDNS(host) && (hasPort || peerKnownDomain(host))) {
 		return false, "the name is a file (" + ext + "), not a host"
 	}
 
 	if dotted {
-		if first := strings.SplitN(host, ".", 2)[0]; peerLocalReceivers[first] {
+		if peerLocalReceivers[first] {
 			return false, "a member of " + first + ", not a host"
 		}
 		if !peerLowerDNS(host) {
@@ -208,7 +198,7 @@ func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
 	}
 
 	if kind == peerCallsService {
-		name := host
+		name := t
 		if peerTitleWordsRe.MatchString(t) {
 			name = strings.ReplaceAll(t, " ", "") // "Stripe API": a product, written in words
 		}
@@ -229,23 +219,6 @@ func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
 		}
 	}
 	return false, "a bare identifier names no service, alias or configured host"
-}
-
-// peerHasPort reports whether the target writes a numeric port after its host.
-func peerHasPort(t, host string) bool {
-	i := strings.Index(t, host)
-	if i < 0 || host == "" {
-		return false
-	}
-	rest := t[i+len(host):]
-	if !strings.HasPrefix(rest, ":") {
-		return false
-	}
-	port := rest[1:]
-	if j := strings.IndexAny(port, "/?#"); j >= 0 {
-		port = port[:j]
-	}
-	return peerPortRe.MatchString(port)
 }
 
 // peerLowerDNS reports whether every label of a name is a DNS label written in
@@ -270,59 +243,157 @@ func peerKnownDomain(host string) bool {
 	return i > 0 && peerDomains[host[i+1:]]
 }
 
-// peerHostOf cuts the host out of "user@host:port/path?query".
-func peerHostOf(s string) string {
-	if strings.HasPrefix(s, "${") || strings.HasPrefix(s, "{") {
-		// A template: the host is the whole placeholder.
-		if j := strings.Index(s, "}"); j > 0 {
-			return s[:j+1]
+// peerEnvVar is the name of an environment variable.
+const peerEnvVar = `[A-Z][A-Z0-9_]*`
+
+// peerEnvReadRe matches, at the start of a string, one read of an env variable
+// in any of the forms code writes it. Quotes are optional: an http_call target
+// has lost them (cleanCallTarget), a calls_service target has not.
+var peerEnvReadRe = regexp.MustCompile(`^(?:` +
+	`\$(` + peerEnvVar + `)` + // $NAME
+	`|(?:process\.env|import\.meta\.env|os\.environ|ENV|env)\.(` + peerEnvVar + `)` + // process.env.NAME
+	`|(?:process\.env|import\.meta\.env|os\.environ|ENV)\[["']?(` + peerEnvVar + `)["']?\]` + // os.environ["NAME"]
+	`|(?:os\.environ\.get|os\.getenv|System\.getenv|Environment\.GetEnvironmentVariable|env)\(["']?(` + peerEnvVar + `)["']?(?:,[^)]*)?\)` + // os.getenv("NAME")
+	`|(` + peerEnvVar + `)` + // NAME
+	`)`)
+
+// envReadName reads ONE env-variable read off the front of s and returns the
+// variable's name and what follows it. Both the gate (networkPeer) and the
+// naming (inferExternalSystemName) go through it, so a form the gate accepts
+// is a form the name is taken from. The forms: ${NAME} (and ${NAME:-default},
+// ${process.env.NAME}), $NAME, process.env.NAME, process.env["NAME"],
+// os.environ["NAME"], os.environ.get("NAME"), os.getenv("NAME"),
+// System.getenv("NAME"), Environment.GetEnvironmentVariable("NAME"),
+// env("NAME"), and NAME itself when it has an underscore (a bare all-caps word
+// without one — LOCALHOST — is a host).
+func envReadName(s string) (name, rest string, ok bool) {
+	if strings.HasPrefix(s, "${") {
+		end := strings.Index(s, "}")
+		if end < 0 {
+			return "", "", false
 		}
-	}
-	if j := strings.IndexAny(s, "/?#"); j >= 0 {
-		s = s[:j]
-	}
-	if j := strings.LastIndex(s, "@"); j >= 0 {
-		s = s[j+1:]
-	}
-	if strings.HasPrefix(s, "[") { // [::1]:8080
-		if j := strings.Index(s, "]"); j > 0 {
-			return s[:j+1]
+		inner := strings.TrimSpace(s[2:end])
+		if j := strings.Index(inner, ":-"); j > 0 {
+			inner = strings.TrimSpace(inner[:j])
 		}
+		if peerBareEnvRe.MatchString(inner) {
+			return inner, s[end+1:], true
+		}
+		if n, r, iok := envReadName(inner); iok && r == "" {
+			return n, s[end+1:], true
+		}
+		return "", "", false
 	}
-	if j := strings.LastIndex(s, ":"); j > 0 && peerPortRe.MatchString(s[j+1:]) {
-		s = s[:j]
-	} else if j := strings.Index(s, ":"); j > 0 && strings.Count(s, ":") == 1 {
-		s = s[:j]
+	m := peerEnvReadRe.FindStringSubmatch(s)
+	if m == nil {
+		return "", "", false
 	}
-	return s
+	for i, g := range m[1:] {
+		if g == "" {
+			continue
+		}
+		if i == len(m)-2 && !strings.Contains(g, "_") {
+			return "", "", false // bare word, no underscore
+		}
+		return g, s[len(m[0]):], true
+	}
+	return "", "", false
 }
 
-// peerEnvName reads an env variable out of a host position: NAME itself (all
-// caps with an underscore), ${NAME}, $NAME, process.env.NAME, env.NAME,
-// os.environ[NAME], os.getenv(NAME). Quotes are already gone (cleanCallTarget).
-func peerEnvName(host string) (string, bool) {
-	n := strings.TrimSpace(host)
-	if strings.HasPrefix(n, "${") && strings.HasSuffix(n, "}") {
-		n = strings.TrimSpace(n[2 : len(n)-1])
-		if j := strings.Index(n, ":-"); j > 0 {
-			n = n[:j]
+var (
+	peerBareEnvRe    = regexp.MustCompile(`^` + peerEnvVar + `$`)
+	peerCallMethodRe = regexp.MustCompile(`^(?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+`)
+	peerURLSchemeRe  = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.\-]*)://`)
+	peerAnyVarRe     = regexp.MustCompile(`^\$\{[^{}]+\}`)
+)
+
+// stripCallMethod cuts an HTTP method a model glued in front of the address
+// ("GET https://api.acme.com/x").
+func stripCallMethod(s string) string {
+	s = strings.TrimSpace(s)
+	return s[len(peerCallMethodRe.FindString(s)):]
+}
+
+// callAddress is a call target read in host position.
+type callAddress struct {
+	scheme  string // lower case; "" when the target has none
+	host    string // the host as written (an IPv6 address without its brackets); "" when env is set
+	env     string // the env variable that stands for the whole host
+	hasPort bool
+	// bad says why the target is no address at all: a template in host
+	// position, or "name:something" that is neither a URL nor a host with a port.
+	bad string
+}
+
+// parseCallAddress reads scheme, userinfo, host and port off a call target.
+// The host is either a literal or ONE env-variable read, optionally followed
+// by ":" and a numeric port or one more variable; anything else glued to the
+// variable (${A}${B}, ${A}.acme.com, ${A}-v2) is a template, not an address.
+func parseCallAddress(t string) callAddress {
+	var a callAddress
+	rest := t
+	if m := peerURLSchemeRe.FindStringSubmatch(rest); m != nil {
+		a.scheme, rest = strings.ToLower(m[1]), rest[len(m[0]):]
+	}
+	endOfHost := func(s string) bool { return s == "" || strings.ContainsRune("/?#", rune(s[0])) }
+
+	if name, after, ok := envReadName(rest); ok {
+		if strings.HasPrefix(after, ":") {
+			port := after[1:]
+			if d := len(port) - len(strings.TrimLeft(port, "0123456789")); d > 0 {
+				after, a.hasPort = port[d:], true
+			} else if v := peerAnyVarRe.FindString(port); v != "" {
+				after, a.hasPort = port[len(v):], true
+			} else if _, r, vok := envReadName(port); vok {
+				after, a.hasPort = r, true
+			}
 		}
-	} else if strings.HasPrefix(n, "$") {
-		n = n[1:]
+		if !endOfHost(after) {
+			a.bad = "the host is a template, not one variable"
+			return a
+		}
+		a.env = name
+		return a
 	}
-	n = strings.NewReplacer(`"`, "", `'`, "").Replace(n)
-	for _, w := range []string{"process.env.", "import.meta.env.", "os.environ.", "ENV.", "env."} {
-		n = strings.TrimPrefix(n, w)
+
+	authority := rest
+	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+		authority = authority[:j]
 	}
-	for _, w := range []string{"process.env[", "os.environ[", "ENV[", "os.getenv(", "System.getenv("} {
-		if strings.HasPrefix(n, w) && len(n) > len(w)+1 {
-			n = n[len(w) : len(n)-1]
+	if j := strings.LastIndex(authority, "@"); j >= 0 {
+		if a.scheme == "" {
+			a.bad = `"` + authority + `" is neither a URL nor a host with a port`
+			return a
+		}
+		authority = authority[j+1:]
+	}
+	if strings.HasPrefix(authority, "[") { // [::1]:8080
+		end := strings.Index(authority, "]")
+		if end < 0 {
+			a.bad = "the host is an expression, not a name"
+			return a
+		}
+		a.host = authority[1:end]
+		tail := authority[end+1:]
+		a.hasPort = strings.HasPrefix(tail, ":") && peerPortRe.MatchString(tail[1:])
+		if tail != "" && !a.hasPort {
+			a.bad = "the host is an expression, not a name"
+		}
+		return a
+	}
+	a.host = authority
+	if j := strings.LastIndex(authority, ":"); j >= 0 {
+		switch port := authority[j+1:]; {
+		case peerPortRe.MatchString(port):
+			a.host, a.hasPort = authority[:j], true
+		case peerAnyVarRe.FindString(port) == port && port != "":
+			a.host, a.hasPort = authority[:j], true // host:${PORT}
+		case a.scheme == "" && !strings.ContainsAny(authority, "${}"):
+			a.host = authority[:j]
+			a.bad = `"` + authority + `" is neither a URL nor a host with a port`
 		}
 	}
-	if envVarRe.MatchString(n) && strings.Contains(n, "_") {
-		return n, true
-	}
-	return "", false
+	return a
 }
 
 // peerAddressSuffixes are the endings that make an env variable's name say it

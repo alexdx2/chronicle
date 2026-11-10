@@ -329,3 +329,130 @@ func TestResolve_CallTargetKnownToTheGraph(t *testing.T) {
 		t.Errorf("active CALLS_SERVICE edges = %v", calls)
 	}
 }
+
+// The gate and the name come from one reading of the target: what passes is
+// named by its host, or by the stem of the one env variable that stands for it.
+func TestNetworkPeer_NameOfWhatPasses(t *testing.T) {
+	none := peerKnowledge{}
+	cases := []struct {
+		target string
+		ok     bool
+		name   string
+	}{
+		// every accepted way to read an env variable
+		{"${BILLING_HOST}", true, "billing"},
+		{"$BILLING_HOST", true, "billing"},
+		{"process.env.BILLING_HOST", true, "billing"},
+		{"process.env['BILLING_HOST']", true, "billing"},
+		{`process.env["BILLING_HOST"]`, true, "billing"},
+		{`os.environ["BILLING_HOST"]/invoices`, true, "billing"},
+		{"os.environ['BILLING_HOST']", true, "billing"},
+		{`os.environ.get("BILLING_HOST")`, true, "billing"},
+		{`os.getenv("BILLING_HOST")/invoices`, true, "billing"},
+		{`System.getenv("BILLING_HOST")`, true, "billing"},
+		{`Environment.GetEnvironmentVariable("BILLING_HOST")`, true, "billing"},
+		{`env("BILLING_HOST")`, true, "billing"},
+		{"BILLING_HOST", true, "billing"},
+		{"${process.env.BILLING_HOST}/invoices", true, "billing"},
+		{"ORDERS_URL", true, "orders"},
+		{"${ORDERS_URL}/items", true, "orders"},
+		{"${ORDERS_URL}?page=1", true, "orders"},
+		// one variable is the whole host, with a port or a port variable at most
+		{"http://${ORDERS_HOST}:8080/orders", true, "orders"},
+		{"http://${ORDERS_HOST}:${ORDERS_PORT}/x", true, "orders"},
+		{"${ORDERS_URL}${PATH_X}", false, ""},
+		{"https://${TENANT_URL}.acme.com/x", false, ""},
+		{"${ORDERS_URL}-v2/x", false, ""},
+		{"http://${ORDERS_HOST}:${ORDERS_PORT}${SUFFIX_URL}/x", false, ""},
+		{"https://api-${REGION_HOST}/x", false, ""},
+		// scheme, userinfo, query, fragment, IPv6, a method in front
+		{"HTTPS://api.stripe.com/x", true, "api.stripe.com"},
+		{"https://user:pass@api.acme.com", true, "api.acme.com"},
+		{"https://user:pass@api.acme.com:8443/x", true, "api.acme.com"},
+		{"http://api.acme.com?q=1", true, "api.acme.com"},
+		{"http://api.acme.com#top", true, "api.acme.com"},
+		{"api.acme.com?q=1", true, "api.acme.com"},
+		{"http://[::1]:8080", true, "::1"},
+		{"https://[2001:db8::1]/x", true, "2001:db8::1"},
+		{"[::1]:8080", true, "::1"},
+		{"GET https://api.acme.com/x", true, "api.acme.com"},
+		{"post http://catalog-api:3000/x", true, "catalog-api"},
+		{"ws://localhost:8080/ws", true, "localhost"},
+		{"WSS://stream.acme.io/feed", true, "stream.acme.io"},
+		{"http://notifications:3005/push", true, "notifications"},
+	}
+	for _, c := range cases {
+		ok, why := networkPeer(peerHTTPCall, c.target, none)
+		if ok != c.ok {
+			t.Errorf("networkPeer(http_call, %q) = %v (%s), want %v", c.target, ok, why, c.ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if got := inferExternalSystemName(stripCallMethod(c.target)); got != c.name {
+			t.Errorf("name of %q = %q, want %q", c.target, got, c.name)
+		}
+	}
+
+	// name:something-that-is-no-port is not called a scheme.
+	if ok, why := networkPeer(peerHTTPCall, "orders:latest", none); ok || strings.Contains(why, "scheme") {
+		t.Errorf(`networkPeer("orders:latest") = %v (%s): want a refusal that does not call "orders" a scheme`, ok, why)
+	}
+	if ok, why := networkPeer(peerHTTPCall, "postgres://db:5432/app", none); ok || !strings.Contains(why, "scheme") {
+		t.Errorf("postgres:// = %v (%s): want a refusal naming the scheme", ok, why)
+	}
+
+	for target, want := range map[string]string{
+		"ws://localhost:8080/ws":                "/ws",
+		"wss://stream.acme.io/feed?x=1":         "/feed",
+		"grpcs://pricing.internal:9090/p.Q/Get": "/p.Q/Get",
+		"HTTPS://api.stripe.com/v1/charges":     "/v1/charges",
+		"http://api.acme.com?q=1":               "",
+		"https://user:pass@api.acme.com/x#frag": "/x",
+		"http://tom-api:3001/tom/status":        "/tom/status",
+		"${TOM_API_URL}/tom/status":             "/tom/status",
+	} {
+		if got := extractPathFromURL(target); got != want {
+			t.Errorf("extractPathFromURL(%q) = %q, want %q", target, got, want)
+		}
+	}
+}
+
+// Through the resolver: every env-read form of one address variable lands on
+// one node named by the variable's stem; a template in host position mints nothing.
+func TestResolve_EnvReadFormsNameOneNode(t *testing.T) {
+	forms := []string{
+		"${BILLING_HOST}/invoices", "$BILLING_HOST/invoices", "process.env.BILLING_HOST/invoices",
+		"process.env['BILLING_HOST']/invoices", `os.environ[\"BILLING_HOST\"]/invoices`, `os.environ.get(\"BILLING_HOST\")/invoices`,
+		`os.getenv(\"BILLING_HOST\")/invoices`, `System.getenv(\"BILLING_HOST\")/invoices`,
+		`Environment.GetEnvironmentVariable(\"BILLING_HOST\")/invoices`, `env(\"BILLING_HOST\")/invoices`, "BILLING_HOST/invoices",
+		"http://${BILLING_HOST}:8080/invoices", "http://${BILLING_HOST}:${BILLING_PORT}/invoices",
+		"GET ${BILLING_HOST}/invoices",
+	}
+	for _, form := range forms {
+		t.Run(form, func(t *testing.T) {
+			e := newBlobEnv(t)
+			blob := e.checkout(t, "src/billing.ts", "const host = BILLING_HOST\nawait fetch(host + '/invoices')\n")
+			r := e.rev(t)
+			e.read(t, r, "src/billing.ts", blob, `[{"kind":"http_call","method":"GET","target":"`+form+`"}]`)
+			e.resolve(t, r)
+			ext, calls := e.externalsAndCalls(t)
+			if strings.Join(ext, ",") != "billing" || len(calls) != 1 {
+				t.Errorf("external systems = %v, calls = %v; want one node named billing", ext, calls)
+			}
+		})
+	}
+	for _, form := range []string{"${ORDERS_URL}${PATH_X}", "https://${TENANT_URL}.acme.com/x", "${ORDERS_URL}-v2/x"} {
+		t.Run(form, func(t *testing.T) {
+			e := newBlobEnv(t)
+			blob := e.checkout(t, "src/orders.ts", "await fetch(ORDERS_URL + TENANT_URL + '/x')\n")
+			r := e.rev(t)
+			e.read(t, r, "src/orders.ts", blob, `[{"kind":"http_call","method":"GET","target":"`+form+`"}]`)
+			e.resolve(t, r)
+			if ext, calls := e.externalsAndCalls(t); len(ext) != 0 || len(calls) != 0 {
+				t.Errorf("external systems = %v, calls = %v; want none", ext, calls)
+			}
+		})
+	}
+}

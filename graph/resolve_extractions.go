@@ -1259,6 +1259,14 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 
+		// A method glued in front of the address ("GET https://…") is the
+		// fact's method, not part of the address.
+		if bare := stripCallMethod(fact.Target); bare != strings.TrimSpace(fact.Target) {
+			if fact.Method == "" {
+				fact.Method = strings.ToUpper(strings.Fields(fact.Target)[0])
+			}
+			fact.Target = bare
+		}
 		tgt := g.classifyHTTPTarget(filePath, fact)
 		if tgt.unresolved != nil {
 			return counts, tgt.unresolved, nil
@@ -5298,8 +5306,12 @@ func extractPathFromURL(url string) string {
 	// "http://tom-api:3001/tom/status" → "/tom/status"
 	// "http://api:3000/orders/stats?from=2024" → "/orders/stats"
 	u := cleanCallTarget(url)
-	for _, prefix := range []string{"https://", "http://", "grpc://", "grpcs://"} {
-		u = strings.TrimPrefix(u, prefix)
+	if m := peerURLSchemeRe.FindStringSubmatch(u); m != nil && peerCallSchemes[strings.ToLower(m[1])] {
+		u = u[len(m[0]):]
+		// "http://api.acme.com?q=1" has no path: the query is not one.
+		if q := strings.IndexAny(u, "?#"); q >= 0 && !strings.Contains(u[:q], "/") {
+			u = u[:q]
+		}
 	}
 	if idx := strings.Index(u, "/"); idx >= 0 {
 		path := u[idx:]
@@ -5376,7 +5388,20 @@ func inferExternalSystemName(url string) string {
 	// "http://notifications:3005/push" → "notifications"
 	// "https://hooks.example.com/battles" → "hooks.example.com"
 	// "${TOM_API_URL}/tom/status" → "tom-api" (env template → identity)
-	u := cleanCallTarget(url)
+	u := cleanCallTarget(stripCallMethod(url))
+	// The reading the network-peer gate judged is the reading that names the
+	// node: one env variable in host position gives its stem whatever form it
+	// was read in (os.environ["BILLING_HOST"] → "billing"), a literal host is
+	// the name without scheme, userinfo, port, query or fragment.
+	a := parseCallAddress(u)
+	if a.env != "" {
+		if name, ok := envVarServiceName("${" + a.env + "}"); ok {
+			return name
+		}
+	}
+	if a.env == "" && a.bad == "" && a.host != "" && !strings.ContainsAny(a.host, "${}()[]") {
+		return a.host
+	}
 	for _, prefix := range []string{"https://", "http://", "grpc://", "grpcs://", "wss://", "ws://"} {
 		u = strings.TrimPrefix(u, prefix)
 	}
@@ -6046,6 +6071,17 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		return httpTarget{target: rest, pathOnly: true}
 	}
 	kind, key, e, ok := g.domainConfig.ResolveSymbol(filePath, base)
+	if kind != SymEnv {
+		// An env read in a form the classifier above does not know once the
+		// quotes are gone (os.environ[NAME], os.getenv(NAME), env(NAME)): the
+		// same reading the network-peer gate and the node name use.
+		if a := parseCallAddress(cleanCallTarget(raw)); a.scheme == "" && a.env != "" && !a.hasPort {
+			if ee, eok := g.domainConfig.lookup(filePath, a.env); eok {
+				return httpTarget{target: ee.URL + rest, cfg: &ee, codeText: a.env}
+			}
+			return httpTarget{target: raw} // the variable's name still names the service
+		}
+	}
 	if kind == SymNone {
 		// A bare config key ("Services:PricingApi", "api.url") written without
 		// an accessor: the table's value is the host; a key segment never is.
