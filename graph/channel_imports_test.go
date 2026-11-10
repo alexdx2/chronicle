@@ -48,3 +48,38 @@ func TestChannelClass_UnknownTransportStringFallsThrough(t *testing.T) {
 		}
 	}
 }
+
+func TestModuleImports_MaskingGaps(t *testing.T) {
+	cases := []struct {
+		name, file, src string
+		want            []string
+	}{
+		{"mts line comment", "a.mts", "// import { Kafka } from 'kafkajs'\n", nil},
+		{"cts block comment", "a.cts", "/* const k = require('kafkajs') */\n", nil},
+		{"scala block comment", "a.scala", "/*\nimport org.apache.kafka.X\n*/\nobject A\n", nil},
+		{"go raw string", "a.go", "package x\n\nvar s = `\nimport \"github.com/segmentio/kafka-go\"\n`\n", nil},
+		{"java text block", "A.java", "class A { String s = \"\"\"\nimport org.apache.kafka.X;\n\"\"\"; }\n", nil},
+		{"kotlin raw string", "A.kt", "val s = \"\"\"\nimport org.apache.kafka.X\n\"\"\"\n", nil},
+		{"cs verbatim", "A.cs", "class A { string s = @\"\nusing Confluent.Kafka;\n\"; }\n", nil},
+		{"rust raw string", "a.rs", "const S: &str = r#\"\nuse rdkafka::X;\n\"#;\n", nil},
+		{"rust multi-line string", "a.rs", "const S: &str = \"\nuse rdkafka::X;\n\";\n", nil},
+		{"go one-line block", "a.go", "package x\n\nimport (\"fmt\")\n\nvar s = \"github.com/segmentio/kafka-go\"\nvar t = `\n\"github.com/nats-io/nats.go\"\n`\n", []string{"fmt"}},
+		{"js regex backtick before import", "a.ts", "const r = /`/; import { Kafka } from 'kafkajs';\n", []string{"kafkajs"}},
+		{"js regex backtick then template", "a.ts", "const r = /`/;\nconst t = `\nimport x from 'kafkajs';\n`;\n", nil},
+		{"jsx text", "a.tsx", "const A = () => <pre>import k from 'kafkajs'</pre>;\n", nil},
+		{"jsx text in function", "a.tsx", "function A() {\n  return (\n    <pre>\n      import k from 'kafkajs'\n    </pre>\n  );\n}\n", nil},
+		{"asi imports", "a.ts", "import a from 'a'\nimport b from 'kafkajs'\n", []string{"a", "kafkajs"}},
+		{"cs alias generic", "A.cs", "using K = Confluent.Kafka.Producer<string,string>;\n", []string{"Confluent.Kafka.Producer"}},
+		{"rust leading colons", "a.rs", "use ::rdkafka::X;\n", []string{"rdkafka.X"}},
+		{"rust same-crate mod", "a.rs", "mod kafka;\nuse kafka::X;\n", nil},
+	}
+	for _, c := range cases {
+		got := moduleImports(c.file, []byte(c.src))
+		if len(got) == 0 && len(c.want) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+}

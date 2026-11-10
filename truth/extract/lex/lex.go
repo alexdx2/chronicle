@@ -47,7 +47,7 @@ func FamilyFor(path string) Family {
 		return Hash
 	}
 	switch filepath.Ext(base) {
-	case ".cs", ".java", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".kt", ".kts", ".gradle", ".rs", ".proto":
+	case ".cs", ".java", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".kt", ".kts", ".scala", ".gradle", ".rs", ".proto":
 		return CLike
 	case ".php":
 		return PHP
