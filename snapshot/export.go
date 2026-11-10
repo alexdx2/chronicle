@@ -43,8 +43,9 @@ type ExportOptions struct {
 //     entirely: the edge itself is the recomputable part, not just its
 //     evidence.
 //   - an edge with an endpoint that is not exported (deleted, or missing) is
-//     dropped and reported through ExportOptions.Warn: Decode would drop it
-//     as a dangling_edge anyway, and it must not do so silently.
+//     dropped; an ACTIVE one is reported through ExportOptions.Warn: Decode
+//     would drop it as a dangling_edge anyway, and it must not do so
+//     silently. An inactive one was retired with its node and says nothing.
 //   - evidence rows that are derived (IsDerivedEvidence) are dropped from
 //     whichever node or edge carried them. A node or edge that loses ALL of
 //     its evidence this way is still written, with an empty evidence list —
@@ -156,6 +157,11 @@ func exportEdges(st *store.Store, nodes []Node, warn func(string)) ([]Edge, erro
 			continue
 		}
 		if !present[e.FromNodeKey] || !present[e.ToNodeKey] {
+			if !e.Active {
+				// A retired edge on a node that is gone: the relationship was
+				// withdrawn already, nothing is being lost here.
+				continue
+			}
 			warn(fmt.Sprintf("dangling_edge: edge %q dropped from the export: endpoint %q or %q is not an exported node",
 				e.EdgeKey, e.FromNodeKey, e.ToNodeKey))
 			continue
