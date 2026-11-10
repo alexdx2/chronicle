@@ -274,7 +274,6 @@ func TestCleanModelFacts_TwoTargetsIsAmbiguous(t *testing.T) {
 		`{"kind":"model","target":"User","name":"Ghost"}`,
 		`{"kind":"model","Target":"User","name":"Ghost"}`,
 		`{"kind":"endpoint","method":"GET","target":"/a","to":"/b"}`,
-		`{"kind":"injects","to":"A","target":"B"}`,
 	} {
 		out, dropped, err := CleanModelFacts("["+in+"]", false)
 		if err != nil || dropped != 1 || out != "[]" {
@@ -301,5 +300,47 @@ func TestCleanModelFacts_OneStructuredKeyIsTheStructuredForm(t *testing.T) {
 	}
 	if _, _, err := CleanModelFacts(`{"candidate_decisions":"x"}`, false); !errors.Is(err, ErrNotFacts) {
 		t.Errorf("non-list candidate_decisions: err = %v", err)
+	}
+}
+
+func TestCleanModelFacts_HonestExtraFieldsAreKept(t *testing.T) {
+	cases := []struct{ in, field, want string }{
+		{`{"kind":"http_call","to":"tom-api","target":"http://tom-api/tom/status","method":"GET"}`, "target", "http://tom-api/tom/status"},
+		{`{"kind":"calls_endpoint","to":"TomService","target":"/tom/status"}`, "target", "/tom/status"},
+		{`{"kind":"endpoint","to":"TomController","target":"/tom/status","method":"GET"}`, "target", "/tom/status"},
+		{`{"kind":"calls_service","to":"TomService","method":"getStatus","endpoint":"/tom/status"}`, "to", "TomService"},
+		{`{"kind":"injects","to":"TomService","path":"./tom.service"}`, "to", "TomService"},
+		{`{"kind":"model_relation","from":"Order","to":"User","target":"users"}`, "to", "User"},
+		{`{"kind":"provides","to":"TomService","target":"tom"}`, "to", "TomService"},
+		{`{"kind":"parent","to":"Base","path":"./base"}`, "to", "Base"},
+		{`{"kind":"import","to":"./tom.service","symbols":["TomService"],"path":"src/tom.service.ts"}`, "to", "./tom.service"},
+		{`{"kind":"uses_model","to":"User","url":"db"}`, "to", "User"},
+		{`{"kind":"produces","to":"orders","target":"kafka://orders"}`, "to", "orders"},
+		{`{"kind":"consumes","to":"orders","url":"kafka://orders"}`, "to", "orders"},
+		{`{"kind":"model","to":"User","path":"prisma/schema.prisma"}`, "to", "User"},
+		{`{"kind":"enum","to":"Role","target":"roles"}`, "to", "Role"},
+		{`{"kind":"declares_service","to":"tom-api","url":"http://tom-api"}`, "to", "tom-api"},
+		{`{"kind":"dependency","to":"express","url":"https://npm/express"}`, "to", "express"},
+	}
+	for _, c := range cases {
+		out, dropped, err := CleanModelFacts("["+c.in+"]", false)
+		if err != nil || dropped != 0 {
+			t.Errorf("%s: dropped=%d err=%v", c.in, dropped, err)
+			continue
+		}
+		var facts []map[string]any
+		if err := json.Unmarshal([]byte(out), &facts); err != nil || len(facts) != 1 {
+			t.Errorf("%s: out=%s", c.in, out)
+			continue
+		}
+		if facts[0][c.field] != c.want {
+			t.Errorf("%s: %s = %v, want %s (out %s)", c.in, c.field, facts[0][c.field], c.want, out)
+		}
+	}
+	// Two spellings of one target that disagree stay dropped.
+	for _, in := range []string{`{"kind":"model","to":"User","name":"Ghost"}`, `{"kind":"enum","target":"Role","name":"Ghost"}`} {
+		if _, dropped, _ := CleanModelFacts("["+in+"]", false); dropped != 1 {
+			t.Errorf("%s: dropped=%d, want 1", in, dropped)
+		}
 	}
 }

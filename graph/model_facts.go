@@ -77,23 +77,37 @@ func decodesAsFact(f map[string]json.RawMessage) bool {
 }
 
 // settleFactTarget applies the resolver's alias resolution to one fact, so it
-// carries its target in the field the resolver reads for the kind. A fact
-// that also names a different target in the field the resolver does not read
-// is ambiguous and comes back nil; the same value there is removed.
+// carries its target in the field the resolver reads for the kind. The field
+// the resolver does not read is stripped and the fact kept: it is a
+// descriptive extra, not a second target. The fact comes back nil only when
+// two spellings of the same target disagree: name against to/target for a
+// model or an enum, and to against target for an endpoint whose to is a route.
 func settleFactTarget(f map[string]json.RawMessage) map[string]json.RawMessage {
 	b, err := json.Marshal(f)
 	if err != nil {
 		return nil
 	}
 	var fact map[string]any
-	if json.Unmarshal(b, &fact) != nil || !normalizeFactAliases(fact) {
+	if json.Unmarshal(b, &fact) != nil {
 		return nil
 	}
 	kind, _ := fact["kind"].(string)
+	if kind == "model" || kind == "enum" {
+		if name, _ := fact["name"].(string); strings.TrimSpace(name) != "" {
+			for _, k := range []string{"to", "target"} {
+				if v, _ := fact[k].(string); v != "" && !strings.EqualFold(v, name) {
+					return nil
+				}
+			}
+		}
+	}
+	if !normalizeFactAliases(fact) {
+		return nil
+	}
 	if field, unread := factTargetField(kind); unread != "" {
 		if other, _ := fact[unread].(string); other != "" {
 			if target, _ := fact[field].(string); target != "" {
-				if !strings.EqualFold(target, other) {
+				if kind == "endpoint" && strings.HasPrefix(other, "/") && !strings.EqualFold(target, other) {
 					return nil
 				}
 				delete(fact, unread)
