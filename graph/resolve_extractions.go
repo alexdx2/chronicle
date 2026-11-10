@@ -915,7 +915,7 @@ func (g *Graph) stampModel(extractorID, metadata string) string {
 	return string(buf)
 }
 
-func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath string, fact Fact, _ map[string]bool, includeDevDeps bool) (createdCounts, *UnresolvedRef, error) {
+func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath string, fact Fact, known map[string]bool, includeDevDeps bool) (createdCounts, *UnresolvedRef, error) {
 	var counts createdCounts
 	g.currentModel = g.fileModels[filePath]
 	// Evidence extractor identity follows the fact's provenance: AST-derived or
@@ -1265,6 +1265,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 		fact.Target = tgt.target
 		pathOnly := tgt.pathOnly
+		if !pathOnly {
+			// What is left must name a network peer: a function name, a member
+			// access or a file name the model put in the target is no host.
+			if ok, why := networkPeer(peerHTTPCall, fact.Target, g.peerKnowledge(domainKey, filePath)); !ok {
+				return counts, g.unresolvedCall(filePath, strings.TrimSpace(fact.Target), why), nil
+			}
+		}
 
 		targetName := inferExternalSystemName(fact.Target)
 		// gRPC targets ("grpc://host/pkg.Service/Method") are endpoints too —
@@ -1716,23 +1723,14 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			return counts, nil, nil
 		}
 
-		// A bare identifier is a function or variable, not a service: it
-		// names a boundary only when the graph already knows it as one.
-		// A class-shaped name (PaymentGateway) is how a typed client is
-		// written in code, so it keeps its boundary; the rule is for the
-		// function and variable shapes (getDb, update_state, _call).
-		bareLocal := bareIdentifierRe.MatchString(toName) && !(toName[0] >= 'A' && toName[0] <= 'Z')
-		known := true
-		if bareLocal {
-			var kerr error
-			if known, kerr = g.callsServiceTargetKnown(domainKey, toName); kerr != nil {
-				return counts, nil, kerr
-			}
-		}
-		if bareLocal && !known {
+		// The target must name something a service talks to over the network:
+		// a host, a name the graph or the configuration knows, or a
+		// class-shaped / hyphenated name the file neither imports nor defines
+		// (networkPeer has the whole rule). A function, a member access, a file
+		// name or an imported class is a code reference and mints nothing.
+		if ok, why := networkPeer(peerCallsService, toName, g.peerKnowledge(domainKey, filePath)); !ok {
 			return counts, &UnresolvedRef{
-				FromFile: filePath, Kind: "calls_service", Target: toName,
-				Reason: "bare identifier names no service, alias, configured host or imported package",
+				FromFile: filePath, Kind: "calls_service", Target: toName, Reason: why,
 			}, nil
 		}
 
@@ -1841,6 +1839,14 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// Internal API call — creates CALLS_ENDPOINT edge
 		if fact.Target == "" {
 			return counts, nil, nil
+		}
+		// An absolute address is an outbound call to a host, not a route of
+		// this domain (the headless sanitizer rewrites it the same way; a fact
+		// that arrives through the MCP tools has seen no sanitizer). It goes
+		// through the http_call path and its network-peer test.
+		if t := strings.ToLower(cleanCallTarget(fact.Target)); strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+			fact.Kind = "http_call"
+			return g.resolveOneFact(domainKey, revisionID, filePath, fact, known, includeDevDeps)
 		}
 		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -6701,48 +6707,69 @@ func buildFilePackageImports(facts []Fact) map[string]bool {
 	return m
 }
 
-// callsServiceTargetKnown reports whether a bare-identifier calls_service
-// target is something the graph or the configuration knows as a service
-// boundary: a service node, an external system already minted for the name,
-// a DNS/service alias of a service, a configured host, or a symbol the file
-// imports from another package.
-func (g *Graph) callsServiceTargetKnown(domainKey, name string) (bool, error) {
-	if g.currentFilePkgImports[name] {
-		return true, nil
+// peerNameResolves reports whether a name is something the graph or the
+// configuration knows as a network peer: a service node of the domain, an
+// alias of a service, an infra node, a host of the config table or a scan.yaml
+// alias. A node an earlier fact minted for the name is not on the list: a name
+// would vouch for itself on the next scan.
+func (g *Graph) peerNameResolves(domainKey, name string) bool {
+	if n, _ := g.store.GetNodeByKey(canonicalNodeKey("service:service:" + domainKey + ":" + normalizePackageName(name))); n != nil && n.Status != "deleted" && n.Status != "stale" {
+		return true
 	}
-	for _, key := range []string{
-		canonicalNodeKey("service:service:" + domainKey + ":" + normalizePackageName(name)),
-		canonicalNodeKey("service:external_system:" + domainKey + ":" + name),
-	} {
-		if n, _ := g.store.GetNodeByKey(key); n != nil && n.Status != "deleted" && n.Status != "stale" {
-			return true, nil
-		}
+	if g.ownServiceByName(domainKey, name) != nil {
+		return true
 	}
 	if aliases, err := g.store.ListAliasesByNormalizedAnyKind(strings.ToLower(name)); err == nil {
 		for _, a := range aliases {
-			if n, err := g.store.GetNodeByID(a.NodeID); err == nil && n.Layer == "service" {
-				return true, nil
+			if n, err := g.store.GetNodeByID(a.NodeID); err == nil && n.Layer == "service" && n.NodeType != "external_system" {
+				return true
 			}
 		}
 	}
-	if n, err := g.infraNodeByName(domainKey, name); err != nil {
-		return false, err
-	} else if n != nil {
-		return true, nil
+	if n, err := g.infraNodeByName(domainKey, name); err == nil && n != nil {
+		return true
 	}
 	if c := g.domainConfig; c != nil {
 		for _, e := range c.Entries {
-			if strings.EqualFold(e.Host, name) || strings.EqualFold(e.Key, name) {
-				return true, nil
+			if e.Host != "" && strings.EqualFold(e.Host, name) {
+				return true
 			}
 		}
 		for _, a := range c.Aliases {
 			if strings.EqualFold(a.Host, name) || strings.EqualFold(a.Service, name) {
-				return true, nil
+				return true
 			}
 		}
 	}
-	return false, nil
+	return false
+}
+
+// peerKnowledge gathers what networkPeer may ask about the file being resolved.
+func (g *Graph) peerKnowledge(domainKey, filePath string) peerKnowledge {
+	rel := map[string]bool{}
+	for sym := range g.currentFileImportMap {
+		rel[sym] = true
+	}
+	for _, spec := range g.currentFileImportSpecs {
+		if !strings.HasPrefix(spec, ".") {
+			continue
+		}
+		stem := path.Base(spec)
+		rel[stem] = true
+		rel[strings.TrimSuffix(stem, path.Ext(stem))] = true
+	}
+	src, _ := g.readSourceForConfig(filePath)
+	return peerKnowledge{
+		resolves: func(name string) bool { return g.peerNameResolves(domainKey, name) },
+		configSymbol: func(sym string) bool {
+			if g.domainConfig == nil || sym == "" {
+				return false
+			}
+			_, ok := g.domainConfig.lookup(filePath, sym)
+			return ok
+		},
+		file: peerFile{source: src, relImports: rel, pkgImports: g.currentFilePkgImports},
+	}
 }
 
 // infraNodeByName returns the active infra-layer node of the domain with this

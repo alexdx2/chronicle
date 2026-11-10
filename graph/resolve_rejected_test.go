@@ -131,15 +131,19 @@ func TestResolve_RejectedTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
 	}
 }
 
-func TestResolve_CallsServiceToImportedPackageKeepsBoundary(t *testing.T) {
+// A symbol the file imports from a package is a code reference: calling it is
+// calling a library, and whatever host the library talks to shows up as the
+// http_call or the configured host that names it. (Until the network-peer rule
+// this minted an external system named after the symbol.)
+func TestResolve_CallsServiceToImportedPackageSymbolIsACodeReference(t *testing.T) {
 	e := newBlobEnv(t)
 	blob := e.checkout(t, "src/pay.ts", "import { ledger } from '@acme/ledger'\nledger.post()\n")
 	r := e.rev(t)
 	e.read(t, r, "src/pay.ts", blob,
 		`[{"kind":"import","to":"@acme/ledger","symbols":["ledger"]},{"kind":"calls_service","to":"ledger"}]`)
 	e.resolve(t, r)
-	if got := e.activeOfType(t, "external_system"); len(got) != 1 {
-		t.Errorf("call to an imported package lost its boundary: %v", got)
+	if got := e.activeOfType(t, "external_system"); len(got) != 0 {
+		t.Errorf("a symbol imported from a package became an external system: %v", got)
 	}
 }
 
