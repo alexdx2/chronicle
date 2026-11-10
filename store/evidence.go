@@ -1812,3 +1812,24 @@ func (s *Store) ListEvidenceByEdgeIDs(ids []int64) (map[int64][]EvidenceRow, err
 	}
 	return out, nil
 }
+
+// CountActiveEvidence counts the valid positive evidence rows of one extractor
+// that back an active node or edge of domainKey. An edge belongs to the domain
+// of its source node.
+func (s *Store) CountActiveEvidence(domainKey, extractorID string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*)
+		FROM graph_evidence e
+		LEFT JOIN graph_nodes n ON e.node_id = n.node_id AND n.status = 'active'
+		LEFT JOIN graph_edges ed ON e.edge_id = ed.edge_id AND ed.active = 1
+		LEFT JOIN graph_nodes en ON ed.from_node_id = en.node_id
+		WHERE e.extractor_id = ?
+		  AND e.evidence_status IN ('valid', 'revalidated')
+		  AND e.evidence_polarity = 'positive'
+		  AND (n.node_id IS NOT NULL OR ed.edge_id IS NOT NULL)
+		  AND COALESCE(n.domain_key, en.domain_key) = ?`, extractorID, domainKey).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("CountActiveEvidence: %w", err)
+	}
+	return n, nil
+}

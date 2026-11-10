@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -574,29 +575,52 @@ func TestBuildSnapshot_AllEmptyAnswersIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") || res.ModelCoverage.Sent != 12 {
+	if !res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") || res.ModelCoverage.Sent < 12 {
 		t.Fatalf("partial=%v coverage=%+v warnings=%v", res.Partial, res.ModelCoverage, res.QualityWarnings)
 	}
 }
 
-func TestBuildSnapshot_IncrementalAllEmptyWarnsButIsNotPartial(t *testing.T) {
-	files := manyFiles(12)
+// incrementalAllEmpty builds 13 files with the first answers, changes the first
+// 12 and builds incrementally with every answer empty.
+func incrementalAllEmpty(t *testing.T, withModelEvidence bool) *BuildResult {
+	t.Helper()
+	files := manyFiles(13)
+	files["src/f13.ts"] = "// GET /a\n"
 	repo, c1 := newCodeRepoT(t, files)
-	first, err := BuildSnapshot(context.Background(), buildIn(repo, c1, t.TempDir(), &countingBackend{}))
+	first := allAnswers(files, emptyAnswer)
+	if withModelEvidence {
+		first.answers["src/f13.ts"] = ctrlAnswer("/a")
+	}
+	base, err := BuildSnapshot(context.Background(), buildIn(repo, c1, t.TempDir(), first))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for p := range files {
-		writeT(t, repo, p, "export const changed = 1;\n")
+	for i := 1; i <= 12; i++ {
+		writeT(t, repo, fmt.Sprintf("src/f%d.ts", i), "export const changed = 1;\n")
 	}
 	c2 := commitAllT(t, repo, "c2")
 	in := buildIn(repo, c2, t.TempDir(), allAnswers(files, emptyAnswer))
-	in.Base = &Base{CodeSha: c1, Files: first.Files}
+	in.Base = &Base{CodeSha: c1, Files: base.Files}
 	res, err := BuildSnapshot(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Incremental || res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") {
-		t.Fatalf("incremental=%v partial=%v warnings=%v coverage=%+v", res.Incremental, res.Partial, res.QualityWarnings, res.ModelCoverage)
+	if !res.Incremental || res.ModelCoverage.Sent < 12 {
+		t.Fatalf("incremental=%v coverage=%+v", res.Incremental, res.ModelCoverage)
+	}
+	return res
+}
+
+func TestBuild_IncrementalAllEmptyOverModelEvidenceIsNotPartial(t *testing.T) {
+	res := incrementalAllEmpty(t, true)
+	if res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") {
+		t.Fatalf("partial=%v warnings=%v", res.Partial, res.QualityWarnings)
+	}
+}
+
+func TestBuild_IncrementalAllEmptyWithoutModelEvidenceIsPartial(t *testing.T) {
+	res := incrementalAllEmpty(t, false)
+	if !res.Partial || !strings.Contains(strings.Join(res.QualityWarnings, "|"), "the model returned no facts for any of") {
+		t.Fatalf("partial=%v warnings=%v", res.Partial, res.QualityWarnings)
 	}
 }

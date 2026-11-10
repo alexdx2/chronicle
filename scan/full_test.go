@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1174,5 +1175,72 @@ func TestFullScan_DroppedFactAndCandidatesIsEmptyWithCandidates(t *testing.T) {
 	}
 	if want := (ModelCoverage{Sent: 6, WithFacts: 5, Empty: 1, EmptyWithCandidates: 1}); rep.ModelCoverage != want {
 		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+}
+
+func TestFullScan_AllEmptyWithSkippedFileRerunIsStillIncomplete(t *testing.T) {
+	files := manyFiles(12)
+	files["src/big.ts"] = "export const big = '" + strings.Repeat("x", 300*1024) + "';\n"
+	e := newScanRepoT(t, files, true)
+	for run := 1; run <= 2; run++ {
+		rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Complete || (run == 1 && len(rep.Skipped) != 1) {
+			t.Fatalf("run %d: complete=%v skipped=%v coverage=%+v", run, rep.Complete, rep.Skipped, rep.ModelCoverage)
+		}
+	}
+}
+
+func TestFullScan_InterruptedAllEmptyFirstScanIsIncomplete(t *testing.T) {
+	files := manyFiles(14)
+	e := newScanRepoT(t, files, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	ab := allAnswers(files, emptyAnswer)
+	ab.cancelAfter, ab.cancel = 2, cancel
+	if _, err := FullScan(ctx, e.g, fullOpts(e, ab)); err == nil {
+		t.Fatal("the interrupted run must report the cancellation")
+	}
+	cancel()
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || rep.ModelCoverage.Sent == 0 || !strings.Contains(strings.Join(rep.QualityWarnings, "|"), "the model returned no facts for any of") {
+		t.Fatalf("resumed run: complete=%v coverage=%+v warnings=%v", rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+	}
+}
+
+func TestFullScan_SecondDomainAllEmptyIsIncomplete(t *testing.T) {
+	files := map[string]string{"src/a.ts": "export const a = 1;\n"}
+	for i := 1; i <= 12; i++ {
+		files[fmt.Sprintf("lib/l%d.ts", i)] = fmt.Sprintf("export const l%d = 1;\n", i)
+	}
+	e := newScanRepoT(t, files, false)
+	writeT(t, e.root, ".depbot/chronicle.domain.yaml",
+		"domains:\n  d1:\n    scan:\n      include: [\"src/**\"]\n  d2:\n    scan:\n      include: [\"lib/**\"]\ntech: [typescript]\n")
+	commitAllT(t, e.root, "manifest")
+	ab := allAnswers(files, emptyAnswer)
+	ab.answers["src/a.ts"] = ctrlAnswer("/a")
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || !containsStr(rep.QualityWarnings, "the model returned no facts for any of 12 files in domain d2") {
+		t.Fatalf("complete=%v warnings=%v", rep.Complete, rep.QualityWarnings)
+	}
+}
+
+func TestFullScan_CleanRunReportsEmptyQualityWarningsList(t *testing.T) {
+	files := fiveFiles()
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, ctrlAnswer("/a"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(rep)
+	if !rep.Complete || !strings.Contains(string(raw), `"quality_warnings":[]`) {
+		t.Fatalf("complete=%v report=%s", rep.Complete, raw)
 	}
 }

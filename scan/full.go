@@ -109,15 +109,16 @@ type FullReport struct {
 	// Complete: every planned file was processed without failure, the
 	// structural pass finished everywhere and the context was not cancelled.
 	// How much the model found does not enter into it, with one exception: a
-	// first full reading of allEmptyIncomplete or more files in which the
-	// model found nothing at all is not complete.
+	// domain that holds no evidence asserted by the model although
+	// allEmptyIncomplete or more of its files were read by the model makes the
+	// run incomplete.
 	Complete bool `json:"complete"`
 
-	firstRead bool // no file had model coverage before the run, and it is not incremental
+	refused bool // the all-empty condition holds in some domain
 }
 
-// allEmptyIncomplete is the number of files sent from which an answer of no
-// facts at all makes the run incomplete.
+// allEmptyIncomplete is the number of files read by the model from which a
+// domain without any model evidence makes the run incomplete.
 const allEmptyIncomplete = 10
 
 // ModelCoverage counts the files sent to the model by what came back. Empty
@@ -131,60 +132,103 @@ type ModelCoverage struct {
 	Failed              int `json:"failed"`
 }
 
-// qualityWarnings are the limitations about answer quality.
-func qualityWarnings(c ModelCoverage) []string {
+// domainReading is what the model returned for the files of one domain in this run.
+type domainReading struct {
+	cov   ModelCoverage
+	empty []string // files whose answer held no fact
+}
+
+// qualityWarnings are the limitations about answer quality. A domain is named
+// when the manifest has several.
+func qualityWarnings(c ModelCoverage, perDomain map[string]*domainReading, keys []string, multi bool) []string {
 	out := []string{}
 	if c.EmptyWithCandidates > 0 {
 		out = append(out, fmt.Sprintf("%d files: the model found nothing where the deterministic pass found facts", c.EmptyWithCandidates))
 	}
-	if c.Sent > 0 && c.WithFacts == 0 && c.Empty > 0 {
-		out = append(out, fmt.Sprintf("the model returned no facts for any of %d files", c.Sent))
+	for _, k := range keys {
+		if d := perDomain[k]; d != nil && d.cov.Sent > 0 && d.cov.WithFacts == 0 && d.cov.Empty > 0 {
+			w := fmt.Sprintf("the model returned no facts for any of %d files", d.cov.Sent)
+			if multi {
+				w += " in domain " + k
+			}
+			out = append(out, w)
+		}
 	}
 	return out
 }
 
-// noteModelCoverage records whether the domain had been read by the model
-// before this run.
-func (r *fullRun) noteModelCoverage(domain string) {
+// allEmpty: some domain holds no model evidence although enough of its files
+// were read by the model, and this run found nothing in it either.
+func (rep *FullReport) allEmpty() bool { return rep.refused }
+
+// readByModel counts the files of a domain with a model reading that is not a
+// skip, from this run and earlier ones.
+func (r *fullRun) readByModel(domain string) (int, error) {
 	cov, err := r.g.Store().ListCoverage(domain)
 	if err != nil {
-		r.hadModelCoverage = true // unknown: do not refuse
-		return
+		return 0, err
 	}
+	n := 0
 	for _, c := range cov {
-		if c.ExtractorID == scanExtractorID {
-			r.hadModelCoverage = true
+		if c.ExtractorID == scanExtractorID && c.Status != "skipped" && c.Status != "failed" {
+			n++
 		}
 	}
+	return n, nil
 }
 
-// allEmpty: enough files were sent, in a first full reading of the domain, for
-// it to be a defect that the model found nothing in any of them. (Later runs
-// and incremental builds only warn: a change set may be fact-free.)
-func (rep *FullReport) allEmpty() bool {
-	c := rep.ModelCoverage
-	return rep.firstRead && c.Sent >= allEmptyIncomplete && c.WithFacts == 0 && c.Empty > 0
+// noteDomain registers a domain the run looked at, in order.
+func (r *fullRun) domain(key string) *domainReading {
+	if r.reading == nil {
+		r.reading = map[string]*domainReading{}
+	}
+	if r.reading[key] == nil {
+		r.reading[key] = &domainReading{}
+	}
+	return r.reading[key]
 }
 
-// finish fills the report's closing fields from what the run accumulated.
-func (r *fullRun) finish(ctx context.Context, runErr error) {
+func (r *fullRun) noteDomain(key string) {
+	for _, k := range r.domainKeys {
+		if k == key {
+			return
+		}
+	}
+	r.domainKeys = append(r.domainKeys, key)
+}
+
+// finish fills the report's closing fields from what the run accumulated. A
+// store error while judging the model's output is returned.
+func (r *fullRun) finish(ctx context.Context, runErr error) error {
 	rep := r.rep
-	cov := r.coverage
-	rep.ModelCoverage = cov
-	rep.firstRead = !r.hadModelCoverage && !r.incremental
-	rep.QualityWarnings = qualityWarnings(cov)
-	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
-	allEmpty := rep.allEmpty()
-	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK && !allEmpty
-	if allEmpty {
-		// The empty files stay unread as far as coverage goes, so the next run
-		// sends them again and the condition persists until the model answers.
-		for domain, files := range r.emptyFiles {
-			if err := r.g.Store().DeleteCoverageOf(domain, scanExtractorID, files); err != nil {
-				rep.Limitations = append(rep.Limitations, "coverage of empty answers not cleared: "+err.Error())
+	rep.ModelCoverage = r.coverage
+	rep.QualityWarnings = qualityWarnings(r.coverage, r.reading, r.domainKeys, len(r.m.Domains) > 1)
+	var ferr error
+	for _, k := range r.domainKeys {
+		d := r.reading[k]
+		if d != nil && d.cov.WithFacts > 0 {
+			continue
+		}
+		model, err := r.g.Store().CountActiveEvidence(k, scanExtractorID)
+		if err == nil && model == 0 {
+			var read int
+			if read, err = r.readByModel(k); err == nil && read >= allEmptyIncomplete {
+				rep.refused = true
+				// The empty files stay unread as far as coverage goes, so the
+				// next run sends them again and the condition persists until
+				// the model answers.
+				if d != nil {
+					err = r.g.Store().DeleteCoverageOf(k, scanExtractorID, d.empty)
+				}
 			}
 		}
+		if err != nil && ferr == nil {
+			ferr = fmt.Errorf("scan: judge the model's output in domain %s: %w", k, err)
+		}
 	}
+	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
+	rep.Complete = runErr == nil && ferr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK && !rep.refused
+	return ferr
 }
 
 // scanExtractorID and the version string are the coverage identity the
@@ -256,7 +300,9 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 			break
 		}
 	}
-	run.finish(ctx, runErr)
+	if ferr := run.finish(ctx, runErr); ferr != nil && runErr == nil {
+		runErr = ferr
+	}
 	return rep, runErr
 }
 
@@ -284,19 +330,17 @@ func selectDomains(m *manifest.Manifest, boot BootstrapResult, want string) ([]m
 
 // fullRun carries what the domains of one FullScan share and accumulate.
 type fullRun struct {
-	g                *graph.Graph
-	o                FullOptions
-	m                *manifest.Manifest
-	prevM            *manifest.Manifest // the base build's manifest (incremental only)
-	extracted        []string           // paths extracted by the latest extract call
-	env              Env
-	head             string
-	rep              *FullReport
-	coverage         ModelCoverage
-	hadModelCoverage bool // some file of some domain had model coverage before the run
-	incremental      bool // the run builds on a base graph
-	// emptyFiles are the files whose answer held no fact, by domain.
-	emptyFiles map[string][]string
+	g          *graph.Graph
+	o          FullOptions
+	m          *manifest.Manifest
+	prevM      *manifest.Manifest // the base build's manifest (incremental only)
+	extracted  []string           // paths extracted by the latest extract call
+	env        Env
+	head       string
+	rep        *FullReport
+	coverage   ModelCoverage
+	reading    map[string]*domainReading // by domain
+	domainKeys []string                  // the domains the run looked at, in order
 
 	extra        []string // limitations beyond limitationsFor's
 	cat          *prompts.Catalog
@@ -352,7 +396,7 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	}
 	dr := DomainReport{Domain: d.Key}
 	defer func() { r.rep.Domains = append(r.rep.Domains, dr) }()
-	r.noteModelCoverage(d.Key)
+	r.noteDomain(d.Key)
 
 	// Structural pass: no model, no previous scan needed. A failure here is not
 	// fatal — extraction does not depend on it — but the scan is then incomplete.
@@ -732,23 +776,27 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 		for _, f := range res.Files {
 			switch {
 			case f.Status == "failed" || f.Status == "provider_error":
+				dom := r.domain(d.Key)
 				r.coverage.Sent++
 				r.coverage.Failed++
+				dom.cov.Sent++
+				dom.cov.Failed++
 				r.rep.Failed = append(r.rep.Failed, FailedFile{Path: f.Path, Error: f.Error, Domain: d.Key})
 			case f.Status == "skipped" && f.Error != "":
 				r.rep.Skipped = append(r.rep.Skipped, FailedFile{Path: f.Path, Error: f.Error, Domain: d.Key})
 			case f.Status == "cancelled", f.Status == "skipped":
 				// not done, not an error: the next run picks it up
 			default:
+				dom := r.domain(d.Key)
 				r.coverage.Sent++
+				dom.cov.Sent++
 				if f.Facts > 0 {
 					r.coverage.WithFacts++
+					dom.cov.WithFacts++
 				} else {
 					r.coverage.Empty++
-					if r.emptyFiles == nil {
-						r.emptyFiles = map[string][]string{}
-					}
-					r.emptyFiles[d.Key] = append(r.emptyFiles[d.Key], f.Path)
+					dom.cov.Empty++
+					dom.empty = append(dom.empty, f.Path)
 					if f.ModelEmpty {
 						r.coverage.EmptyWithCandidates++
 					}
