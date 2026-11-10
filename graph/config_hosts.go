@@ -58,6 +58,12 @@ type ConfigHosts struct {
 	Aliases []HostAlias
 	// Hints are convention sentences for the model prompt (scan.yaml routes).
 	Hints []string
+	// HostValues are address variables whose value is a bare host name
+	// (BILLING_HOST=ledger): Key and Host are set, URL is empty. They are no
+	// entries — nothing is called because of them — and the resolver reads
+	// them only for a call whose host is that variable, when the value names
+	// a service of the domain.
+	HostValues []ConfigEntry
 }
 
 // HostAlias maps a host name to a service name.
@@ -126,10 +132,46 @@ func (c *ConfigHosts) Add(key, rawURL, file string) {
 	if !ok {
 		if name, isChannel := channelConfigValue(key, rawURL); isChannel {
 			c.Entries = append(c.Entries, ConfigEntry{Key: key, File: file, Dir: dirOf(file), Channel: name})
+		} else if host, isHost := hostOnlyConfigValue(key, rawURL); isHost {
+			c.HostValues = append(c.HostValues, ConfigEntry{Key: key, Host: host, File: file, Dir: dirOf(file)})
 		}
 		return
 	}
 	c.Entries = append(c.Entries, ConfigEntry{Key: key, URL: clean, Host: host, File: file, Dir: dirOf(file), Routing: isRoutingKey(key), Channel: sqsQueueName(rawURL)})
+}
+
+// hostOnlyConfigValue reports a bare host name ("ledger", "ledger:4000") held
+// by a variable whose name says it holds an address (BILLING_HOST, ORDERS_ADDR).
+func hostOnlyConfigValue(key, value string) (string, bool) {
+	if !peerBareEnvRe.MatchString(key) || !peerAddressNamed(key) {
+		return "", false
+	}
+	a := parseCallAddress(strings.Trim(strings.TrimSpace(value), `"'`))
+	if a.scheme != "" || a.env != "" || a.bad != "" || a.path != "" || !peerLowerDNS(a.host) {
+		return "", false
+	}
+	return a.host, true
+}
+
+// hostValue returns the host-only value of an address variable.
+func (c *ConfigHosts) hostValue(filePath, key string) (ConfigEntry, bool) {
+	if c == nil {
+		return ConfigEntry{}, false
+	}
+	var found *ConfigEntry
+	for i := range c.HostValues {
+		e := &c.HostValues[i]
+		if e.Key != key {
+			continue
+		}
+		if found == nil || (isUnder(e.Dir, filePath) && !isUnder(found.Dir, filePath)) {
+			found = e
+		}
+	}
+	if found == nil {
+		return ConfigEntry{}, false
+	}
+	return *found, true
 }
 
 // AddClient records a typed client registration.
@@ -332,11 +374,26 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 		}
 		break
 	}
-	if m := envAccessRe.FindStringSubmatch(inner); m != nil {
-		for _, g := range m[1:] {
-			if g != "" {
-				return SymEnv, g
+	// One env read that is the whole base, in any form parseCallAddress reads
+	// (the forms a call target arrives in once its quotes are gone included).
+	if name, rest, ok := envReadName(b); ok && rest == "" {
+		return SymEnv, name
+	}
+	// A source expression that reads a variable among other things
+	// (`process.env.X || 'http://localhost'`, `String(process.env.X)`): the
+	// config pass passes those. The read must not be glued to more text —
+	// `process.env.X.acme.com`, `process.env.X-v2`, `${…X}${…Y}` are templates
+	// of an address, not a read of X.
+	if loc := envAccessRe.FindStringSubmatchIndex(inner); loc != nil {
+		if tail := inner[loc[1]:]; !envReadGlued(tail) {
+			m := envAccessRe.FindStringSubmatch(inner)
+			for _, g := range m[1:] {
+				if g != "" {
+					return SymEnv, g
+				}
 			}
+		} else {
+			return SymUnknown, ""
 		}
 	}
 	if m := cfgGetRe.FindStringSubmatch(inner); m != nil {
@@ -380,6 +437,32 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 		return SymEnv, inner
 	}
 	return SymNone, ""
+}
+
+var envReadMethodRe = regexp.MustCompile(`^\.[A-Za-z_]\w*\(`)
+
+// envReadGlued reports whether the text right after an env read continues the
+// address: a dot that is not a method call, a dash, a word, another variable.
+func envReadGlued(tail string) bool {
+	// The closers of the read itself (`]`, `)`, a quote, the `}` of the
+	// template it sits in) are not a continuation; what stands after them is.
+	const closers = "\"'`]) "
+	tail = strings.TrimLeft(tail, closers)
+	if strings.HasPrefix(tail, "}") {
+		tail = strings.TrimLeft(tail[1:], closers)
+	}
+	if tail == "" {
+		return false
+	}
+	switch c := tail[0]; {
+	case c == '.':
+		return !envReadMethodRe.MatchString(tail)
+	case c == '-' || c == '$' || c == '{' || c == '_':
+		return true
+	case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		return true
+	}
+	return false
 }
 
 // ResolveSymbol gives the sanitized base URL a symbolic base stands for.

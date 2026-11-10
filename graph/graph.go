@@ -39,6 +39,8 @@ type Graph struct {
 	// being resolved imports from outside the repository: a call that names
 	// one of them reaches another package, not a local function.
 	currentFilePkgImports map[string]bool
+	// currentDomain is the domain ResolveExtractions is resolving.
+	currentDomain string
 	// currentFileImportSpecs are the import specifiers of the file being
 	// resolved, as stated (channel classification matches them by package).
 	currentFileImportSpecs []string

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -616,8 +617,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.domainOwnHosts = g.ownHostsForDomain(domainKey)
 	defer func() { g.domainOwnHosts = nil }()
 	g.domainConfig = g.configHosts[domainKey]
+	g.currentDomain = domainKey
 	g.srcCache = map[string]string{}
-	defer func() { g.domainConfig = nil; g.srcCache = nil }()
+	defer func() { g.domainConfig = nil; g.srcCache = nil; g.currentDomain = "" }()
 	allFiles = g.injectConfigUses(allFiles, domainKey)
 
 	// Snapshot the packages this domain publishes itself (existing service
@@ -1285,7 +1287,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// gRPC targets ("grpc://host/pkg.Service/Method") are endpoints too —
 		// the method is the transport, not an HTTP verb.
 		callMethod := fact.Method
-		if strings.HasPrefix(cleanCallTarget(fact.Target), "grpc") {
+		if sch := callAddressOf(fact.Target).scheme; sch == "grpc" || sch == "grpcs" {
 			callMethod = "GRPC"
 		}
 		// Host-aware classification (Task 5): a genuine third-party host
@@ -5306,28 +5308,27 @@ func extractPathFromURL(url string) string {
 	// "http://tom-api:3001/tom/status" → "/tom/status"
 	// "http://api:3000/orders/stats?from=2024" → "/orders/stats"
 	u := cleanCallTarget(url)
-	if m := peerURLSchemeRe.FindStringSubmatch(u); m != nil && peerCallSchemes[strings.ToLower(m[1])] {
-		u = u[len(m[0]):]
-		// "http://api.acme.com?q=1" has no path: the query is not one.
-		if q := strings.IndexAny(u, "?#"); q >= 0 && !strings.Contains(u[:q], "/") {
-			u = u[:q]
-		}
+	path := ""
+	if a := callAddressOf(url); a.env != "" || (a.scheme != "" && peerCallSchemes[a.scheme]) || (a.bad == "" && a.host != "" && !strings.ContainsAny(a.host, "${}()")) {
+		// The parser read a host (or the one variable that stands for it):
+		// the path is what follows it.
+		path = a.path
+	} else if idx := strings.Index(u, "/"); idx >= 0 {
+		path = u[idx:]
 	}
-	if idx := strings.Index(u, "/"); idx >= 0 {
-		path := u[idx:]
-		// Strip query string
-		if qIdx := strings.Index(path, "?"); qIdx >= 0 {
-			path = path[:qIdx]
-		}
-		// Strip fragment
-		if fIdx := strings.Index(path, "#"); fIdx >= 0 {
-			path = path[:fIdx]
-		}
-		// Strip trailing slash for consistent matching
-		path = strings.TrimRight(path, "/")
-		return path
+	if !strings.HasPrefix(path, "/") {
+		return "" // "?q=1" after a host is a query, not a path
 	}
-	return ""
+	// Strip query string
+	if qIdx := strings.Index(path, "?"); qIdx >= 0 {
+		path = path[:qIdx]
+	}
+	// Strip fragment
+	if fIdx := strings.Index(path, "#"); fIdx >= 0 {
+		path = path[:fIdx]
+	}
+	// Strip trailing slash for consistent matching
+	return strings.TrimRight(path, "/")
 }
 
 // looksURLShaped reports whether s carries any of the shape markers of a URL
@@ -5395,9 +5396,7 @@ func inferExternalSystemName(url string) string {
 	// the name without scheme, userinfo, port, query or fragment.
 	a := parseCallAddress(u)
 	if a.env != "" {
-		if name, ok := envVarServiceName("${" + a.env + "}"); ok {
-			return name
-		}
+		return envHostName(a.env)
 	}
 	if a.env == "" && a.bad == "" && a.host != "" && !strings.ContainsAny(a.host, "${}()[]") {
 		return a.host
@@ -5638,27 +5637,14 @@ func (g *Graph) ownPackagesForDomain(domainKey string, allFiles []fileFacts) map
 //     an undeclared same-domain peer / cross-repo federation candidate, same
 //     as before this change.
 func isExternalHost(ownHosts map[string]bool, target string) bool {
-	clean := cleanCallTarget(target)
-	hasScheme := false
-	for _, prefix := range []string{"https://", "http://", "grpc://", "grpcs://"} {
-		if strings.HasPrefix(clean, prefix) {
-			hasScheme = true
-			clean = strings.TrimPrefix(clean, prefix)
-			break
-		}
-	}
-	if !hasScheme {
+	a := callAddressOf(target)
+	if !peerCallSchemes[a.scheme] {
 		return false // relative URL / unwrapped template — same service
 	}
-
-	host := clean
-	if idx := strings.Index(host, "/"); idx >= 0 {
-		host = host[:idx]
+	if a.env != "" {
+		return false // a variable: its stem is a service name, never a public host
 	}
-	if idx := strings.Index(host, ":"); idx > 0 && !strings.Contains(host[idx:], "}") {
-		host = host[:idx]
-	}
-
+	host := a.host
 	name := strings.ToLower(host)
 	if resolved, ok := envVarServiceName(host); ok {
 		name = strings.ToLower(resolved)
@@ -6043,7 +6029,30 @@ func (g *Graph) classifyHTTPTarget(filePath string, fact Fact) httpTarget {
 
 func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 	raw := fact.Target
-	if low := strings.ToLower(cleanCallTarget(raw)); strings.Contains(low[:min(len(low), 8)], "://") {
+	// The address is read once, by the parser the gate, the name, the path and
+	// the external-host test read it with. What the config pass knows beyond
+	// it (config keys, config-object properties, indexers, typed clients) is
+	// decided below, on what the parser did not recognise.
+	a := callAddressOf(raw)
+	switch {
+	case a.template:
+		// A variable with more text glued to it: no value of the variable is
+		// the host of this address, whether the config table has one or not.
+		return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw), a.bad)}
+	case a.env != "" && fact.Origin != configUseOrigin:
+		// One variable is the whole host, with or without scheme and port. A
+		// value the config pass has wins: the call goes where it points.
+		if e, ok := g.domainConfig.lookup(filePath, a.env); ok {
+			return httpTarget{target: e.URL + a.path, cfg: &e, codeText: a.env}
+		}
+		if hv, ok := g.domainConfig.hostValue(filePath, a.env); ok && g.currentDomain != "" && g.peerNameResolves(g.currentDomain, hv.Host) {
+			return httpTarget{target: "http://" + hv.Host + a.path}
+		}
+		return httpTarget{target: raw} // the variable's name still names the service
+	case a.scheme == "" && a.bad == "" && net.ParseIP(a.host) != nil:
+		return httpTarget{target: raw} // "[::1]:8080/x", "10.0.0.5:8080"
+	}
+	if a.scheme != "" {
 		if fact.Origin == configUseOrigin && fact.Text != "" {
 			sym := fact.Text
 			if fact.ConfigSymbol != "" {
@@ -6071,17 +6080,6 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		return httpTarget{target: rest, pathOnly: true}
 	}
 	kind, key, e, ok := g.domainConfig.ResolveSymbol(filePath, base)
-	if kind != SymEnv {
-		// An env read in a form the classifier above does not know once the
-		// quotes are gone (os.environ[NAME], os.getenv(NAME), env(NAME)): the
-		// same reading the network-peer gate and the node name use.
-		if a := parseCallAddress(cleanCallTarget(raw)); a.scheme == "" && a.env != "" && !a.hasPort {
-			if ee, eok := g.domainConfig.lookup(filePath, a.env); eok {
-				return httpTarget{target: ee.URL + rest, cfg: &ee, codeText: a.env}
-			}
-			return httpTarget{target: raw} // the variable's name still names the service
-		}
-	}
 	if kind == SymNone {
 		// A bare config key ("Services:PricingApi", "api.url") written without
 		// an accessor: the table's value is the host; a key segment never is.

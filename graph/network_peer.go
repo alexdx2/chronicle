@@ -320,6 +320,10 @@ type callAddress struct {
 	host    string // the host as written (an IPv6 address without its brackets); "" when env is set
 	env     string // the env variable that stands for the whole host
 	hasPort bool
+	// path is what follows the host and port: "/orders?x=1", "" when nothing does.
+	path string
+	// template: an env variable in host position with something glued to it.
+	template bool
 	// bad says why the target is no address at all: a template in host
 	// position, or "name:something" that is neither a URL nor a host with a port.
 	bad string
@@ -349,16 +353,16 @@ func parseCallAddress(t string) callAddress {
 			}
 		}
 		if !endOfHost(after) {
-			a.bad = "the host is a template, not one variable"
+			a.bad, a.template = "the host is a template, not one variable", true
 			return a
 		}
-		a.env = name
+		a.env, a.path = name, after
 		return a
 	}
 
 	authority := rest
 	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
-		authority = authority[:j]
+		authority, a.path = authority[:j], authority[j:]
 	}
 	if j := strings.LastIndex(authority, "@"); j >= 0 {
 		if a.scheme == "" {
@@ -412,10 +416,8 @@ func peerEnvSymbol(kind, sym string, k peerKnowledge) (bool, string) {
 	if kind != peerHTTPCall {
 		return false, "an env-like name with no value in the repository's config files: a constant, not a service"
 	}
-	for _, suf := range peerAddressSuffixes {
-		if strings.HasSuffix(sym, suf) && len(sym) > len(suf) {
-			return true, ""
-		}
+	if peerAddressNamed(sym) {
+		return true, ""
 	}
 	return false, "an env-like name that does not say it holds an address (_URL, _URI, _HOST, _ADDR, _ENDPOINT)"
 }
@@ -445,6 +447,33 @@ func peerImportedIn(source, name string) bool {
 		`(?m)^\s*(?:import|using)\s+(?:static\s+)?[\w.]*\b` + q + `\s*;`,        // import a.b.X; / using A.B.X;
 	} {
 		if re, err := regexp.Compile(p); err == nil && re.MatchString(source) {
+			return true
+		}
+	}
+	return false
+}
+
+// callAddressOf reads a call target the way every caller must: the method a
+// model glued in front is cut, quotes and concatenation signs are dropped, and
+// parseCallAddress reads the rest.
+func callAddressOf(target string) callAddress {
+	return parseCallAddress(cleanCallTarget(stripCallMethod(target)))
+}
+
+// envHostName is the name a call to an env variable with no known value goes
+// by: the stem of the variable (BILLING_HOST → billing).
+func envHostName(env string) string {
+	if name, ok := envVarServiceName("${" + env + "}"); ok {
+		return name
+	}
+	return strings.ToLower(env)
+}
+
+// peerAddressNamed reports whether an env variable's name ends in an address
+// word with at least one word before it.
+func peerAddressNamed(sym string) bool {
+	for _, suf := range peerAddressSuffixes {
+		if strings.HasSuffix(sym, suf) && len(sym) > len(suf) {
 			return true
 		}
 	}
