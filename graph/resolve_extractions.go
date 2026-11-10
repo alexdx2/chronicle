@@ -5373,7 +5373,7 @@ func inferExternalSystemName(url string) string {
 	// node: one env variable in host position gives its stem whatever form it
 	// was read in (os.environ["BILLING_HOST"] → "billing"), a literal host is
 	// the name without scheme, userinfo, port, query or fragment.
-	a := parseCallAddress(u)
+	a := callAddressOf(url)
 	if a.env != "" {
 		return envHostName(a.env)
 	}

@@ -379,6 +379,11 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 	if name, rest, ok := envReadName(b); ok && rest == "" {
 		return SymEnv, name
 	}
+	// The same read with an expression around it that leaves it the whole
+	// value (`os.environ.get("X") or "http://localhost"`, `String(x)`).
+	if name, rest, ok, glue := envHostRead(b); ok && !glue && strings.TrimSpace(rest) == "" {
+		return SymEnv, name
+	}
 	// A source expression that reads a variable among other things
 	// (`process.env.X || 'http://localhost'`, `String(process.env.X)`): the
 	// config pass passes those. The read must not be glued to more text —
@@ -439,30 +444,11 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 	return SymNone, ""
 }
 
-var envReadMethodRe = regexp.MustCompile(`^\.[A-Za-z_]\w*\(`)
-
-// envReadGlued reports whether the text right after an env read continues the
-// address: a dot that is not a method call, a dash, a word, another variable.
+// envReadGlued reports whether the source text right after an env read extends
+// the host the read stands for; envReadTail says what does.
 func envReadGlued(tail string) bool {
-	// The closers of the read itself (`]`, `)`, a quote, the `}` of the
-	// template it sits in) are not a continuation; what stands after them is.
-	const closers = "\"'`]) "
-	tail = strings.TrimLeft(tail, closers)
-	if strings.HasPrefix(tail, "}") {
-		tail = strings.TrimLeft(tail[1:], closers)
-	}
-	if tail == "" {
-		return false
-	}
-	switch c := tail[0]; {
-	case c == '.':
-		return !envReadMethodRe.MatchString(tail)
-	case c == '-' || c == '$' || c == '{' || c == '_':
-		return true
-	case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
-		return true
-	}
-	return false
+	_, glue := envReadTail(tail)
+	return glue
 }
 
 // ResolveSymbol gives the sanitized base URL a symbolic base stands for.

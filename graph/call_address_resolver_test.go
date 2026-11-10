@@ -160,3 +160,146 @@ func TestResolve_SchemeAndUserinfoDoNotChangeTheAnswer(t *testing.T) {
 		t.Errorf("HTTP://billing:9090/x: endpoints %v, want the boundary endpoint", in.endpoints)
 	}
 }
+
+// After ONE env read, an expression tail that does not extend the host — a
+// non-null assertion, a type assertion, a default, a method call or property
+// access, a wrapping call, a concatenated path — leaves the read the whole
+// host. Only text that extends the host makes a template.
+func TestResolve_ExpressionTailAfterOneEnvReadKeepsTheHost(t *testing.T) {
+	const src = "const u = process.env.ORDERS_URL\nawait fetch(u + '/items')\n"
+	cases := []struct {
+		name, target   string
+		known, unknown string
+	}{
+		{"non-null assertion", "process.env.ORDERS_URL!/items", "order-engine", "orders"},
+		{"non-null assertion, concatenated", "process.env.ORDERS_URL! + '/items'", "order-engine", "orders"},
+		{"default with ||", "process.env.ORDERS_URL || 'http://localhost:3000'", "order-engine", "orders"},
+		{"default with ??", "process.env.ORDERS_URL ?? 'http://localhost:3000'", "order-engine", "orders"},
+		{"default in a template", "${process.env.ORDERS_URL || 'http://localhost:3000'}/items", "order-engine", "orders"},
+		{"default in parentheses", "(process.env.ORDERS_URL || 'http://localhost:3000') + '/items'", "order-engine", "orders"},
+		{"python default", `os.environ["ORDERS_URL"] or "http://localhost"`, "order-engine", "orders"},
+		{"python conditional", `os.environ["ORDERS_URL"] if USE_REMOTE else "http://localhost"`, "order-engine", "orders"},
+		{"method call then a path", `process.env.ORDERS_URL.replace(/\/$/, '') + '/items'`, "order-engine", "orders"},
+		{"trim then a path", "process.env.ORDERS_URL.trim()/items", "order-engine", "orders"},
+		{"toString", "process.env.ORDERS_URL.toString() + '/items'", "order-engine", "orders"},
+		{"type assertion", "process.env.ORDERS_URL as string", "order-engine", "orders"},
+		{"type assertion twice then a path", "(process.env.ORDERS_URL as unknown as string) + '/items'", "order-engine", "orders"},
+		{"satisfies", "process.env.ORDERS_URL satisfies string", "order-engine", "orders"},
+		{"String()", "String(process.env.ORDERS_URL) + '/items'", "order-engine", "orders"},
+		{"new URL().origin", "new URL(process.env.ORDERS_URL).origin + '/items'", "order-engine", "orders"},
+		{"property access", "process.env.ORDERS_URL.length", "order-engine", "orders"},
+		{"template with a path", "`${process.env.ORDERS_URL}/items`", "order-engine", "orders"},
+		{"template, assertion inside", "`${process.env.ORDERS_URL!}/items`", "order-engine", "orders"},
+		// what extends the host is still a template, value or no value
+		{"variable then a domain", "process.env.ORDERS_URL.acme.com/x", "", ""},
+		{"asserted variable then a domain", "process.env.ORDERS_URL!.acme.com/x", "", ""},
+		{"variable then a suffix", "process.env.ORDERS_URL-v2/x", "", ""},
+		{"braced variable then a suffix", "${ORDERS_URL}-v2/x", "", ""},
+		{"two variables", "${process.env.ORDERS_URL}${process.env.PATH_X}", "", ""},
+		{"two variables, plain", "${ORDERS_URL}${PATH_X}", "", ""},
+		{"tenant subdomain", "https://${ORDERS_URL}.acme.com/x", "", ""},
+		{"internal suffix", "http://${ORDERS_URL}.internal/x", "", ""},
+	}
+	for _, c := range cases {
+		for _, withConfig := range []bool{true, false} {
+			want, label := c.unknown, "config unknown"
+			if withConfig {
+				want, label = c.known, "config known"
+			}
+			t.Run(c.name+"/"+label, func(t *testing.T) {
+				got := probeCall(t, c.target, src+"await fetch("+c.target+")\n", withConfig, nil)
+				if want == "" {
+					if len(got.externals) != 0 || len(got.calls) != 0 {
+						t.Errorf("%q: externals %v, calls %v; want none", c.target, got.externals, got.calls)
+					}
+					return
+				}
+				if strings.Join(got.externals, ",") != want || len(got.calls) != 1 {
+					t.Errorf("%q: externals %v, calls %v; want one node %q with one arrow", c.target, got.externals, got.calls, want)
+				}
+			})
+		}
+	}
+}
+
+// The path written after the tail is the path of the call.
+func TestCallAddress_TailKeepsThePath(t *testing.T) {
+	for target, wantPath := range map[string]string{
+		"process.env.ORDERS_URL!/items":                              "/items",
+		`process.env.ORDERS_URL.replace(/\/$/, '') + '/items'`:       "/items",
+		"process.env.ORDERS_URL.trim()/items":                        "/items",
+		"(process.env.ORDERS_URL as unknown as string) + '/items'":   "/items",
+		"new URL(process.env.ORDERS_URL).origin + '/items?x=1'":      "/items?x=1",
+		"${process.env.ORDERS_URL ?? 'http://localhost:3000'}/items": "/items",
+		"process.env.ORDERS_URL || 'http://localhost:3000'":          "",
+		"${ORDERS_URL}:8080/items":                                   "/items",
+	} {
+		a := callAddressOf(target)
+		if a.env != "ORDERS_URL" || a.template || a.bad != "" || a.path != wantPath {
+			t.Errorf("%q -> env %q path %q template %v bad %q; want ORDERS_URL, path %q", target, a.env, a.path, a.template, a.bad, wantPath)
+		}
+	}
+}
+
+// The config-use pass hands ClassifyCallBase the source expression. A keyword
+// or operator after the read is not glue; text that extends the host is.
+func TestClassifyCallBase_TailAfterAnEnvRead(t *testing.T) {
+	for _, in := range []string{
+		"process.env.API_URL as unknown as string",
+		"process.env.API_URL as string",
+		"process.env.API_URL satisfies string",
+		"process.env.API_URL!",
+		"process.env.API_URL || 'http://localhost'",
+		"process.env.API_URL ?? ''",
+		`os.environ["API_URL"] or "http://localhost"`,
+		`os.environ.get("API_URL") or "http://localhost"`,
+		`os.environ["API_URL"] if USE_REMOTE else "http://localhost"`,
+		`"http://localhost" if DEBUG else os.environ["API_URL"]`,
+		`ENV["API_URL"] or "http://localhost"`,
+		`Environment.GetEnvironmentVariable("API_URL") ?? "http://localhost"`,
+		"process.env.API_URL.length",
+		"process.env.API_URL.replace(/\\/$/, '')",
+		"process.env.API_URL.trim()",
+		"process.env.API_URL.toString()",
+		"String(process.env.API_URL)",
+		"new URL(process.env.API_URL).origin",
+		"new URL(process.env.API_URL!).origin",
+		"'API_URL' in process.env ? process.env.API_URL : ''",
+		"process.env.API_URL instanceof URL",
+		"process.env.API_URL in allowed",
+		"process.env.API_URL + '/v1'",
+		"`${process.env.API_URL}/v1`",
+	} {
+		if kind, key := ClassifyCallBase(in); kind != SymEnv || key != "API_URL" {
+			t.Errorf("%s -> %v %q, want env API_URL", in, kind, key)
+		}
+	}
+	for _, in := range []string{
+		"process.env.API_URL.acme.com",
+		"process.env.API_URL-v2",
+		"`${process.env.API_URL}${process.env.PATH_X}`",
+		"`${process.env.API_URL}-v2`",
+		"`https://${process.env.API_URL}.acme.com`",
+	} {
+		if kind, key := ClassifyCallBase(in); kind == SymEnv || kind == SymConfig {
+			t.Errorf("%s -> %v %q, want no symbol: the text extends the host", in, kind, key)
+		}
+	}
+}
+
+// A client built from a config value written with a type assertion calls the
+// configured service.
+func TestConfigUse_TypeAssertedEnvReadCallsTheConfiguredService(t *testing.T) {
+	for _, symbol := range []string{"process.env.API_URL as unknown as string", "process.env.API_URL satisfies string"} {
+		t.Run(symbol, func(t *testing.T) {
+			cfg := &ConfigHosts{}
+			cfg.Add("API_URL", "http://api-gateway:8080", "web/.env")
+			cfg.AddUse(ConfigUse{File: "web/src/api.ts", Line: 2, Text: "apiUrl", Callee: "axios.create", Symbol: symbol})
+			_, s, _ := resolveFiles(t, cfg, srcFacts{"web/src/api.ts", []Fact{}})
+			got := activeEdgesOf(t, s, "CALLS_SERVICE")
+			if len(got) != 1 || !strings.HasSuffix(got[0], "-> service:external_system:demo:api-gateway") {
+				t.Fatalf("CALLS_SERVICE = %v, want one arrow to api-gateway", got)
+			}
+		})
+	}
+}

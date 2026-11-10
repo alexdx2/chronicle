@@ -132,6 +132,9 @@ func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
 	}
 
 	a := parseCallAddress(t)
+	if kind == peerHTTPCall {
+		a = callAddressOf(target) // whitespace kept for the expression after an env read
+	}
 	if a.scheme != "" && !peerCallSchemes[a.scheme] {
 		return false, "the scheme " + a.scheme + " is not one a service is called through"
 	}
@@ -279,7 +282,9 @@ func envReadName(s string) (name, rest string, ok bool) {
 		if peerBareEnvRe.MatchString(inner) {
 			return inner, s[end+1:], true
 		}
-		if n, r, iok := envReadName(inner); iok && r == "" {
+		// ${process.env.NAME}, and an expression around one read that leaves
+		// it the whole value: ${process.env.NAME!}, ${NAME || 'http://x'}.
+		if n, r, iok, glue := envHostRead(inner); iok && !glue && r == "" {
 			return n, s[end+1:], true
 		}
 		return "", "", false
@@ -330,9 +335,12 @@ type callAddress struct {
 }
 
 // parseCallAddress reads scheme, userinfo, host and port off a call target.
-// The host is either a literal or ONE env-variable read, optionally followed
-// by ":" and a numeric port or one more variable; anything else glued to the
-// variable (${A}${B}, ${A}.acme.com, ${A}-v2) is a template, not an address.
+// The host is either a literal or ONE env-variable read (envHostRead: the read
+// with the expression written around it), optionally followed by ":" and a
+// numeric port or one more variable. Text that extends the host of the read
+// (${A}${B}, ${A}.acme.com, ${A}-v2) makes a template, not an address.
+// It takes the text cleanCallAddress gives (spaces kept, so `as string` and
+// `or "x"` read as the words they are) or the fully cleaned one.
 func parseCallAddress(t string) callAddress {
 	var a callAddress
 	rest := t
@@ -341,7 +349,11 @@ func parseCallAddress(t string) callAddress {
 	}
 	endOfHost := func(s string) bool { return s == "" || strings.ContainsRune("/?#", rune(s[0])) }
 
-	if name, after, ok := envReadName(rest); ok {
+	if name, after, ok, glue := envHostRead(rest); ok {
+		if glue {
+			a.bad, a.template = "the host is a template, not one variable", true
+			return a
+		}
 		if strings.HasPrefix(after, ":") {
 			port := after[1:]
 			if d := len(port) - len(strings.TrimLeft(port, "0123456789")); d > 0 {
@@ -356,9 +368,12 @@ func parseCallAddress(t string) callAddress {
 			a.bad, a.template = "the host is a template, not one variable", true
 			return a
 		}
-		a.env, a.path = name, after
+		a.env, a.path = name, strings.ReplaceAll(after, " ", "")
 		return a
 	}
+	// A literal host has no spaces to keep: they only matter in the expression
+	// after an env read.
+	rest = strings.ReplaceAll(rest, " ", "")
 
 	authority := rest
 	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
@@ -457,7 +472,172 @@ func peerImportedIn(source, name string) bool {
 // model glued in front is cut, quotes and concatenation signs are dropped, and
 // parseCallAddress reads the rest.
 func callAddressOf(target string) callAddress {
-	return parseCallAddress(cleanCallTarget(stripCallMethod(target)))
+	return parseCallAddress(cleanCallAddress(stripCallMethod(target)))
+}
+
+var (
+	callConcatRe     = regexp.MustCompile(`\s+\+\s*|\s*\+\s+`)
+	callSpaceRunRe   = regexp.MustCompile(`\s+`)
+	callOpenSpaceRe  = regexp.MustCompile(`([(\[,])\s+`)
+	callCloseSpaceRe = regexp.MustCompile(`\s+([)\],])`)
+	envWrapperRe     = regexp.MustCompile(`^(?:new\s+)?(?:[A-Za-z_$][\w$.]*)?\(`)
+	envTypeAssertRe  = regexp.MustCompile(`^(?:as|satisfies)\s+[A-Za-z_$][\w$.<>\[\]|&]*`)
+	envTailLabelRe   = regexp.MustCompile(`^\??\.([A-Za-z0-9_$\-]+)`)
+	envTailMemberRe  = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
+)
+
+// cleanCallAddress is cleanCallTarget for the address parser: quotes and
+// concatenation signs go, but one space stays where the code had whitespace
+// (none next to a bracket or a comma), because after an env read `as string`,
+// `or "x"` and `-v2` are told apart by it. parseCallAddress drops the spaces
+// from everything but that expression.
+func cleanCallAddress(target string) string {
+	s := strings.NewReplacer("'", "", "\"", "", "`", "").Replace(strings.TrimSpace(target))
+	s = callConcatRe.ReplaceAllString(s, "")
+	s = callSpaceRunRe.ReplaceAllString(s, " ")
+	s = callOpenSpaceRe.ReplaceAllString(s, "$1")
+	s = callCloseSpaceRe.ReplaceAllString(s, "$1")
+	return strings.TrimSpace(s)
+}
+
+// envHostRead reads ONE env-variable read in host position together with the
+// expression written around it, and says whether that expression extends the
+// host. The read is envReadName's, bare or inside a wrapping call or
+// parentheses whose whole content it is: String(x), new URL(x), (x || 'd'),
+// (x as string). rest is what follows the expression: "", a port, a path.
+// glue: see envReadTail.
+func envHostRead(s string) (name, rest string, ok, glue bool) {
+	if n, r, rok := envReadName(s); rok {
+		rest, glue = envReadTail(r)
+		return n, rest, true, glue
+	}
+	open := envWrapperRe.FindString(s)
+	if open == "" {
+		return "", "", false, false
+	}
+	end := balancedEnd(s, len(open)-1)
+	if end < 0 {
+		return "", "", false, false
+	}
+	n, r, iok, g := envHostRead(s[len(open):end])
+	if !iok || (!g && strings.TrimSpace(r) != "") {
+		return "", "", false, false
+	}
+	if g {
+		return n, "", true, true
+	}
+	rest, glue = envReadTail(s[end+1:])
+	return n, rest, true, glue
+}
+
+// balancedEnd gives the index of the bracket that closes the one at s[open],
+// or -1.
+func balancedEnd(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+const envTailClosers = "\"'`)]}"
+
+// envReadTail reads the expression written after an env read and returns what
+// follows it in the address (rest: "", ":port…", "/path…", "?query…").
+//
+// Not glue — the read is still the whole host:
+//   - the TypeScript non-null assertion `!`;
+//   - a type assertion: ` as T`, ` satisfies T` (repeated);
+//   - a method call or property access on the value: `.replace(…)`, `.trim()`,
+//     `.length`, `.origin`, `[0]`;
+//   - a default or any other operator with its right-hand side, to the end:
+//     `|| 'x'`, `?? 'x'`, ` or "x"`, ` if c else "x"`, ` in y`, ` instanceof Y`.
+//
+// Glue — the text extends the HOST, and the target is a template:
+//   - a second variable written right after it (`${A}${B}`);
+//   - a suffix right after it (`${A}-v2`, `${A}v2`);
+//   - dot-labels right after it whose last label is a top-level or internal
+//     domain of the fixed list (`process.env.A.acme.com`, `${A}.internal`).
+//
+// A word needs whitespace before it to be an operator: the caller passes text
+// whose whitespace is kept (cleanCallAddress, or source code).
+func envReadTail(tail string) (rest string, glue bool) {
+	for {
+		t := strings.TrimLeft(tail, " \t")
+		spaced := len(t) != len(tail)
+		if t == "" {
+			return "", false
+		}
+		switch c := t[0]; {
+		case c == '/' || c == '#' || c == ':':
+			return t, false
+		case strings.IndexByte(envTailClosers, c) >= 0:
+			// The closers of the read or of what wraps it (source text only):
+			// what stands after them is judged as if they were not there.
+			tail = t[1:]
+			if spaced && !strings.HasPrefix(tail, " ") {
+				tail = " " + tail
+			}
+			continue
+		case c == '?' && !spaced && !strings.HasPrefix(t, "??") && !strings.HasPrefix(t, "?."):
+			return t, false // a query string
+		case c == '!' && !strings.HasPrefix(t, "!="):
+			tail = t[1:]
+			continue
+		case (c == '(' || c == '[') && !spaced:
+			end := balancedEnd(t, 0)
+			if end < 0 {
+				return "", false
+			}
+			tail = t[end+1:]
+			continue
+		case c == '.' || strings.HasPrefix(t, "?."):
+			// The chain of dot-labels written here: a domain when its last
+			// label is one, a member access otherwise.
+			chain, last := t, ""
+			for {
+				m := envTailLabelRe.FindStringSubmatch(chain)
+				if m == nil {
+					break
+				}
+				last, chain = m[1], chain[len(m[0]):]
+			}
+			if last == "" {
+				return "", !spaced // "X." and then no name
+			}
+			if strings.HasPrefix(chain, "(") {
+				end := balancedEnd(chain, 0)
+				if end < 0 {
+					return "", false
+				}
+				tail = chain[end+1:]
+				continue
+			}
+			if !spaced && (peerDomains[strings.ToLower(last)] || !envTailMemberRe.MatchString(last)) {
+				return "", true
+			}
+			tail = chain
+			continue
+		case spaced && envTypeAssertRe.MatchString(t):
+			tail = t[len(envTypeAssertRe.FindString(t)):]
+			continue
+		case spaced:
+			return "", false // an operator and its right-hand side
+		case c == '|' || c == '=' || c == '&' || c == '<' || c == '>' || c == '*' || c == ',' || c == ';' || c == '?' || c == '!' || c == '%' || c == '^':
+			return "", false // an operator written without spaces
+		}
+		// Anything else stands right after the read: a second variable, a
+		// suffix, a word.
+		return "", true
+	}
 }
 
 // envHostName is the name a call to an env variable with no known value goes

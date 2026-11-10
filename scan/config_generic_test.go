@@ -361,3 +361,38 @@ func TestDeclaredChannelsAndConnectors(t *testing.T) {
 		t.Errorf("an s3 bucket became a channel: %s", joined)
 	}
 }
+
+// A base URL written with a TypeScript type assertion is still a read of the
+// variable: the use is kept, directly and through a local constant.
+func TestTypeAssertedEnvReadReachesTheClient(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"as, through a constant",
+			"const apiUrl = process.env.API_URL as unknown as string\nexport const api = axios.create({ baseURL: apiUrl })\n",
+			"axios.create|apiUrl|process.env.API_URL as unknown"},
+		{"satisfies, in place",
+			"export const api = axios.create({\n  baseURL: process.env.API_URL satisfies string,\n})\n",
+			"axios.create|process.env.API_URL satisfies string|process.env.API_URL satisfies string"},
+		{"non-null, in place",
+			"export const api = axios.create({ baseURL: process.env.API_URL! })\n",
+			"axios.create|process.env.API_URL|process.env.API_URL"},
+		{"default, through a constant",
+			"const apiUrl = process.env.API_URL || 'http://localhost:3000'\nexport const api = axios.create({ baseURL: apiUrl })\n",
+			"axios.create|apiUrl|process.env.API_URL"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tab := &graph.ConfigHosts{}
+			parseConfigUses(tab, "web/src/api.ts", []byte(c.body))
+			var got []string
+			for _, u := range tab.Uses {
+				got = append(got, u.Callee+"|"+u.Text+"|"+u.Symbol)
+			}
+			if len(got) != 1 || got[0] != c.want {
+				t.Fatalf("uses = %q, want [%q]", got, c.want)
+			}
+			if kind, key := graph.ClassifyCallBase(tab.Uses[0].Symbol); kind != graph.SymEnv || key != "API_URL" {
+				t.Errorf("symbol %q -> %v %q, want env API_URL", tab.Uses[0].Symbol, kind, key)
+			}
+		})
+	}
+}
