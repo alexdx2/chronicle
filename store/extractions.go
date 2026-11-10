@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -727,4 +728,61 @@ func (s *Store) GetScanCoverage(revisionID int64, domainKey string) (total, extr
 		}
 	}
 	return total, extracted, noArch, skipped, errored, rows.Err()
+}
+
+// ModelStatedFact reports whether the model stated anything in domainKey,
+// read from the stored readings of the files that have a coverage row of
+// extractorID with a status other than skipped and failed. A file's reading is
+// its newest scan-owned row (any role except the structural and the deps one).
+// stated: some such reading holds at least one fact that is not the parser's
+// alone — origin absent, empty or "ast+llm"; "ast" is a fact only the parser
+// found. The walk stops at the first such file. A reading whose facts are not
+// a flat list holds no such fact.
+//
+// unstored, meaningful only when stated is false, counts the covered files
+// that have no stored reading at all: a database restored from a snapshot
+// carries the coverage rows but not the readings, so for those files what the
+// model said is unknown rather than nothing.
+func (s *Store) ModelStatedFact(domainKey, extractorID string) (stated bool, unstored int, err error) {
+	rows, err := s.db.Query(`
+		SELECT c.file_path, x.facts_json
+		FROM file_coverage c
+		LEFT JOIN scan_extractions x
+		  ON x.domain_key = c.domain_key AND x.file_path = c.file_path
+		 AND COALESCE(x.extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')
+		WHERE c.domain_key = ? AND c.extractor_id = ? AND c.status NOT IN ('skipped', 'failed')
+		ORDER BY c.file_path, x.extraction_id DESC`, domainKey, extractorID)
+	if err != nil {
+		return false, 0, fmt.Errorf("ModelStatedFact: %w", err)
+	}
+	defer rows.Close()
+	last, first := "", true
+	for rows.Next() {
+		var path string
+		var facts sql.NullString
+		if err := rows.Scan(&path, &facts); err != nil {
+			return false, 0, fmt.Errorf("ModelStatedFact scan: %w", err)
+		}
+		if !first && path == last {
+			continue // an older reading of the same file
+		}
+		last, first = path, false
+		if !facts.Valid {
+			unstored++
+			continue
+		}
+		var list []map[string]any
+		if json.Unmarshal([]byte(facts.String), &list) != nil {
+			continue
+		}
+		for _, f := range list {
+			if o, _ := f["origin"].(string); o != "ast" {
+				return true, 0, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, 0, fmt.Errorf("ModelStatedFact: %w", err)
+	}
+	return false, unstored, nil
 }

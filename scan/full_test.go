@@ -1244,3 +1244,156 @@ func TestFullScan_CleanRunReportsEmptyQualityWarningsList(t *testing.T) {
 		t.Fatalf("complete=%v report=%s", rep.Complete, raw)
 	}
 }
+
+// corroboratedControllers is n controllers whose one route the parser finds,
+// and a backend that answers each with that same endpoint: every model fact
+// corroborates a parser fact ("ast+llm", evidence under chronicle-ast).
+func corroboratedControllers(n int) (map[string]string, *answerBackend) {
+	files := map[string]string{}
+	ab := &answerBackend{answers: map[string]string{}}
+	for i := 1; i <= n; i++ {
+		p := fmt.Sprintf("src/c%d.controller.ts", i)
+		files[p] = fmt.Sprintf("import { Controller, Get } from '@nestjs/common';\n\n@Controller('c%d')\nexport class C%dController {\n  @Get('status')\n  status() { return 'ok'; }\n}\n", i, i)
+		ab.answers[p] = ctrlAnswer(fmt.Sprintf("/c%d/status", i))
+	}
+	return files, ab
+}
+
+// modelOrigins counts the facts of the scan's stored readings by origin tag.
+func modelOrigins(t *testing.T, s *store.Store, domain, head string) map[string]int {
+	t.Helper()
+	rev, err := s.GetRevisionBySHA(domain, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ListScanExtractions(rev.RevisionID, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, r := range rows {
+		var facts []map[string]any
+		if err := json.Unmarshal([]byte(r.FactsJSON), &facts); err != nil {
+			continue
+		}
+		for _, f := range facts {
+			o, _ := f["origin"].(string)
+			out[o]++
+		}
+	}
+	return out
+}
+
+func TestFullScan_HealthyCorroboratedScanStaysCompleteOnRerun(t *testing.T) {
+	files, ab := corroboratedControllers(12)
+	e := newScanRepoT(t, files, true)
+	for run := 1; run <= 3; run++ {
+		rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSent := 0
+		if run == 1 {
+			wantSent = 12
+		}
+		if !rep.Complete || rep.ModelCoverage.Sent != wantSent || len(rep.QualityWarnings) != 0 {
+			t.Fatalf("run %d: complete=%v coverage=%+v warnings=%v", run, rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+		}
+		if run == 1 {
+			// The fixture is what it claims: every model fact corroborates a parser fact.
+			if o := modelOrigins(t, e.s, "d", rep.HeadSHA); o["ast+llm"] != 12 || o[""] != 0 {
+				t.Fatalf("origins = %v, want 12 ast+llm and no model-only fact", o)
+			}
+		}
+	}
+}
+
+// By the stored-readings rule the model "stated something" when a stored
+// reading holds a fact that is not the parser's alone — whether or not that
+// fact then left evidence in the graph. One such fact among eleven empty
+// answers is therefore enough: no run is refused.
+func TestFullScan_OneUnanchoredFactDoesNotRefuse(t *testing.T) {
+	files := manyFiles(12)
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, emptyAnswer)
+	ab.answers["src/f3.ts"] = ctrlAnswer("/a") // survives cleaning; nothing in f3.ts anchors it
+	for run := 1; run <= 3; run++ {
+		rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSent := 0
+		if run == 1 {
+			wantSent = 12
+		}
+		if !rep.Complete || rep.ModelCoverage.Sent != wantSent {
+			t.Fatalf("run %d: complete=%v coverage=%+v warnings=%v", run, rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+		}
+		if strings.Contains(strings.Join(rep.QualityWarnings, "|"), "the model returned no facts for any of") {
+			t.Fatalf("run %d: warnings = %v", run, rep.QualityWarnings)
+		}
+	}
+}
+
+func scanCoverageRows(t *testing.T, s *store.Store, domain string) []store.CoverageRow {
+	t.Helper()
+	all, err := s.ListCoverage(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []store.CoverageRow
+	for _, c := range all {
+		if c.ExtractorID == scanExtractorID {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestFullScan_RefusedDomainWithNothingSentStatesReasonAndResends(t *testing.T) {
+	files := manyFiles(12)
+	e := newScanRepoT(t, files, true)
+	warn := "the model returned no facts for any of 12 files"
+	var kept []store.CoverageRow // the scan's coverage rows as the last wave of a run left them
+	for run := 1; run <= 2; run++ {
+		o := fullOpts(e, allAnswers(files, emptyAnswer))
+		o.OnFiles = func([]FileMetric) { kept = scanCoverageRows(t, e.s, "d") }
+		rep, err := FullScan(context.Background(), e.g, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Complete || rep.ModelCoverage.Sent != 12 || !containsStr(rep.QualityWarnings, warn) || !containsStr(rep.Limitations, warn) {
+			t.Fatalf("run %d: complete=%v coverage=%+v warnings=%v", run, rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+		}
+	}
+	// The state a refusal must never leave behind, put back by hand: every file
+	// covered at its blob, no reading with a model fact.
+	if len(kept) != 12 {
+		t.Fatalf("captured %d coverage rows, want 12", len(kept))
+	}
+	for _, c := range kept {
+		if err := e.s.UpsertCoverage(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ModelCoverage.Sent != 0 {
+		t.Fatalf("the restored rows must make the run send nothing: %+v", rep.ModelCoverage)
+	}
+	if rep.Complete || !containsStr(rep.QualityWarnings, warn) || !containsStr(rep.Limitations, warn) {
+		t.Fatalf("nothing sent: complete=%v warnings=%v limitations=%v", rep.Complete, rep.QualityWarnings, rep.Limitations)
+	}
+	if left := scanCoverageRows(t, e.s, "d"); len(left) != 0 {
+		t.Fatalf("%d coverage rows left after the refusal", len(left))
+	}
+	rep, err = FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || rep.ModelCoverage.Sent != 12 {
+		t.Fatalf("after the refusal the files are sent again: complete=%v coverage=%+v", rep.Complete, rep.ModelCoverage)
+	}
+}

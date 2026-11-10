@@ -575,7 +575,7 @@ func TestBuildSnapshot_AllEmptyAnswersIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") || res.ModelCoverage.Sent < 12 {
+	if !res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") || res.ModelCoverage.Sent != 12 {
 		t.Fatalf("partial=%v coverage=%+v warnings=%v", res.Partial, res.ModelCoverage, res.QualityWarnings)
 	}
 }
@@ -605,8 +605,10 @@ func incrementalAllEmpty(t *testing.T, withModelEvidence bool) *BuildResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Incremental || res.ModelCoverage.Sent < 12 {
-		t.Fatalf("incremental=%v coverage=%+v", res.Incremental, res.ModelCoverage)
+	// 12 over a complete base; 13 over a refused one, whose snapshot carries no
+	// coverage for f13 either.
+	if want := map[bool]int{true: 12, false: 13}[withModelEvidence]; !res.Incremental || res.ModelCoverage.Sent != want {
+		t.Fatalf("incremental=%v coverage=%+v, want %d sent", res.Incremental, res.ModelCoverage, want)
 	}
 	return res
 }
@@ -622,5 +624,37 @@ func TestBuild_IncrementalAllEmptyWithoutModelEvidenceIsPartial(t *testing.T) {
 	res := incrementalAllEmpty(t, false)
 	if !res.Partial || !strings.Contains(strings.Join(res.QualityWarnings, "|"), "the model returned no facts for any of") {
 		t.Fatalf("partial=%v warnings=%v", res.Partial, res.QualityWarnings)
+	}
+}
+
+func TestBuild_IncrementalNoFactsOverCorroboratedGraphIsNotPartial(t *testing.T) {
+	files, first := corroboratedControllers(3)
+	for p, c := range manyFiles(12) {
+		files[p] = c
+		first.answers[p] = emptyAnswer
+	}
+	repo, c1 := newCodeRepoT(t, files)
+	base, err := BuildSnapshot(context.Background(), buildIn(repo, c1, t.TempDir(), first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Partial || base.ModelCoverage.WithFacts != 3 {
+		t.Fatalf("base: partial=%v coverage=%+v", base.Partial, base.ModelCoverage)
+	}
+	for i := 1; i <= 12; i++ {
+		writeT(t, repo, fmt.Sprintf("src/f%d.ts", i), "export const changed = 1;\n")
+	}
+	c2 := commitAllT(t, repo, "c2")
+	in := buildIn(repo, c2, t.TempDir(), allAnswers(files, emptyAnswer))
+	in.Base = &Base{CodeSha: c1, Files: base.Files}
+	res, err := BuildSnapshot(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Incremental || res.ModelCoverage.Sent != 12 {
+		t.Fatalf("incremental=%v coverage=%+v", res.Incremental, res.ModelCoverage)
+	}
+	if res.Partial {
+		t.Fatalf("partial over a graph the model corroborated: warnings=%v", res.QualityWarnings)
 	}
 }
