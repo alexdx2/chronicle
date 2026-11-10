@@ -727,7 +727,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// the node it named was minted by the ensure-node path with a row of its
 	// own. Retire those before the passes below read the node set: an
 	// external_system that is gone cannot be materialized into an endpoint.
-	if err := g.retireRejectedOnlyNodes(domainKey, revisionID); err != nil {
+	if err := g.reconcileFactNodes(domainKey, revisionID); err != nil {
 		return nil, err
 	}
 
@@ -1677,8 +1677,21 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		svcKey := canonicalNodeKey("service:service:" + domainKey + ":" + normalizePackageName(toName))
 		toNodeKey := svcKey
 		existingNode, _ := g.store.GetNodeByKey(svcKey)
+		if existingNode != nil && (existingNode.Status == "stale" || existingNode.Status == "deleted") {
+			existingNode = nil // a retired service is not there (callsServiceTargetKnown agrees)
+		}
 		callDeriv := "hard"
-		if existingNode == nil {
+		var infraNode *store.NodeRow
+		if existingNode == nil && bareIdentifierRe.MatchString(toName) {
+			infraNode = g.infraNodeByName(domainKey, toName)
+		}
+		if infraNode != nil {
+			// The name is an off-the-shelf piece of the domain's own
+			// infrastructure (a declared cache, database or broker): the call
+			// lands on it rather than on an invented external system.
+			callDeriv = "linked"
+			toNodeKey = infraNode.NodeKey
+		} else if existingNode == nil {
 			// Not one of the domain's own services: the call names a service
 			// boundary, never a code provider. Land on the node an http_call
 			// to the same host uses (a DNS-aliased service, else the domain's
@@ -6527,6 +6540,9 @@ func (g *Graph) callsServiceTargetKnown(domainKey, name string) bool {
 			}
 		}
 	}
+	if g.infraNodeByName(domainKey, name) != nil {
+		return true
+	}
 	if c := g.domainConfig; c != nil {
 		for _, e := range c.Entries {
 			if strings.EqualFold(e.Host, name) || strings.EqualFold(e.Key, name) {
@@ -6542,12 +6558,32 @@ func (g *Graph) callsServiceTargetKnown(domainKey, name string) bool {
 	return false
 }
 
-// retireRejectedOnlyNodes retires, through the store, every node this resolve
-// named whose only positive support is the ensure-node creation row and whose
-// every incoming edge is inactive with rejected evidence: the model's fact
-// was refuted by the file, so nothing but the resolver's own bookkeeping
-// holds the node up.
-func (g *Graph) retireRejectedOnlyNodes(domainKey string, revisionID int64) error {
+// infraNodeByName returns the active infra-layer node of the domain with this
+// name (case-insensitive), if any.
+func (g *Graph) infraNodeByName(domainKey, name string) *store.NodeRow {
+	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "infra", Status: "active"})
+	if err != nil {
+		return nil
+	}
+	for i := range nodes {
+		if strings.EqualFold(nodes[i].Name, name) {
+			return &nodes[i]
+		}
+	}
+	return nil
+}
+
+// reconcileFactNodes settles, once the facts are in, the nodes they named
+// through the ensure-node path.
+//
+// Retire: a node the model's fact invented — no file of its own, only the
+// resolver's creation row under it, every incoming edge rejected by the
+// verifier, nothing else active touching it — goes through the store.
+//
+// Revive: a node an earlier resolve retired that these facts name again, and
+// that now has an active edge whose evidence was not rejected, is real after
+// all: its creation evidence is restored and it is active again.
+func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 	ids := make([]int64, 0, len(g.ensuredNodeIDs))
 	for id := range g.ensuredNodeIDs {
 		ids = append(ids, id)
@@ -6555,45 +6591,73 @@ func (g *Graph) retireRejectedOnlyNodes(domainKey string, revisionID int64) erro
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
 		n, err := g.store.GetNodeByID(id)
-		if err != nil || n.DomainKey != domainKey || n.Status != "active" {
-			continue
-		}
-		evs, err := g.store.ListEvidenceByNode(id)
-		if err != nil {
-			return err
-		}
-		onlyEnsure := true
-		for _, ev := range evs {
-			if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
-				continue
-			}
-			if ev.EvidenceStatus == "stale" || ev.EvidenceStatus == "superseded" || ev.EvidenceStatus == "invalidated" {
-				continue
-			}
-			if ev.ExtractorID != "chronicle:resolve:ensure_node" {
-				onlyEnsure = false
-				break
-			}
-		}
-		if !onlyEnsure {
+		if err != nil || n.DomainKey != domainKey {
 			continue
 		}
 		in, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: id})
-		if err != nil || len(in) == 0 {
-			continue
+		if err != nil {
+			return err
 		}
-		allRejected := true
-		for _, e := range in {
-			if e.Active || !edgeEvidenceAllRejected(g.store, e.EdgeID) {
-				allRejected = false
+		out, err := g.store.ListEdges(store.EdgeFilter{FromNodeID: id})
+		if err != nil {
+			return err
+		}
+		live := false // an active edge, in or out, that the verifier did not reject
+		for _, e := range append(append([]store.EdgeRow{}, in...), out...) {
+			if e.Active && !edgeEvidenceAllRejected(g.store, e.EdgeID) {
+				live = true
 				break
 			}
 		}
-		if !allRejected {
-			continue
-		}
-		if _, err := g.store.RetireNode(id, revisionID); err != nil {
-			return err
+		switch n.Status {
+		case "stale":
+			if !live {
+				continue
+			}
+			if err := g.addCreationEvidence(n.NodeKey, revisionID, n.Name, n.FilePath,
+				"chronicle:resolve:ensure_node", "referenced_entity"); err != nil {
+				return err
+			}
+			if err := g.store.SetNodeStatus(id, "active"); err != nil {
+				return err
+			}
+		case "active":
+			if live || n.FilePath != "" || len(in) == 0 {
+				continue
+			}
+			evs, err := g.store.ListEvidenceByNode(id)
+			if err != nil {
+				return err
+			}
+			onlyEnsure := true
+			for _, ev := range evs {
+				if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
+					continue
+				}
+				if ev.EvidenceStatus == "stale" || ev.EvidenceStatus == "superseded" || ev.EvidenceStatus == "invalidated" {
+					continue
+				}
+				if ev.ExtractorID != "chronicle:resolve:ensure_node" {
+					onlyEnsure = false
+					break
+				}
+			}
+			if !onlyEnsure {
+				continue
+			}
+			allRejected := true
+			for _, e := range in {
+				if e.Active || !edgeEvidenceAllRejected(g.store, e.EdgeID) {
+					allRejected = false
+					break
+				}
+			}
+			if !allRejected {
+				continue
+			}
+			if _, err := g.store.RetireNode(id, revisionID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

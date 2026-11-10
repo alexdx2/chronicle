@@ -142,3 +142,178 @@ func TestResolve_CallsServiceToImportedPackageKeepsBoundary(t *testing.T) {
 		t.Errorf("call to an imported package lost its boundary: %v", got)
 	}
 }
+
+func nodeStatusByName(t *testing.T, e *blobEnv, name string) string {
+	t.Helper()
+	nodes, _ := e.s.ListNodes(store.NodeFilter{Domain: "testapp"})
+	for _, n := range nodes {
+		if n.Name == name {
+			return n.Status
+		}
+	}
+	return "absent"
+}
+
+const bProducerFacts = `[{"kind":"produces","to":"battle-results","transport":"kafka"}]`
+const aCallsBFacts = `[{"kind":"import","to":"./b.service","symbols":["BService"]},{"kind":"calls_service","to":"BService","from_type":"provider"}]`
+
+func TestResolve_RejectedFactDoesNotRetireAnotherFilesNode(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		e := newBlobEnv(t)
+		bb := e.checkout(t, "src/b.service.ts", "emit('battle-results', 1)\n")
+		ab := e.checkout(t, "src/a.service.ts", "export const x = 1\n")
+		r1 := e.rev(t)
+		e.read(t, r1, "src/b.service.ts", bb, bProducerFacts)
+		if separate {
+			e.resolve(t, r1)
+			r1 = e.rev(t)
+		}
+		e.read(t, r1, "src/a.service.ts", ab, aCallsBFacts)
+		e.resolve(t, r1)
+		nodes, _ := e.s.ListNodes(store.NodeFilter{Domain: "testapp"})
+		found := false
+		for _, n := range nodes {
+			if n.FilePath == "src/b.service.ts" {
+				found = true
+				if n.Status != "active" {
+					t.Errorf("separate=%v: b.service node %s is %s", separate, n.NodeKey, n.Status)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("separate=%v: b.service node missing", separate)
+		}
+	}
+}
+
+func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
+	e := newBlobEnv(t)
+	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
+	r1 := e.rev(t)
+	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r1)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
+		t.Fatalf("run 1: topic status %s, want stale", s)
+	}
+	b2 := e.checkout(t, "src/p.ts", "emit('battle.result')\n")
+	r2 := e.rev(t)
+	e.read(t, r2, "src/p.ts", b2, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r2)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("run 2: topic status %s, want active", s)
+	}
+	nodes, _ := e.s.ListNodes(store.NodeFilter{Domain: "testapp", NodeType: "topic"})
+	for _, n := range nodes {
+		_ = e.g.RecalculateNodeTrust(n.NodeID)
+	}
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("after trust recalc: %s", s)
+	}
+}
+
+func TestResolve_RetiredNodeComesBackWhenStatedByAnotherFile(t *testing.T) {
+	e := newBlobEnv(t)
+	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
+	r1 := e.rev(t)
+	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r1)
+	b2 := e.checkout(t, "src/c.ts", "on('battle.result')\n")
+	r2 := e.rev(t)
+	e.read(t, r2, "src/c.ts", b2, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r2)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("topic status %s, want active", s)
+	}
+}
+
+func TestResolve_NodeAlsoStatedByVerifiedFileStays(t *testing.T) {
+	e := newBlobEnv(t)
+	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
+	b2 := e.checkout(t, "src/c.ts", "on('battle.result')\n")
+	r := e.rev(t)
+	e.read(t, r, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.read(t, r, "src/c.ts", b2, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("topic status %s, want active", s)
+	}
+}
+
+func TestResolve_NodeOfUnverifiedEdgeStays(t *testing.T) {
+	e := newBlobEnv(t)
+	// the file is not on disk: the assertion cannot be checked, not refuted
+	r := e.rev(t)
+	e.read(t, r, "src/gone.ts", "", `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("topic status %s, want active", s)
+	}
+}
+
+func TestResolve_CallsServiceKnownBareNames(t *testing.T) {
+	e := newBlobEnv(t)
+	if _, err := e.s.UpsertNode(store.NodeRow{
+		NodeKey: "service:service:testapp:notifications", Layer: "service", NodeType: "service",
+		DomainKey: "testapp", Name: "notifications", Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.SetConfigHosts("testapp", &ConfigHosts{
+		Entries: []ConfigEntry{{Key: "REDIS_URL", URL: "redis://redis:6379", Host: "redis"}},
+		Aliases: []HostAlias{{Host: "mailer", Service: "notifications"}},
+	})
+	blob := e.checkout(t, "src/c.ts", "call(notifications, redis, mailer, getDb)\n")
+	r := e.rev(t)
+	e.read(t, r, "src/c.ts", blob,
+		`[{"kind":"calls_service","to":"notifications"},{"kind":"calls_service","to":"redis"},{"kind":"calls_service","to":"mailer"},{"kind":"calls_service","to":"getDb"}]`)
+	e.resolve(t, r)
+	edges, _ := e.s.ListEdges(store.EdgeFilter{EdgeType: "CALLS_SERVICE"})
+	to := map[string]bool{}
+	for _, ed := range edges {
+		if ed.Active {
+			to[ed.ToNodeKey] = true
+		}
+	}
+	if !to["service:service:testapp:notifications"] {
+		t.Errorf("notifications unresolved: %v", to)
+	}
+	n := 0
+	for k := range to {
+		if k == "service:external_system:testapp:get-db" || k == "service:external_system:testapp:getdb" {
+			n++
+		}
+	}
+	if n != 0 || len(e.activeNamed(t, "getDb")) != 0 {
+		t.Errorf("getDb got a node: %v", to)
+	}
+	if len(to) < 3 {
+		t.Errorf("redis/mailer did not resolve to edges: %v", to)
+	}
+}
+
+func TestResolve_CallsServiceToInfraNodeLandsOnIt(t *testing.T) {
+	e := newBlobEnv(t)
+	if _, err := e.s.UpsertNode(store.NodeRow{
+		NodeKey: "infra:cache:testapp:redis", Layer: "infra", NodeType: "cache",
+		DomainKey: "testapp", Name: "redis", Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blob := e.checkout(t, "src/c.ts", "call(notifications, redis, mailer, getDb)\n")
+	r := e.rev(t)
+	e.read(t, r, "src/c.ts", blob, `[{"kind":"calls_service","to":"redis"}]`)
+	e.resolve(t, r)
+	edges, _ := e.s.ListEdges(store.EdgeFilter{EdgeType: "CALLS_SERVICE"})
+	ok := false
+	for _, ed := range edges {
+		if ed.Active && ed.ToNodeKey == "infra:cache:testapp:redis" {
+			ok = true
+		}
+	}
+	if !ok {
+		t.Errorf("call did not land on the infra node: %v", edges)
+	}
+	if len(e.activeOfType(t, "external_system")) != 0 {
+		t.Errorf("external_system minted for an infra node")
+	}
+}
