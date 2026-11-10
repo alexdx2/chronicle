@@ -43,7 +43,7 @@ func (g *Graph) VerifyJournal() (*JournalVerifyResult, error) {
 	res, err := replayed.ReplayJournal(filepath.Join(live.Dir(), "events"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &JournalVerifyResult{NoJournal: true}, nil
+			return &JournalVerifyResult{NoJournal: true, Diff: &store.GraphDiff{}}, nil
 		}
 		return nil, fmt.Errorf("replay: %w", err)
 	}

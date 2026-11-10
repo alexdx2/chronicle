@@ -112,7 +112,7 @@ func ConfidenceCap(evidence []store.EvidenceRow) float64 {
 		if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
 			continue
 		}
-		if e.VerificationStatus == "rejected" {
+		if store.VerificationRefutes(e.VerificationStatus) {
 			continue
 		}
 		if t := asserterTier(e); t > best {

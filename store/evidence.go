@@ -1251,7 +1251,8 @@ func (s *Store) MarkEvidenceStaleByFilesVersioned(filePaths []string, revisionID
 	         COALESCE(e.evidence_uid,''),
 	         COALESCE(e.metadata,'{}'),
 	         COALESCE(n.node_key, ed.edge_key, ''),
-	         COALESCE(e.blob_sha,'')
+	         COALESCE(e.blob_sha,''),
+	         COALESCE(e.verification_status,'unverified'), COALESCE(e.verification_reason,'')
 	    FROM graph_evidence e
 	    LEFT JOIN graph_nodes n ON e.node_id = n.node_id
 	    LEFT JOIN graph_edges ed ON e.edge_id = ed.edge_id
@@ -1288,6 +1289,8 @@ func (s *Store) MarkEvidenceStaleByFilesVersioned(filePaths []string, revisionID
 		metadata         string
 		ownerKey         string
 		blobSHA          string
+		verification     string
+		verifyReason     string
 	}
 
 	var found []evidenceInfo
@@ -1301,6 +1304,7 @@ func (s *Store) MarkEvidenceStaleByFilesVersioned(filePaths []string, revisionID
 			&e.astRule, &e.snippetHash, &e.commitSHA,
 			&e.confidence, &e.polarity, &e.evidenceUID,
 			&e.metadata, &e.ownerKey, &e.blobSHA,
+			&e.verification, &e.verifyReason,
 		); err != nil {
 			return 0, nil, nil, fmt.Errorf("MarkEvidenceStaleByFilesVersioned scan: %w", err)
 		}
@@ -1346,8 +1350,8 @@ func (s *Store) MarkEvidenceStaleByFilesVersioned(filePaths []string, revisionID
 			   extractor_id, extractor_version, ast_rule, snippet_hash, commit_sha,
 			   confidence, evidence_status, evidence_polarity, evidence_uid,
 			   valid_from_revision_id, context_id,
-			   metadata, blob_sha)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			   metadata, blob_sha, verification_status, verification_reason)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		`
 		_, err = s.db.Exec(insQ,
 			e.targetKind, nodeID, edgeID,
@@ -1360,7 +1364,7 @@ func (s *Store) MarkEvidenceStaleByFilesVersioned(filePaths []string, revisionID
 			nullableStr(e.astRule), nullableStr(e.snippetHash), nullableStr(e.commitSHA),
 			e.confidence, "stale", e.polarity, nullableStr(e.evidenceUID),
 			revisionID, nullableInt64(contextID),
-			e.metadata, e.blobSHA,
+			e.metadata, e.blobSHA, e.verification, e.verifyReason,
 		)
 		if err != nil {
 			return staleCount, nil, nil, fmt.Errorf("MarkEvidenceStaleByFilesVersioned insert: %w", err)
@@ -1869,12 +1873,21 @@ func VerificationRefutes(status string) bool {
 	return false
 }
 
-// notRefutedSQL is a predicate over alias.verification_status that holds for
-// every row that VerificationRefutes does not reject.
-func notRefutedSQL(alias string) string {
+// refutedListSQL is the quoted list behind the SQL predicates.
+func refutedListSQL() string {
 	quoted := make([]string, len(refutedVerification))
 	for i, r := range refutedVerification {
 		quoted[i] = "'" + r + "'"
 	}
-	return "COALESCE(" + alias + ".verification_status,'') NOT IN (" + strings.Join(quoted, ",") + ")"
+	return strings.Join(quoted, ",")
+}
+
+// refutedSQL holds for the rows VerificationRefutes rejects.
+func refutedSQL(alias string) string {
+	return "COALESCE(" + alias + ".verification_status,'') IN (" + refutedListSQL() + ")"
+}
+
+// notRefutedSQL holds for every row that VerificationRefutes does not reject.
+func notRefutedSQL(alias string) string {
+	return "COALESCE(" + alias + ".verification_status,'') NOT IN (" + refutedListSQL() + ")"
 }

@@ -49,7 +49,7 @@ func TestBuildSnapshot_ScopeDropMarksEvidenceStale(t *testing.T) {
 	man := func(exclude string) string {
 		return "domains:\n  \"proj\":\n    name: \"proj\"\n    scan:\n      include:\n        - \"**/*.ts\"\n" + exclude + "tech: [typescript]\n"
 	}
-	root, c1 := newCodeRepoT(t, map[string]string{"src/a.ts": "export const a = 1", "legacy/old.ts": "export const o = 1"})
+	root, c1 := newCodeRepoT(t, map[string]string{"src/a.ts": "export const a = 1 // M_src_a_ts", "legacy/old.ts": "export const o = 1 // M_legacy_old_ts"}) // each file states the model the fake answers with, so its fact verifies and is not retired as rejected
 	first, err := BuildSnapshot(context.Background(), buildIn(root, c1, t.TempDir(), &factsBackend{}))
 	if err != nil {
 		t.Fatal(err)

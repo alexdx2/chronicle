@@ -705,7 +705,8 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		fileArgs[i] = f
 	}
 	deadFrom := `EXISTS (SELECT 1 FROM graph_evidence de WHERE de.%[1]s = %[2]s.%[1]s
-		      AND de.file_path IN (%[3]s) AND de.evidence_status IN ('stale','superseded','invalidated'))
+		      AND de.file_path IN (%[3]s) AND (de.evidence_status IN ('stale','superseded','invalidated')
+		           OR (de.evidence_status IN ('valid','revalidated') AND ` + refutedSQL("de") + `)))
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence le WHERE le.%[1]s = %[2]s.%[1]s
 		      AND le.evidence_polarity = 'positive' AND le.evidence_status IN ('valid','revalidated')
 		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`'
@@ -837,7 +838,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		done[id] = true
 		var key, status, dom string
 		var evN int
-		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic')
+		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic' AND `+notRefutedSQL("graph_evidence")+`)
 			FROM graph_nodes WHERE node_id=?`, id).Scan(&key, &status, &dom, &evN); err != nil {
 			continue
 		}
@@ -846,7 +847,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		}
 		var backed int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges e WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?)
-			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`')`, id, id).Scan(&backed); err != nil || backed > 0 {
+			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || backed > 0 {
 			continue
 		}
 		derived, err := collect(`SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e
