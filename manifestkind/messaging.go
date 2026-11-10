@@ -71,7 +71,7 @@ var messagingClients = map[string]string{
 // matches org.apache.kafka, kafkajs/foo matches kafkajs, kafka-extra does not
 // match kafka. Case matters (.NET and Go names are case-sensitive).
 func MessagingClient(token string) (transport string, ok bool) {
-	t := strings.TrimSpace(token)
+	t := strings.ReplaceAll(strings.TrimSpace(token), "::", ".")
 	if t == "" || strings.HasPrefix(t, ".") || strings.HasPrefix(t, "/") {
 		return "", false
 	}
@@ -85,4 +85,31 @@ func MessagingClient(token string) (transport string, ok bool) {
 		}
 		t = t[:i]
 	}
+}
+
+// brokerTransports are the transport names that mean a broker or a queue
+// (besides every transport the client table can return).
+var brokerTransports = map[string]bool{
+	"kafka": true, "rabbitmq": true, "amqp": true, "nats": true, "jetstream": true, "mqtt": true,
+	"sqs": true, "sns": true, "pubsub": true, "servicebus": true, "eventhub": true, "eventhubs": true,
+	"kinesis": true, "queue": true, "broker": true, "bull": true, "bullmq": true, "redis-streams": true,
+	"pulsar": true, "activemq": true, "celery": true,
+}
+
+// BrokerTransport says a transport string on a fact names a broker or queue
+// (case-insensitive). Any other string proves nothing.
+func BrokerTransport(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	if brokerTransports[n] {
+		return true
+	}
+	for _, tr := range messagingClients {
+		if tr == n {
+			return true
+		}
+	}
+	return false
 }

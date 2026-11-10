@@ -259,21 +259,6 @@ func importStatements(code string) []string {
 	return append(out, goImportBlock.FindAllString(code, -1)...)
 }
 
-// ImportStatements lists the import statements a source file states: the
-// repository's language-neutral import matcher (import, from, using, use,
-// require, #include, Go import blocks) run over the file with its comments
-// blanked. Line-anchored, so a string or a comment that merely mentions a
-// package is not an import.
-func ImportStatements(file string, src []byte) []string {
-	res := lex.Scan(src, lex.FamilyFor(file))
-	var sb strings.Builder
-	for _, l := range res.Lines {
-		sb.WriteString(l.Code)
-		sb.WriteByte('\n')
-	}
-	return importStatements(sb.String())
-}
-
 var goImportBlock = regexp.MustCompile(`(?s)\bimport\s*\(.*?\)`)
 
 // stringMask marks bytes of code that sit inside a string literal (quotes

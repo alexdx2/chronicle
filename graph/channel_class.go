@@ -2,12 +2,9 @@ package graph
 
 import (
 	"encoding/json"
-	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/manifestkind"
-	"github.com/alexdx2/chronicle-core/truth/scancfg"
 )
 
 // ChannelClass says what a produces/consumes channel is, by evidence in the
@@ -37,34 +34,36 @@ var localTransports = map[string]bool{
 // ClassifyChannel decides from the fact and the file that states it, never
 // from the domain as a whole: a domain without a broker proves nothing about
 // a channel, and a domain with one proves nothing either. imports are the
-// file's import specifiers. First match wins: a local transport string is
-// local; any other transport on the fact, or a scan-config rule, is a broker;
-// an import of a messaging client library is a broker; an import of an
-// emitter or socket library is local; otherwise the channel is unknown.
+// file's module paths. First match wins: a local transport string is local; a
+// known broker or queue transport on the fact, or a scan-config rule, is a
+// broker; an import of a messaging client library is a broker; an import of an
+// emitter or socket library is local; otherwise the channel is unknown. Any
+// other transport string proves nothing and the imports decide.
 func ClassifyChannel(factTransport string, imports []string, ruleChannel bool) ChannelClass {
-	c, _ := classifyChannel(factTransport, imports, ruleChannel)
+	c, _ := classifyChannel(factTransport, imports, ruleChannel, true)
 	return c
 }
 
-// classifyChannel also returns the transport a client library proved.
-func classifyChannel(factTransport string, imports []string, ruleChannel bool) (ChannelClass, string) {
-	if tr := strings.ToLower(strings.TrimSpace(factTransport)); tr != "" {
-		if localTransports[tr] {
-			return ChannelLocal, ""
-		}
-		return ChannelBroker, ""
+// classifyChannel also returns the transport a client library proved. The
+// local-event set applies to the JS/TS family only (jsFamily).
+func classifyChannel(factTransport string, imports []string, ruleChannel, jsFamily bool) (ChannelClass, string) {
+	tr := strings.ToLower(strings.TrimSpace(factTransport))
+	if localTransports[tr] {
+		return ChannelLocal, ""
 	}
-	if ruleChannel {
+	if manifestkind.BrokerTransport(tr) || ruleChannel {
 		return ChannelBroker, ""
 	}
 	for _, spec := range imports {
-		if tr, ok := manifestkind.MessagingClient(spec); ok {
-			return ChannelBroker, tr
+		if t, ok := manifestkind.MessagingClient(spec); ok {
+			return ChannelBroker, t
 		}
 	}
-	for _, spec := range imports {
-		if localChannelPackage(spec) {
-			return ChannelLocal, ""
+	if jsFamily {
+		for _, spec := range imports {
+			if localChannelPackage(spec) {
+				return ChannelLocal, ""
+			}
 		}
 	}
 	return ChannelUnknown, ""
@@ -127,63 +126,40 @@ func fileImportSpecifiers(facts []Fact) []string {
 // the stronger class; an edge from an earlier revision is judged afresh, so a
 // dropped import downgrades it.
 func (g *Graph) channelEdgeMetadata(fact Fact, edgeKey string, revisionID int64) string {
-	class, transport := classifyChannel(fact.Transport, g.channelFileImports(), fact.Origin == configUseOrigin)
-	meta := map[string]any{}
+	class, transport := classifyChannel(fact.Transport, g.channelFileImports(), fact.Origin == configUseOrigin, isJSFamily(g.currentFilePath))
 	if prev, err := g.store.GetEdgeByKey(edgeKey); err == nil && prev != nil && prev.LastSeenRevisionID == revisionID {
 		var m map[string]any
 		if json.Unmarshal([]byte(prev.Metadata), &m) == nil {
-			if c, _ := m["channel_class"].(string); c != "" {
-				if stronger := strongerChannelClass(ChannelClass(c), class); stronger != class {
-					class = stronger
-					transport, _ = m["transport"].(string)
-				}
+			pc, _ := m["channel_class"].(string)
+			pt, _ := m["transport"].(string)
+			switch stronger := strongerChannelClass(ChannelClass(pc), class); {
+			case pc != "" && stronger != class:
+				class, transport = stronger, pt
+			case pc != "" && stronger == class && transport == "":
+				transport = pt // a later fact without a proven transport does not erase it
 			}
 		}
 	}
-	meta["channel_class"] = string(class)
+	meta := map[string]any{"channel_class": string(class)}
 	// "broker" names no transport (@nestjs/microservices, MassTransit speak
 	// several): it is not recorded, so a label never claims more than was proven.
-	if transport != "" && transport != "broker" && strings.TrimSpace(fact.Transport) == "" {
+	if transport != "" && transport != "broker" {
 		meta["transport"] = transport
 	}
 	b, _ := json.Marshal(meta)
 	return string(b)
 }
 
-var quotedSpecRe = regexp.MustCompile(`["'` + "`" + `]([^"'` + "`" + `\n]+)["'` + "`" + `]`)
-var bareSpecRe = regexp.MustCompile(`[A-Za-z0-9_@$][A-Za-z0-9_.@/$\-]*`)
-
-// channelFileImports are the import specifiers of the file being resolved:
-// the import facts it carries plus what the file's own source imports, read
-// with the repository's language-neutral import matcher (scancfg.ImportStatements:
-// line-anchored, comments blanked). The parser keeps only relative imports, so
-// a package import (kafkajs, org.apache.kafka, a Go module) comes from the file
-// that states the channel, never from another file or the domain.
+// channelFileImports are the module paths of the file being resolved: the
+// import facts it carries plus what the file's own source imports (moduleImports:
+// per language family, comments and strings masked). The parser keeps only
+// relative imports, so a package import (kafkajs, org.apache.kafka, a Go
+// module) comes from the file that states the channel, never from another file
+// or the domain.
 func (g *Graph) channelFileImports() []string {
 	specs := append([]string(nil), g.currentFileImportSpecs...)
-	if filepath.Ext(g.currentFilePath) == "" {
-		return specs
-	}
-	src, ok := g.channelSource(g.currentFilePath)
-	if !ok {
-		return specs
-	}
-	for _, st := range scancfg.ImportStatements(g.currentFilePath, []byte(src)) {
-		if q := quotedSpecRe.FindAllStringSubmatch(st, -1); len(q) > 0 {
-			for _, m := range q {
-				specs = append(specs, m[1])
-			}
-			continue
-		}
-		// Java, Python, C#, Rust: bare dotted names; the statement keywords
-		// are not packages.
-		for _, tok := range bareSpecRe.FindAllString(st, -1) {
-			switch tok {
-			case "import", "from", "using", "use", "require", "static", "as", "global":
-				continue
-			}
-			specs = append(specs, strings.TrimRight(tok, "."))
-		}
+	if src, ok := g.channelSource(g.currentFilePath); ok {
+		specs = append(specs, moduleImports(g.currentFilePath, []byte(src))...)
 	}
 	return specs
 }
