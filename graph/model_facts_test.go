@@ -73,7 +73,8 @@ func TestCleanModelFacts_KeepsResolverAliasKinds(t *testing.T) {
 	for alias := range factKindAliases {
 		in := `[{"kind":"` + alias + `","to":"X"}]`
 		out, dropped, _ := CleanModelFacts(in, false)
-		if dropped != 0 || !strings.Contains(out, alias) {
+		// Kept, and stored as the kind the resolver maps the alias to.
+		if facts := parseFacts(out); dropped != 0 || len(facts) != 1 || facts[0]["to"] != "X" || facts[0]["kind"] != factKindAliases[alias] {
 			t.Errorf("alias %q: out=%s dropped=%d", alias, out, dropped)
 		}
 	}
@@ -219,5 +220,86 @@ func TestUnionFacts_ModelFactWithoutFromTakesTheParsers(t *testing.T) {
 		if len(got) != 1 || got[0]["from"] != "Order" || got[0]["origin"] != "ast+llm" {
 			t.Errorf("got %v", got)
 		}
+	}
+}
+
+// cleanOne cleans one model fact and returns it as the merge reads it.
+func cleanOne(t *testing.T, in string) map[string]any {
+	t.Helper()
+	out, dropped, err := CleanModelFacts("["+in+"]", false)
+	if err != nil || dropped != 0 {
+		t.Fatalf("%s: err=%v dropped=%d", in, err, dropped)
+	}
+	facts := parseFacts(out)
+	if len(facts) != 1 {
+		t.Fatalf("%s: out=%s", in, out)
+	}
+	return facts[0]
+}
+
+func TestFactKey_CleanedModelFactMatchesParserFact(t *testing.T) {
+	cases := []struct {
+		kind   string
+		parser map[string]any
+		model  []string
+	}{
+		{"model", map[string]any{"kind": "model", "name": "User"},
+			[]string{`{"kind":"model","to":"User"}`, `{"kind":"model","name":"User"}`, `{"Kind":"model","Name":"x","TO":"user"}`}},
+		{"model_relation", map[string]any{"kind": "model_relation", "from": "Order", "to": "User", "field_name": "user"},
+			[]string{`{"kind":"model_relation","from":"Order","to":"User"}`, `{"kind":"model_relation","to":"User","target":"User"}`}},
+		{"endpoint", map[string]any{"kind": "endpoint", "method": "GET", "target": "status"},
+			[]string{`{"kind":"endpoint","method":"GET","target":"/tom/status"}`, `{"kind":"endpoint","method":"get","to":"/tom/status"}`, `{"kind":"endpoint","method":"GET","path":"/tom/status"}`}},
+		{"injects", map[string]any{"kind": "injects", "to": "UserService"},
+			[]string{`{"kind":"injects","to":"UserService"}`, `{"kind":"di","target":"UserService"}`, `{"kind":"dependency_injection","injected_type":"UserService"}`}},
+	}
+	for _, c := range cases {
+		want := factKey(c.parser)
+		for _, m := range c.model {
+			if got := factKey(cleanOne(t, m)); got != want {
+				t.Errorf("%s: factKey(%s) = %q; parser fact gives %q", c.kind, m, got, want)
+			}
+		}
+	}
+	// A value in a field the resolver does not read for the kind is no target.
+	parser := map[string]any{"kind": "model_relation", "from": "Order", "to": "User"}
+	for _, m := range []string{`{"kind":"model_relation","from":"Order","target":"User"}`, `{"kind":"model_relation","name":"User"}`, `{"kind":"provides","name":"User"}`} {
+		if got := factKey(cleanOne(t, m)); got == factKey(parser) || strings.Contains(got, "user") {
+			t.Errorf("factKey(%s) = %q: an unread field became the target", m, got)
+		}
+	}
+}
+
+func TestCleanModelFacts_TwoTargetsIsAmbiguous(t *testing.T) {
+	for _, in := range []string{
+		`{"kind":"model","target":"User","name":"Ghost"}`,
+		`{"kind":"model","Target":"User","name":"Ghost"}`,
+		`{"kind":"endpoint","method":"GET","target":"/a","to":"/b"}`,
+		`{"kind":"injects","to":"A","target":"B"}`,
+	} {
+		out, dropped, err := CleanModelFacts("["+in+"]", false)
+		if err != nil || dropped != 1 || out != "[]" {
+			t.Errorf("%s: out=%s dropped=%d err=%v", in, out, dropped, err)
+		}
+	}
+	// The same value twice is one target; field_usage reads both fields.
+	for _, in := range []string{
+		`{"kind":"model","to":"User","target":"user"}`,
+		`{"kind":"field_usage","target":"Battle","to":"winnerId","method":"write"}`,
+	} {
+		cleanOne(t, in)
+	}
+	if f := cleanOne(t, `{"kind":"field_usage","target":"Battle","to":"winnerId"}`); f["target"] != "Battle" || f["to"] != "winnerId" {
+		t.Errorf("field_usage = %v", f)
+	}
+}
+
+func TestCleanModelFacts_OneStructuredKeyIsTheStructuredForm(t *testing.T) {
+	for _, in := range []string{`{"candidate_decisions":[]}`, `{"additional_facts":[]}`} {
+		if out, dropped, err := CleanModelFacts(in, false); err != nil || dropped != 0 || out != "[]" {
+			t.Errorf("%s: out=%q dropped=%d err=%v", in, out, dropped, err)
+		}
+	}
+	if _, _, err := CleanModelFacts(`{"candidate_decisions":"x"}`, false); !errors.Is(err, ErrNotFacts) {
+		t.Errorf("non-list candidate_decisions: err = %v", err)
 	}
 }

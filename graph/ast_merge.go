@@ -198,16 +198,20 @@ func parseFacts(factsJSON string) []map[string]any {
 	return facts
 }
 
-// factKey returns a dedup key for a fact: "kind|to|method" (all lowercased).
+// factKey returns a dedup key for a fact: "kind|target|method" (all lowercased).
+// The target is the one field the resolver reads for the kind, after the
+// resolver's own alias resolution — a value in any other field is not what
+// the fact is about, so it never makes two facts the same.
 func factKey(f map[string]any) string {
+	n := make(map[string]any, len(f))
+	for k, v := range f {
+		n[k] = v
+	}
+	normalizeFactAliases(n)
+	f = n
 	kind, _ := f["kind"].(string)
-	val, _ := f["to"].(string)
-	if val == "" {
-		val, _ = f["target"].(string)
-	}
-	if val == "" {
-		val, _ = f["name"].(string)
-	}
+	field, _ := factTargetField(kind)
+	val, _ := f[field].(string)
 	method, _ := f["method"].(string)
 	k := strings.ToLower(kind)
 	v := strings.ToLower(val)

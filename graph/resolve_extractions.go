@@ -3892,7 +3892,10 @@ func expandStructuredFacts(raw string) string {
 					}
 				}
 			}
-			if len(combined) > 0 || (structured["candidate_decisions"] != nil && structured["additional_facts"] != nil) {
+			// Either list alone is the structured form too, even when empty.
+			_, hasDecisions := structured["candidate_decisions"].([]any)
+			_, hasAdditional := structured["additional_facts"].([]any)
+			if len(combined) > 0 || hasDecisions || hasAdditional {
 				out, _ := json.Marshal(combined)
 				raw = string(out)
 			}
@@ -3929,152 +3932,7 @@ func normalizeFacts(raw string) string {
 			}
 		}
 
-		kind, _ := fact["kind"].(string)
-
-		// Normalize "to" field — the primary target/path
-		if _, ok := fact["to"]; !ok {
-			for _, alias := range []string{"from", "module", "source", "specifier"} {
-				if v, ok := fact[alias]; ok {
-					// "from" for import means the module path (import X from './path')
-					if s, ok := v.(string); ok && (kind == "import" || kind == "dependency") {
-						fact["to"] = s
-						delete(fact, alias)
-						break
-					}
-				}
-			}
-		}
-
-		// A model or an enum IS its name, so that is where the target lives.
-		// The structural extractor emits {"kind":"model","name":"User"}, which
-		// is the natural shape for a declaration — and Fact has no name field,
-		// so without this the target was empty and every prisma model in the
-		// repo resolved to one nameless node.
-		if kind == "model" || kind == "enum" {
-			if _, ok := fact["to"]; !ok {
-				if v, ok := fact["name"].(string); ok && strings.TrimSpace(v) != "" {
-					fact["to"] = v
-					delete(fact, "name")
-				}
-			}
-		}
-
-		// Normalize "target" field — URL or endpoint path
-		if _, ok := fact["target"]; !ok {
-			for _, alias := range []string{"url", "path", "endpoint"} {
-				if v, ok := fact[alias]; ok {
-					fact["target"] = v
-					delete(fact, alias)
-					break
-				}
-			}
-		}
-
-		// Normalize "to" for produces/consumes — topic/event/queue name
-		if kind == "produces" || kind == "consumes" {
-			if _, ok := fact["to"]; !ok {
-				for _, alias := range []string{"queue", "event_type", "topic", "event", "channel"} {
-					if v, ok := fact[alias]; ok {
-						fact["to"] = v
-						delete(fact, alias)
-						break
-					}
-				}
-			}
-		}
-
-		// Normalize "symbols" field — imported names
-		if _, ok := fact["symbols"]; !ok {
-			for _, alias := range []string{"items", "imported", "names"} {
-				if v, ok := fact[alias]; ok {
-					fact["symbols"] = v
-					delete(fact, alias)
-					break
-				}
-			}
-			// Single imported name in "target" field (haiku puts symbol name there)
-			if kind == "import" {
-				if _, ok := fact["symbols"]; !ok {
-					if t, ok := fact["target"].(string); ok && !strings.HasPrefix(t, "/") && !strings.HasPrefix(t, "http") {
-						fact["symbols"] = []string{t}
-						delete(fact, "target")
-					}
-				}
-			}
-		}
-
-		// Normalize "method" for produces/consumes (haiku puts it in various fields)
-		if kind == "produces" || kind == "consumes" {
-			if _, ok := fact["method"]; !ok {
-				for _, alias := range []string{"handler_method", "handler", "method_name"} {
-					if v, ok := fact[alias]; ok {
-						fact["method"] = v
-						delete(fact, alias)
-						break
-					}
-				}
-			}
-		}
-
-		// Normalize kind aliases
-		canonKind := factKindAliases[kind]
-		switch {
-		case canonKind == "injects" && kind != "depends_on":
-			// Normalize to "injects" — constructor DI
-			fact["kind"] = "injects"
-			if _, ok := fact["to"]; !ok {
-				for _, alias := range []string{"injects", "injected_type", "target", "dependency"} {
-					if v, ok := fact[alias]; ok {
-						fact["to"] = v
-						delete(fact, alias)
-						break
-					}
-				}
-			}
-		case kind == "dependency":
-			// Normalize "dependency" to "import" — agents confuse npm deps with
-			// imports. EXCEPT: a manifest dependency fact (Task 4, SQ-Contract 2)
-			// carries `section` (dependencies/optionalDependencies/peerDependencies/
-			// devDependencies) — only package.json entries set it, per
-			// fact_schema.md's "Manifest dependency" template — and MUST reach
-			// resolveOneFact's own "dependency" case, which is what turns section
-			// into dependency_source and resolves the workspace-owning service
-			// node. Rewriting it to "import" here would silently route every
-			// manifest dependency fact through plain import handling instead,
-			// making the whole feature dead code.
-			if _, hasSection := fact["section"]; !hasSection {
-				fact["kind"] = "import"
-			}
-		case kind == "depends_on":
-			// Normalize "depends_on" to "injects" — agents mean constructor injection
-			fact["kind"] = "injects"
-			if _, ok := fact["to"]; !ok {
-				if v, ok := fact["from"]; ok {
-					// depends_on often has "from" as the source, but we need "to" for the target
-					fact["to"] = v
-					delete(fact, "from")
-				}
-			}
-		case canonKind == "calls_service":
-			// Normalize to "calls_service"
-			fact["kind"] = "calls_service"
-			if _, ok := fact["to"]; !ok {
-				if v, ok := fact["target"]; ok {
-					fact["to"] = v
-					delete(fact, "target")
-				}
-			}
-		case canonKind == "uses_model":
-			// Normalize to "uses_model"
-			fact["kind"] = "uses_model"
-			if _, ok := fact["to"]; !ok {
-				if v, ok := fact["model"]; ok {
-					fact["to"] = v
-					delete(fact, "model")
-				}
-			}
-		case droppedFactKinds[kind]:
-			// Drop non-standard kinds that don't map to edges
+		if !normalizeFactAliases(fact) {
 			arr[i] = nil
 			continue
 		}
@@ -4095,6 +3953,188 @@ func normalizeFacts(raw string) string {
 		return raw
 	}
 	return string(out)
+}
+
+// normalizeFactAliases is the resolver's alias resolution for one fact: it
+// moves the value from the field names models invent into the field
+// resolveOneFact reads for the kind, and rewrites alias kinds. It reports false
+// for a kind the resolver discards. CleanModelFacts and the merge's factKey use
+// the same step, so all three agree on what a fact is about.
+func normalizeFactAliases(fact map[string]any) bool {
+	kind, _ := fact["kind"].(string)
+
+	// Normalize "to" field — the primary target/path
+	if _, ok := fact["to"]; !ok {
+		for _, alias := range []string{"from", "module", "source", "specifier"} {
+			if v, ok := fact[alias]; ok {
+				// "from" for import means the module path (import X from './path')
+				if s, ok := v.(string); ok && (kind == "import" || kind == "dependency") {
+					fact["to"] = s
+					delete(fact, alias)
+					break
+				}
+			}
+		}
+	}
+
+	// A model or an enum IS its name, so that is where the target lives.
+	// The structural extractor emits {"kind":"model","name":"User"}, which
+	// is the natural shape for a declaration — and Fact has no name field,
+	// so without this the target was empty and every prisma model in the
+	// repo resolved to one nameless node.
+	if kind == "model" || kind == "enum" {
+		if _, ok := fact["to"]; !ok {
+			if v, ok := fact["name"].(string); ok && strings.TrimSpace(v) != "" {
+				fact["to"] = v
+				delete(fact, "name")
+			}
+		}
+	}
+
+	// Normalize "target" field — URL or endpoint path
+	if _, ok := fact["target"]; !ok {
+		for _, alias := range []string{"url", "path", "endpoint"} {
+			if v, ok := fact[alias]; ok {
+				fact["target"] = v
+				delete(fact, alias)
+				break
+			}
+		}
+	}
+
+	// An endpoint's route is its target; a route written in "to" is the
+	// stand-in resolveOneFact falls back to.
+	if kind == "endpoint" {
+		if t, _ := fact["target"].(string); t == "" {
+			if v, ok := fact["to"].(string); ok && v != "" {
+				fact["target"] = v
+				delete(fact, "to")
+			}
+		}
+	}
+
+	// Normalize "to" for produces/consumes — topic/event/queue name
+	if kind == "produces" || kind == "consumes" {
+		if _, ok := fact["to"]; !ok {
+			for _, alias := range []string{"queue", "event_type", "topic", "event", "channel"} {
+				if v, ok := fact[alias]; ok {
+					fact["to"] = v
+					delete(fact, alias)
+					break
+				}
+			}
+		}
+	}
+
+	// Normalize "symbols" field — imported names
+	if _, ok := fact["symbols"]; !ok {
+		for _, alias := range []string{"items", "imported", "names"} {
+			if v, ok := fact[alias]; ok {
+				fact["symbols"] = v
+				delete(fact, alias)
+				break
+			}
+		}
+		// Single imported name in "target" field (haiku puts symbol name there)
+		if kind == "import" {
+			if _, ok := fact["symbols"]; !ok {
+				if t, ok := fact["target"].(string); ok && !strings.HasPrefix(t, "/") && !strings.HasPrefix(t, "http") {
+					fact["symbols"] = []string{t}
+					delete(fact, "target")
+				}
+			}
+		}
+	}
+
+	// Normalize "method" for produces/consumes (haiku puts it in various fields)
+	if kind == "produces" || kind == "consumes" {
+		if _, ok := fact["method"]; !ok {
+			for _, alias := range []string{"handler_method", "handler", "method_name"} {
+				if v, ok := fact[alias]; ok {
+					fact["method"] = v
+					delete(fact, alias)
+					break
+				}
+			}
+		}
+	}
+
+	// Normalize kind aliases
+	canonKind := factKindAliases[kind]
+	switch {
+	case canonKind == "injects" && kind != "depends_on":
+		// Normalize to "injects" — constructor DI
+		fact["kind"] = "injects"
+		if _, ok := fact["to"]; !ok {
+			for _, alias := range []string{"injects", "injected_type", "target", "dependency"} {
+				if v, ok := fact[alias]; ok {
+					fact["to"] = v
+					delete(fact, alias)
+					break
+				}
+			}
+		}
+	case kind == "dependency":
+		// Normalize "dependency" to "import" — agents confuse npm deps with
+		// imports. EXCEPT: a manifest dependency fact (Task 4, SQ-Contract 2)
+		// carries `section` (dependencies/optionalDependencies/peerDependencies/
+		// devDependencies) — only package.json entries set it, per
+		// fact_schema.md's "Manifest dependency" template — and MUST reach
+		// resolveOneFact's own "dependency" case, which is what turns section
+		// into dependency_source and resolves the workspace-owning service
+		// node. Rewriting it to "import" here would silently route every
+		// manifest dependency fact through plain import handling instead,
+		// making the whole feature dead code.
+		if _, hasSection := fact["section"]; !hasSection {
+			fact["kind"] = "import"
+		}
+	case kind == "depends_on":
+		// Normalize "depends_on" to "injects" — agents mean constructor injection
+		fact["kind"] = "injects"
+		if _, ok := fact["to"]; !ok {
+			if v, ok := fact["from"]; ok {
+				// depends_on often has "from" as the source, but we need "to" for the target
+				fact["to"] = v
+				delete(fact, "from")
+			}
+		}
+	case canonKind == "calls_service":
+		// Normalize to "calls_service"
+		fact["kind"] = "calls_service"
+		if _, ok := fact["to"]; !ok {
+			if v, ok := fact["target"]; ok {
+				fact["to"] = v
+				delete(fact, "target")
+			}
+		}
+	case canonKind == "uses_model":
+		// Normalize to "uses_model"
+		fact["kind"] = "uses_model"
+		if _, ok := fact["to"]; !ok {
+			if v, ok := fact["model"]; ok {
+				fact["to"] = v
+				delete(fact, "model")
+			}
+		}
+	case droppedFactKinds[kind]:
+		// Drop non-standard kinds that don't map to edges
+		return false
+	}
+	return true
+}
+
+// factTargetField names the field resolveOneFact reads as the target of a
+// fact of this kind (after normalizeFactAliases), and the other of "to" and
+// "target" when the resolver does not read it for the kind ("" when it reads
+// both: a field usage has its model in "target" and its field in "to").
+func factTargetField(kind string) (field, unread string) {
+	switch kind {
+	case "endpoint", "http_call", "calls_endpoint":
+		return "target", "to"
+	case "field_usage":
+		return "to", ""
+	}
+	return "to", "target"
 }
 
 // factKindAliases maps the alias spellings the resolver accepts to the schema

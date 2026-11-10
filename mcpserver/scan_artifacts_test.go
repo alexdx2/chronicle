@@ -450,6 +450,12 @@ type relEdge struct {
 // the REFERENCES_MODEL edges by "from->to" (lower-cased model names).
 func commitPrismaAnswer(t *testing.T, rawFacts any) (map[string]relEdge, *OutboxCommitResult) {
 	t.Helper()
+	_, edges, res := commitPrismaAnswerGraph(t, rawFacts)
+	return edges, res
+}
+
+func commitPrismaAnswerGraph(t *testing.T, rawFacts any) (*graph.Graph, map[string]relEdge, *OutboxCommitResult) {
+	t.Helper()
 	dir := t.TempDir()
 	setProjectRootForTest(t, dir)
 	g, rev, chronicleDir := outboxFixture(t, dir, map[string]string{"prisma/schema.prisma": relationSchema}, nil)
@@ -495,7 +501,7 @@ func commitPrismaAnswer(t *testing.T, rawFacts any) (map[string]relEdge, *Outbox
 		}
 		out[name(parts[0])+"->"+name(parts[1])] = re
 	}
-	return out, res
+	return g, out, res
 }
 
 func wantParserEdge(t *testing.T, edges map[string]relEdge, key string) {
@@ -563,5 +569,71 @@ func TestCommitScanOutbox_EmptyAnswerIsNoFacts(t *testing.T) {
 	res := commitOneArtifactRaw(t, map[string]any{"foo": 1})
 	if res.Errors != 1 || res.Imported != 0 {
 		t.Errorf("non-empty object: result = %+v", res)
+	}
+}
+
+// A model fact that names two different targets is about neither: it must not
+// take the parser's evidence for one and give it to the other.
+func TestCommitScanOutbox_TwoTargetsIsDropped(t *testing.T) {
+	for _, key := range []string{"target", "Target"} {
+		t.Run(key, func(t *testing.T) {
+			g, _, res := commitPrismaAnswerGraph(t, []any{map[string]any{"kind": "model", key: "User", "name": "Ghost"}})
+			if res.DroppedFacts != 1 {
+				t.Errorf("dropped = %d; want 1", res.DroppedFacts)
+			}
+			nodes, err := g.Store().ListNodes(store.NodeFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var user *store.NodeRow
+			for i, n := range nodes {
+				if strings.HasSuffix(n.NodeKey, ":ghost") {
+					evs, _ := g.Store().ListEvidenceByNode(n.NodeID)
+					for _, ev := range evs {
+						if ev.ExtractorID == "chronicle-ast" {
+							t.Errorf("ghost node %s carries parser evidence", n.NodeKey)
+						}
+					}
+				}
+				if n.NodeKey == "data:model:d:user" {
+					user = &nodes[i]
+				}
+			}
+			if user == nil {
+				t.Fatalf("no user model node among %d nodes", len(nodes))
+			}
+			if user.Confidence < 0.85 {
+				t.Errorf("user confidence = %v; want 0.85", user.Confidence)
+			}
+			ast := false
+			evs, _ := g.Store().ListEvidenceByNode(user.NodeID)
+			for _, ev := range evs {
+				ast = ast || ev.ExtractorID == "chronicle-ast"
+			}
+			if !ast {
+				t.Errorf("user node lost its parser evidence: %+v", evs)
+			}
+		})
+	}
+}
+
+// A relation whose target sits in a field the resolver does not read for the
+// kind is not the parser's relation and must not replace it.
+func TestCommitScanOutbox_RelationTargetInUnreadFieldKeepsTheParserEdge(t *testing.T) {
+	for name, fact := range map[string]map[string]any{
+		"target": {"kind": "model_relation", "from": "Order", "target": "User"},
+		"name":   {"kind": "model_relation", "name": "User"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			edges, _ := commitPrismaAnswer(t, []any{fact})
+			wantParserEdge(t, edges, "order->user")
+		})
+	}
+}
+
+func TestCommitScanOutbox_CandidateDecisionsAloneIsNoFacts(t *testing.T) {
+	res := commitOneArtifactRaw(t, map[string]any{"candidate_decisions": []any{}})
+	if res.Errors != 0 || res.Imported != 1 {
+		t.Errorf("result = %+v", res)
 	}
 }

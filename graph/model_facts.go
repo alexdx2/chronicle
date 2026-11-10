@@ -76,12 +76,47 @@ func decodesAsFact(f map[string]json.RawMessage) bool {
 	return json.Unmarshal([]byte(normalizeFacts(string(b))), &facts) == nil
 }
 
+// settleFactTarget applies the resolver's alias resolution to one fact, so it
+// carries its target in the field the resolver reads for the kind. A fact
+// that also names a different target in the field the resolver does not read
+// is ambiguous and comes back nil; the same value there is removed.
+func settleFactTarget(f map[string]json.RawMessage) map[string]json.RawMessage {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil
+	}
+	var fact map[string]any
+	if json.Unmarshal(b, &fact) != nil || !normalizeFactAliases(fact) {
+		return nil
+	}
+	kind, _ := fact["kind"].(string)
+	if field, unread := factTargetField(kind); unread != "" {
+		if other, _ := fact[unread].(string); other != "" {
+			if target, _ := fact[field].(string); target != "" {
+				if !strings.EqualFold(target, other) {
+					return nil
+				}
+				delete(fact, unread)
+			}
+		}
+	}
+	out := make(map[string]json.RawMessage, len(fact))
+	for k, v := range fact {
+		if out[k], err = json.Marshal(v); err != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 // CleanModelFacts removes "origin" from every fact (only the merge sets it),
 // lower-cases every key Fact reads (the resolver decodes keys in any
 // capitalisation), drops facts whose kind is neither a schema kind nor an
-// alias spelling the resolver maps (flow facts are kept only when allowFlow)
-// and facts with a field of a JSON type Fact cannot decode, and fails with
-// ErrTooManyFacts above MaxModelFactsPerFile. dropped counts removed facts.
+// alias spelling the resolver maps (flow facts are kept only when allowFlow),
+// facts with a field of a JSON type Fact cannot decode and facts that name
+// two different targets, settles every kept fact's target with the resolver's
+// alias resolution (an alias kind becomes the kind it stands for), and fails
+// with ErrTooManyFacts above MaxModelFactsPerFile. dropped counts removed facts.
 // Empty input stays empty; an empty object and null are no facts ("[]");
 // other input that cannot be read as facts is ErrNotFacts.
 func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped int, err error) {
@@ -160,6 +195,10 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 		}
 		f["kind"], _ = json.Marshal(kind)
 		if !decodesAsFact(f) {
+			dropped++
+			continue
+		}
+		if f = settleFactTarget(f); f == nil {
 			dropped++
 			continue
 		}
