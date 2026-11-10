@@ -38,10 +38,36 @@ const (
 	Deleted FileState = "deleted"
 )
 
-// FileFreshness is one file's freshness verdict.
+// ModelState is what a snapshot says about the model layer (the
+// chronicle-scan extractor) of one file, apart from the structural pass.
+type ModelState string
+
+const (
+	// ModelNone: the file has no chronicle-scan entry at all (or is not in
+	// the snapshot); there is nothing to judge.
+	ModelNone ModelState = ""
+	// ModelCurrent: the chronicle-scan entry recorded the file's current blob.
+	ModelCurrent ModelState = "current"
+	// ModelStale: the chronicle-scan entry recorded a different blob — the
+	// structural pass saw the new content, the model did not re-read it.
+	ModelStale ModelState = "stale"
+	// ModelUnknown: the entry carries no blob (a snapshot that predates
+	// per-extractor blobs). Neither fresh nor stale.
+	ModelUnknown ModelState = "unknown"
+)
+
+// ModelExtractorID is the extractor whose coverage means "a model read this file".
+const ModelExtractorID = "chronicle-scan"
+
+// ModelUnknownNote is the report wording for ModelUnknown.
+const ModelUnknownNote = "model coverage unknown (snapshot predates per-extractor blobs)"
+
+// FileFreshness is one file's freshness verdict. State is judged from the
+// file-level blob; Model is the separate verdict for the model layer.
 type FileFreshness struct {
 	Path  string
 	State FileState
+	Model ModelState
 }
 
 // Freshness is ComputeFreshness's report: which graph version it compared
@@ -161,7 +187,15 @@ func ComputeFreshness(repoRoot string, snap *Snapshot, graphVer GraphVersion, ma
 		if err != nil {
 			return Freshness{}, fmt.Errorf("snapshot: ComputeFreshness: %s: %w", path, err)
 		}
-		files = append(files, FileFreshness{Path: path, State: state})
+		model := ModelNone
+		if state != Unscanned {
+			blob, err := blobOf(path)
+			if err != nil {
+				return Freshness{}, fmt.Errorf("snapshot: ComputeFreshness: %s: blob: %w", path, err)
+			}
+			model = modelState(byPath[path], blob)
+		}
+		files = append(files, FileFreshness{Path: path, State: state, Model: model})
 	}
 
 	// Deleted: independent of scan scope entirely — a Coverage path outside
@@ -286,6 +320,31 @@ func freshnessState(path string, matches []Coverage, all []Coverage, blobOf func
 		}
 	}
 	return Fresh, nil
+}
+
+// modelState judges the chronicle-scan entries of a file against its current
+// blob. Covered by the model only when an entry's blob equals the file's blob;
+// an entry with no blob is unknown (never a match, never a mismatch).
+func modelState(matches []Coverage, blob string) ModelState {
+	state := ModelNone
+	for _, c := range matches {
+		for _, e := range c.Extractors {
+			if e.ID != ModelExtractorID {
+				continue
+			}
+			switch {
+			case e.Blob == blob && blob != "":
+				return ModelCurrent
+			case e.Blob == "":
+				if state != ModelStale {
+					state = ModelUnknown
+				}
+			default:
+				state = ModelStale
+			}
+		}
+	}
+	return state
 }
 
 // extractorVersionNewer reports whether candidate is a newer extractor

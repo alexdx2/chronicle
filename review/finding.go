@@ -50,8 +50,14 @@ const (
 	ReasonNewSubscriptionNoPublisher = "new_subscription_no_publisher"
 	ReasonHeadStaleFile              = "head_stale_file"
 	ReasonBaseStaleFile              = "base_stale_file"
-	ReasonHeadMissingGraph           = "head_missing_graph"
-	ReasonBaseMissingGraph           = "base_missing_graph"
+	// ReasonModelNotReread: the structural pass saw this blob, the model
+	// layer's last read was of another one.
+	ReasonModelNotReread = "model_not_reread"
+	// ReasonModelCoverageUnknown: the snapshot predates per-extractor blobs,
+	// so whether the model read this blob cannot be told.
+	ReasonModelCoverageUnknown = "model_coverage_unknown"
+	ReasonHeadMissingGraph     = "head_missing_graph"
+	ReasonBaseMissingGraph     = "base_missing_graph"
 	// ReasonLearnedOutsideDiff marks a top-level Informational finding: a
 	// fact whose evidence files are all outside the diff.
 	ReasonLearnedOutsideDiff = "learned_outside_diff"

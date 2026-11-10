@@ -442,3 +442,54 @@ func TestComputeFreshness_NoCommitAnchor(t *testing.T) {
 		t.Fatalf("Files = %+v, want exactly one Stale file.ts (per-file state still computes normally)", fr.Files)
 	}
 }
+
+func modelFreshnessFixture(t *testing.T, scanBlob func(cur string) string) (Freshness, string) {
+	t.Helper()
+	dir := initGitRepoT(t)
+	writeFileT(t, dir, "a.ts", "v1")
+	commitAllT(t, dir, "content")
+	cur := captureGitT(t, dir, "rev-parse", "HEAD:a.ts")
+	snap := &Snapshot{
+		Header: Header{Kind: "header", Format: Format, Version: Version, Seq: 1, FactSchema: FactSchema, Domains: []string{"d"}},
+		Coverage: []Coverage{{Kind: "coverage", Path: "a.ts", Blob: cur, Extractors: []ExtractorRun{
+			{ID: "chronicle-scan", Version: "fact-schema@1", Status: "extracted", Blob: scanBlob(cur)},
+			{ID: "chronicle-structural", Version: "fact-schema@1", Status: "extracted", Blob: cur},
+		}}},
+	}
+	writeFileT(t, dir, ".depbot/graph.jsonl", encodeSnapshotT(t, snap))
+	rev := commitAllT(t, dir, "graph")
+	gv, err := ResolveVersion(dir, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr, err := ComputeFreshness(dir, snap, gv, singleDomainManifest("d", "*.ts"), rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fr, cur
+}
+
+func TestFreshness_ModelDidNotRereadIsNotFresh(t *testing.T) {
+	fr, _ := modelFreshnessFixture(t, func(string) string { return "oldblob" })
+	if len(fr.Files) != 1 || fr.Files[0].Model != ModelStale {
+		t.Fatalf("files = %+v, want model layer stale", fr.Files)
+	}
+}
+
+func TestFreshness_ModelReadCurrentBlobIsCurrent(t *testing.T) {
+	fr, _ := modelFreshnessFixture(t, func(cur string) string { return cur })
+	if fr.Files[0].Model != ModelCurrent {
+		t.Fatalf("files = %+v, want model layer current", fr.Files)
+	}
+}
+
+func TestFreshness_OldSnapshotWithoutExtractorBlobIsUnknown(t *testing.T) {
+	fr, _ := modelFreshnessFixture(t, func(string) string { return "" })
+	f := fr.Files[0]
+	if f.Model != ModelUnknown {
+		t.Fatalf("files = %+v, want model coverage unknown", fr.Files)
+	}
+	if f.State != Fresh {
+		t.Fatalf("state = %s: unknown model coverage must not turn the file stale", f.State)
+	}
+}

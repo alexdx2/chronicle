@@ -310,7 +310,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 			// never reused by another revision).
 			blob, _ = gitutil.FileBlobSHA(graph.ProjectRoot(), ext.FilePath)
 		}
-		_, written, err := g.Store().SaveExtractionAt(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
+		extID, written, err := g.Store().SaveExtractionAt(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
 		if err != nil {
 			errors++
 			if len(errMsgs) < 3 {
@@ -320,6 +320,16 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		}
 		if written {
 			rowsWritten++
+			// Who asserted these facts: the resolver stamps it on the evidence.
+			if ext.Model != "" {
+				if err := g.Store().UpdateExtractionMetadata(extID, map[string]any{"model": ext.Model}); err != nil {
+					errors++
+					if len(errMsgs) < 3 {
+						errMsgs = append(errMsgs, ext.FilePath+": "+err.Error())
+					}
+					continue
+				}
+			}
 		} else {
 			deduped++
 		}

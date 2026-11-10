@@ -57,6 +57,11 @@ type Graph struct {
 	// path-or-package decisions (resolveClassNameTarget) which language the
 	// name was written in.
 	currentFilePath string
+	// currentModel is the "<backend>:<model>" that wrote the facts of the file
+	// being resolved; stampModel writes it into chronicle-scan evidence.
+	currentModel string
+	// fileModels maps a file of the open resolve to the model that read it.
+	fileModels map[string]string
 
 	// pendingExtEndpoints accumulates endpoint references from http_call facts
 	// whose host stayed unresolved (external_system placeholder) during
@@ -359,7 +364,7 @@ func (g *Graph) AddNodeEvidence(nodeKey string, input validate.EvidenceInput) (i
 		AssertionVersion:    input.AssertionVersion,
 		VerificationStatus:  verificationStatus,
 		VerificationReason:  verificationReason,
-		Metadata:            metadata,
+		Metadata:            g.stampModel(input.ExtractorID, metadata),
 		BlobSHA:             g.blobForEvidenceFile(input.FilePath),
 	}
 	id, err := g.store.AddEvidence(row)
@@ -435,7 +440,7 @@ func (g *Graph) AddEdgeEvidence(edgeKey string, input validate.EvidenceInput) (i
 		AssertionVersion:    input.AssertionVersion,
 		VerificationStatus:  verificationStatus,
 		VerificationReason:  verificationReason,
-		Metadata:            metadata,
+		Metadata:            g.stampModel(input.ExtractorID, metadata),
 		BlobSHA:             g.blobForEvidenceFile(input.FilePath),
 	}
 	id, err := g.store.AddEvidence(row)

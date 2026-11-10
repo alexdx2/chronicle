@@ -38,7 +38,7 @@ type extractCLIOptions struct {
 }
 
 // runExtract is chronicle extract's testable core. It returns the process exit
-// code: 0 ok, 1 error, 2 no graph/plan input, 3 no API key (llm.ErrNoKey). A
+// code: 0 ok, 1 error, 2 no graph/plan input, 3 no API key (llm.ErrNoKey), 4 some files failed. A
 // non-nil error accompanies codes 1 and 2 and is for stderr.
 func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chronicleDir string, opts extractCLIOptions, env func(string) string) (int, error) {
 	if g == nil {
@@ -169,6 +169,9 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 	if runErr != nil {
 		return 1, fmt.Errorf("chronicle extract: %w", runErr)
 	}
+	if res != nil && res.Failed > 0 {
+		return 4, nil // the summary line already says how many
+	}
 	return 0, nil
 }
 
@@ -187,7 +190,8 @@ func newExtractCmd() *cobra.Command {
 files plus graph neighbours), then re-extracts them through the scan pipeline.
 
 Exit code 0: ok (also for --plan). 1: error. 2: no graph or plan input.
-3: no API key for the model (prints {"error":...,"skipped":true}).`,
+3: no API key for the model (prints {"error":...,"skipped":true}).
+4: the run finished but at least one file failed extraction.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true

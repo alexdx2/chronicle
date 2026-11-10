@@ -79,11 +79,15 @@ func newTruthExtractCmd() *cobra.Command {
 
 func newTruthCompareCmd() *cobra.Command {
 	var root, sha, graphPath, reportPath string
-	var jsonOut bool
+	var jsonOut, strict bool
 	cmd := &cobra.Command{
 		Use:   "compare",
 		Short: "Compare the extracted reference against a graph snapshot",
-		Args:  cobra.NoArgs,
+		Long: `Compare the extracted reference against a graph snapshot.
+
+Exit code 0: compared (also when facts are missing, unless --strict).
+5: --strict and at least one class has missing facts.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if graphPath == "" {
 				return fmt.Errorf("--graph is required")
@@ -117,9 +121,16 @@ func newTruthCompareCmd() *cobra.Command {
 
 			v := compare.Compare(rep, snap)
 			if jsonOut {
-				return writeIndentedJSON(cmd.OutOrStdout(), v)
+				if err := writeIndentedJSON(cmd.OutOrStdout(), v); err != nil {
+					return err
+				}
+			} else {
+				printVerdict(cmd.OutOrStdout(), v)
 			}
-			printVerdict(cmd.OutOrStdout(), v)
+			if strict && verdictHasMissing(v) {
+				cmd.SilenceUsage = true
+				truthExit(5)
+			}
 			return nil
 		},
 	}
@@ -128,7 +139,20 @@ func newTruthCompareCmd() *cobra.Command {
 	cmd.Flags().StringVar(&root, "root", "", "Directory to read (default: --project or cwd)")
 	cmd.Flags().StringVar(&sha, "sha", "", "Read this git revision instead of the working tree (files marked export-ignore in .gitattributes are not read)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit the verdict as JSON")
+	cmd.Flags().BoolVar(&strict, "strict", false, "Exit 5 when any class has missing facts")
 	return cmd
+}
+
+// truthExit is os.Exit; tests replace it.
+var truthExit = os.Exit
+
+func verdictHasMissing(v *truth.Verdict) bool {
+	for _, c := range v.Classes {
+		if c.Missing > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // truthExtract runs the extractor over a directory or a git revision.

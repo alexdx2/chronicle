@@ -599,3 +599,51 @@ func TestFromStore_DropsDanglingEdgesAndWarns(t *testing.T) {
 		}
 	}
 }
+
+func TestExport_ScanCoverageKeepsItsOwnBlob(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer s.Close()
+	for _, r := range []store.CoverageRow{
+		{DomainKey: "a", FilePath: "src/b.ts", ExtractorID: "chronicle-scan", ExtractorVersion: "v1", Status: "extracted", BlobSHA: "blob1", ObservedAt: "2026-10-01T00:00:00Z"},
+		{DomainKey: "a", FilePath: "src/b.ts", ExtractorID: "chronicle-structural", ExtractorVersion: "v1", Status: "extracted", BlobSHA: "blob2", ObservedAt: "2026-10-09T00:00:00Z"},
+	} {
+		if err := s.UpsertCoverage(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := FromStore(s, ExportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Coverage) != 1 {
+		t.Fatalf("coverage = %+v", snap.Coverage)
+	}
+	c := snap.Coverage[0]
+	if c.Blob != "blob2" {
+		t.Fatalf("file blob = %q, want blob2", c.Blob)
+	}
+	got := map[string]string{}
+	for _, e := range c.Extractors {
+		got[e.ID] = e.Blob
+	}
+	if got["chronicle-scan"] != "blob1" || got["chronicle-structural"] != "blob2" {
+		t.Fatalf("extractor blobs = %v", got)
+	}
+}
+
+// A snapshot without per-extractor blobs keeps its content id: the optional
+// field is omitted when empty, so re-encoding is byte-identical.
+func TestContentID_NoExtractorBlobsUnchangedEncoding(t *testing.T) {
+	snap := &Snapshot{
+		Header: Header{Kind: "header", Format: Format, Version: Version, Seq: 1, FactSchema: FactSchema, Domains: []string{"d"}},
+		Coverage: []Coverage{{Kind: "coverage", Path: "a.ts", Blob: "b1",
+			Extractors: []ExtractorRun{{ID: "chronicle-scan", Version: "v1", Status: "ok"}}}},
+	}
+	enc := encodeSnapshotT(t, snap)
+	if strings.Contains(enc, `"status":"ok","blob"`) {
+		t.Fatalf("empty extractor blob must not be encoded: %s", enc)
+	}
+}

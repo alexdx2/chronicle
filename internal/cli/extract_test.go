@@ -124,3 +124,19 @@ func TestExtractCmd_UsageWriteFailureKeepsSummary(t *testing.T) {
 		t.Fatalf("the summary must be printed before the usage write: %q", buf.String())
 	}
 }
+
+func TestExtract_FailedFilesExitFour(t *testing.T) {
+	e := newExtractEnv(t)
+	var buf bytes.Buffer
+	// An empty fixture directory: the fake backend has no answer for the file.
+	code, err := runExtract(context.Background(), &buf, e.g, e.root, e.dir, extractCLIOptions{
+		Base: "HEAD~1", Head: "HEAD", MaxFiles: 1, Concurrency: 1,
+		Model: "fake:" + t.TempDir(),
+	}, noEnv)
+	if code != 4 {
+		t.Fatalf("code=%d err=%v, want 4\n%s", code, err, buf.String())
+	}
+	if !strings.Contains(buf.String(), "1 failed") {
+		t.Fatalf("summary = %q", buf.String())
+	}
+}

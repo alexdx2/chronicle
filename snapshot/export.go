@@ -331,7 +331,8 @@ func formatRange(e store.EvidenceRow) string {
 // The same (path, extractor) can have a row per domain — a restored snapshot
 // writes under one domain and a later run under the file's real one. The
 // newest observation wins (ties: the row that has a blob), and the path emits
-// one ExtractorRun per extractor. Path Blob is the blob of the best row
+// one ExtractorRun per extractor, carrying the blob that extractor recorded
+// (the model layer's blob may differ from the file's). Path Blob is the blob of the best row
 // across extractors by the same rule.
 func groupCoverage(rows []store.CoverageRow) []Coverage {
 	better := func(a, b store.CoverageRow) bool { // is a better than b?
@@ -360,7 +361,7 @@ func groupCoverage(rows []store.CoverageRow) []Coverage {
 				}
 			}
 			cov.Extractors = append(cov.Extractors, ExtractorRun{
-				ID: pick.ExtractorID, Version: pick.ExtractorVersion, Status: pick.Status,
+				ID: pick.ExtractorID, Version: pick.ExtractorVersion, Status: pick.Status, Blob: pick.BlobSHA,
 			})
 			if best == nil || better(*pick, *best) {
 				best = pick

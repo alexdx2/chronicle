@@ -188,3 +188,36 @@ func TestPctRoundsDown(t *testing.T) {
 		}
 	}
 }
+
+func TestTruthCompare_StrictExitsFiveOnMissing(t *testing.T) {
+	dir := writeCats(t)
+	// The graph covers the file but holds no endpoint: the reference fact is missing.
+	s := &snapshot.Snapshot{
+		Header:   snapshot.Header{Kind: "header", Format: snapshot.Format, Version: snapshot.Version, FactSchema: snapshot.FactSchema, Domains: []string{"d"}},
+		Coverage: []snapshot.Coverage{{Kind: "coverage", Path: "src/cats.controller.ts"}},
+	}
+	var buf bytes.Buffer
+	if err := snapshot.Encode(&buf, s); err != nil {
+		t.Fatal(err)
+	}
+	gp := filepath.Join(dir, ".depbot", "graph.jsonl")
+	if err := os.MkdirAll(filepath.Dir(gp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gp, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var codes []int
+	old := truthExit
+	truthExit = func(c int) { codes = append(codes, c) }
+	defer func() { truthExit = old }()
+
+	runTruth(t, "compare", "--root", dir, "--graph", gp, "--json")
+	if len(codes) != 0 {
+		t.Fatalf("without --strict must exit 0, got %v", codes)
+	}
+	runTruth(t, "compare", "--root", dir, "--graph", gp, "--json", "--strict")
+	if len(codes) != 1 || codes[0] != 5 {
+		t.Fatalf("--strict with missing facts: exit codes %v, want [5]", codes)
+	}
+}

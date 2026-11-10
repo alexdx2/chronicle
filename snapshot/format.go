@@ -136,6 +136,10 @@ type ExtractorRun struct {
 	ID      string `json:"id,omitempty"`
 	Version string `json:"version,omitempty"`
 	Status  string `json:"status,omitempty"`
+	// Blob is the file blob THIS extractor recorded. Optional: a snapshot
+	// written before the field existed has none, and an extractor with no
+	// recorded blob omits it, so the encoding of such a file is unchanged.
+	Blob string `json:"blob,omitempty"`
 }
 
 // Coverage records that at least one extractor looked at Path, whether or

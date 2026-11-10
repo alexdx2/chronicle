@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/snapshot"
 )
@@ -399,5 +400,18 @@ func TestReview_E2E_Fixture(t *testing.T) {
 	}
 	if len(result.Warnings) != 0 {
 		t.Errorf("Warnings = %+v, want empty (both sides have a real graph)", result.Warnings)
+	}
+}
+
+func TestUnknownFindings_ModelLayer(t *testing.T) {
+	changed := []gitdiff.ChangedFile{{Path: "a.ts"}, {Path: "b.ts"}, {Path: "c.ts"}}
+	head := snapshot.Freshness{Files: []snapshot.FileFreshness{
+		{Path: "a.ts", State: snapshot.Fresh, Model: snapshot.ModelStale},
+		{Path: "b.ts", State: snapshot.Fresh, Model: snapshot.ModelUnknown},
+		{Path: "c.ts", State: snapshot.Fresh, Model: snapshot.ModelCurrent},
+	}}
+	got := unknownFindings(changed, snapshot.Freshness{}, head)
+	if len(got) != 2 || got[0].Reason != ReasonModelNotReread || got[1].Reason != ReasonModelCoverageUnknown {
+		t.Fatalf("findings = %+v", got)
 	}
 }

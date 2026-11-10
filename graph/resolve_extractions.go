@@ -549,6 +549,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 
 	// Collect all facts across all files
 	var allFiles []fileFacts
+	g.fileModels = map[string]string{}
+	defer func() { g.fileModels, g.currentModel = nil, "" }()
 
 	for _, ext := range extractions {
 		normalized := normalizeFacts(ext.FactsJSON)
@@ -561,6 +563,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 				Reason:   "invalid facts JSON: " + err.Error(),
 			})
 			continue
+		}
+		if m := extractionModel(ext.Metadata); m != "" {
+			g.fileModels[ext.FilePath] = m
 		}
 		allFiles = append(allFiles, fileFacts{extractionID: ext.ExtractionID, filePath: ext.FilePath, fromType: ext.FromType, facts: facts})
 	}
@@ -875,8 +880,43 @@ func (g *Graph) collectKnownEntities(allFiles []fileFacts) map[string]bool {
 	return entities
 }
 
+// extractionModel reads the model name a scan_extractions row's metadata carries.
+func extractionModel(metadata string) string {
+	if metadata == "" || metadata == "{}" {
+		return ""
+	}
+	var m struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal([]byte(metadata), &m)
+	return m.Model
+}
+
+// stampModel adds the model that asserted the open file's facts to the
+// metadata of a model-extractor evidence row. Other extractors (parser,
+// structural, derived passes) never carry one.
+func (g *Graph) stampModel(extractorID, metadata string) string {
+	if g.currentModel == "" || extractorID != "chronicle-scan" {
+		return metadata
+	}
+	m := map[string]any{}
+	if metadata != "" {
+		_ = json.Unmarshal([]byte(metadata), &m)
+	}
+	if _, ok := m["model"]; ok {
+		return metadata
+	}
+	m["model"] = g.currentModel
+	buf, err := json.Marshal(m)
+	if err != nil {
+		return metadata
+	}
+	return string(buf)
+}
+
 func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath string, fact Fact, _ map[string]bool, includeDevDeps bool) (createdCounts, *UnresolvedRef, error) {
 	var counts createdCounts
+	g.currentModel = g.fileModels[filePath]
 	// Evidence extractor identity follows the fact's provenance: AST-derived or
 	// AST-corroborated facts emit "chronicle-ast", pure-LLM facts "chronicle-scan".
 	extractorID := factExtractorID(fact)
@@ -3204,6 +3244,7 @@ func (g *Graph) addCreationEvidence(nodeKey string, revisionID int64, name, file
 	assertion, _ := json.Marshal(map[string]string{"kind": assertionKind, "name": name})
 	extractorVersion, metadata := "1.0", "{}"
 	sourceKind, extractorID, extractorVersion, metadata = g.detStampEvidence(sourceKind, extractorID, extractorVersion, metadata)
+	metadata = g.stampModel(extractorID, metadata)
 	evID, err := g.store.AddEvidence(store.EvidenceRow{
 		TargetKind:          "node",
 		NodeID:              id,
@@ -3254,6 +3295,7 @@ func (g *Graph) addEdgeCreationEvidence(edgeKey string, revisionID int64, filePa
 	}
 	extractorVersion, metadata := "1.0", "{}"
 	sourceKind, extractorID, extractorVersion, metadata = g.detStampEvidence(sourceKind, extractorID, extractorVersion, metadata)
+	metadata = g.stampModel(extractorID, metadata)
 	evID, err := g.store.AddEvidence(store.EvidenceRow{
 		TargetKind:          "edge",
 		EdgeID:              edge.EdgeID,

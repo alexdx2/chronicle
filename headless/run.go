@@ -628,6 +628,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		if blob, berr := gitutil.BlobSHA(in.RepoRoot, content); berr == nil {
 			art["blob_sha"] = blob
 		}
+		art["model"] = in.Backend.Name() + ":" + in.Backend.Model()
 		var cands []deterministic.Candidate
 		if item.DeterministicCandidatesPath != "" {
 			if data, err := os.ReadFile(item.DeterministicCandidatesPath); err == nil {

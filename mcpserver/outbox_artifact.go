@@ -23,6 +23,9 @@ type outboxArtifact struct {
 	// headless runner writes it from the bytes it sent to the model; an agent
 	// artifact has none and gets the blob of the file on disk at commit time.
 	BlobSHA string `json:"blob_sha"`
+	// Model is "<backend>:<model>" of the reader that wrote the facts. The
+	// headless runner fills it; an MCP agent artifact leaves it empty.
+	Model string `json:"model,omitempty"`
 }
 
 func parseOutboxArtifact(data []byte) (outboxArtifact, error) {

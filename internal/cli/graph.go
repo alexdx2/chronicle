@@ -268,17 +268,26 @@ func runGraphStatusWith(repoRoot string, man *manifest.Manifest, rev string, wor
 	return fr, warnings, err
 }
 
-// printFreshnessText prints one line per non-fresh file: "<path>: <state>".
+// printFreshnessText prints one line per file that is not fully fresh:
+// "<path>: <state>", with the model layer named when it is what is behind.
 func printFreshnessText(f snapshot.Freshness) {
-	nonFresh := 0
+	notFresh := 0
 	for _, ff := range f.Files {
-		if ff.State == snapshot.Fresh {
+		line := ""
+		switch {
+		case ff.State != snapshot.Fresh:
+			line = fmt.Sprintf("%s: %s", ff.Path, ff.State)
+		case ff.Model == snapshot.ModelStale:
+			line = fmt.Sprintf("%s: fresh, but model did not re-read this blob", ff.Path)
+		case ff.Model == snapshot.ModelUnknown:
+			line = fmt.Sprintf("%s: fresh, %s", ff.Path, snapshot.ModelUnknownNote)
+		default:
 			continue
 		}
-		nonFresh++
-		fmt.Printf("%s: %s\n", ff.Path, ff.State)
+		notFresh++
+		fmt.Println(line)
 	}
-	if nonFresh == 0 {
+	if notFresh == 0 {
 		fmt.Println("graph is fresh: no stale, unscanned, version-stale or deleted files")
 	}
 }

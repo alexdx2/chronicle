@@ -300,6 +300,12 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 	for _, w := range head.Warnings {
 		result.Warnings = append(result.Warnings, "head graph: "+w)
 	}
+	for _, f := range findings {
+		if f.Reason == ReasonModelCoverageUnknown {
+			result.Warnings = append(result.Warnings, snapshot.ModelUnknownNote)
+			break
+		}
+	}
 	result.Verdict = verdictFrom(findings)
 	return result, nil
 }
@@ -339,6 +345,29 @@ func freshnessIndex(fr snapshot.Freshness) map[string]snapshot.FileState {
 	return idx
 }
 
+func modelIndex(fr snapshot.Freshness) map[string]snapshot.ModelState {
+	idx := make(map[string]snapshot.ModelState, len(fr.Files))
+	for _, f := range fr.Files {
+		idx[f.Path] = f.Model
+	}
+	return idx
+}
+
+// modelFinding is the Unknown finding for a file whose structural coverage is
+// fresh but whose model layer is not provably current; nil when there is none.
+func modelFinding(file string, st snapshot.FileState, m snapshot.ModelState) *ReviewFinding {
+	if untrustedFreshness(st) {
+		return nil // already reported as stale/unscanned
+	}
+	switch m {
+	case snapshot.ModelStale:
+		return &ReviewFinding{Severity: SeverityUnknown, File: file, Reason: ReasonModelNotReread}
+	case snapshot.ModelUnknown:
+		return &ReviewFinding{Severity: SeverityUnknown, File: file, Reason: ReasonModelCoverageUnknown}
+	}
+	return nil
+}
+
 // unknownFindings builds the Severity Unknown findings for changedFiles per
 // Review's own doc comment: a head-side check by the file's current path,
 // and an independent base-side check by its base-side path (OldPath for a
@@ -347,10 +376,16 @@ func unknownFindings(changedFiles []gitdiff.ChangedFile, baseFreshness, headFres
 	headIdx := freshnessIndex(headFreshness)
 	baseIdx := freshnessIndex(baseFreshness)
 
+	headModel := modelIndex(headFreshness)
+
 	var out []ReviewFinding
 	for _, cf := range changedFiles {
 		if st, ok := headIdx[cf.Path]; ok && untrustedFreshness(st) {
 			out = append(out, ReviewFinding{Severity: SeverityUnknown, File: cf.Path, Reason: ReasonHeadStaleFile})
+		} else if ok {
+			if f := modelFinding(cf.Path, st, headModel[cf.Path]); f != nil {
+				out = append(out, *f)
+			}
 		}
 		basePath := cf.Path
 		if cf.OldPath != "" {

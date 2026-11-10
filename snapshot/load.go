@@ -440,13 +440,17 @@ func loadAliasesTermsCoverage(st *store.Store, s *Snapshot, nodeIDs map[string]i
 			domain = d
 		}
 		for _, ext := range c.Extractors {
+			blob := c.Blob
+			if ext.Blob != "" {
+				blob = ext.Blob
+			}
 			if err := st.UpsertCoverage(store.CoverageRow{
 				DomainKey:        domain,
 				FilePath:         c.Path,
 				ExtractorID:      ext.ID,
 				ExtractorVersion: ext.Version,
 				Status:           ext.Status,
-				BlobSHA:          c.Blob,
+				BlobSHA:          blob,
 			}); err != nil {
 				return fmt.Errorf("coverage %q/%q: %w", c.Path, ext.ID, err)
 			}

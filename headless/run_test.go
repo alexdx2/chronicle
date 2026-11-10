@@ -2,6 +2,7 @@ package headless
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -970,5 +971,54 @@ func TestRun_HeaderCutIsRecorded(t *testing.T) {
 	}
 	if f := res.Files[0]; f.Parts < 2 || !f.HeaderCut {
 		t.Fatalf("tight window: %+v; want HeaderCut", f)
+	}
+}
+
+func TestRun_EvidenceCarriesModel(t *testing.T) {
+	e := newRunEnv(t)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a")}}
+	write(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	commitAll(t, e.root, "ctrl")
+	e.newHead(t)
+	if _, err := Run(context.Background(), e.input(b, "src/ctrl.ts")); err != nil {
+		t.Fatal(err)
+	}
+	var evs []store.EvidenceRow
+	nodes, err := e.g.Store().ListNodes(store.NodeFilter{Domain: "d"})
+	if err != nil || len(nodes) == 0 {
+		t.Fatalf("nodes = %v, err %v", nodes, err)
+	}
+	for _, n := range nodes {
+		rows, err := e.g.Store().ListEvidenceByNode(n.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs = append(evs, rows...)
+	}
+	edges, err := e.g.Store().ListEdges(store.EdgeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ed := range edges {
+		rows, err := e.g.Store().ListEvidenceByEdge(ed.EdgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs = append(evs, rows...)
+	}
+	scan := 0
+	for _, ev := range evs {
+		if ev.ExtractorID != "chronicle-scan" {
+			continue
+		}
+		scan++
+		var md map[string]any
+		_ = json.Unmarshal([]byte(ev.Metadata), &md)
+		if md["model"] != "fake:fake" {
+			t.Errorf("chronicle-scan evidence metadata = %s, want model fake:fake", ev.Metadata)
+		}
+	}
+	if scan == 0 {
+		t.Fatal("no chronicle-scan evidence found on the endpoint nodes")
 	}
 }
