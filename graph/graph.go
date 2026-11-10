@@ -69,6 +69,11 @@ type Graph struct {
 	// multiple calls from one file. Materialized as status="external" endpoint
 	// nodes in the post-pass if the target is still external after merging.
 	pendingExtEndpoints []pendingExtEndpoint
+	// ownServices is the domain's active service nodes by flattened name for
+	// the resolve in progress (nil = not loaded; a nil entry = two services
+	// share the name). See ownServiceByName.
+	ownServices       map[string]*store.NodeRow
+	ownServicesDomain string
 
 	// touchedEndpoints holds the keys of endpoint nodes the current resolve
 	// batch created, referenced or linked; reconcileEndpointLocality settles

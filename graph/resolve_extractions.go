@@ -545,7 +545,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.evidenceErr = nil
 	g.ensuredNodeIDs = map[int64]bool{}
 	g.infraNodes, g.infraLoaded = nil, false
-	defer func() { g.ensuredNodeIDs = nil; g.infraNodes, g.infraLoaded = nil, false }()
+	g.ownServices = nil
+	defer func() { g.ensuredNodeIDs = nil; g.infraNodes, g.infraLoaded = nil, false; g.ownServices = nil }()
 
 	// Collect all facts across all files
 	var allFiles []fileFacts
@@ -2735,6 +2736,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 		svcName := normalizePackageName(fact.To)
 		nodeKey := canonicalNodeKey("service:service:" + domainKey + ":" + svcName)
+		g.ownServices = nil // whatever this declares, the table is read again
 
 		// A deploy manifest (fly.toml, docker-compose, Dockerfile, k8s) says
 		// where a service RUNS, not that one exists: three fly.*.toml beside
@@ -2985,6 +2987,9 @@ func (g *Graph) findNodeByNameInDomain(domainKey, name string) *store.NodeRow {
 // merges by updating the old node's key to the new path-based key.
 func (g *Graph) ensureNodeID(domainKey string, revisionID int64, nodeKey, name, filePath string) int64 {
 	id := g.ensureNodeIDInner(domainKey, revisionID, nodeKey, name, filePath)
+	if strings.HasPrefix(nodeKey, "service:service:") {
+		g.ownServices = nil // a service was declared or came back
+	}
 	if id != 0 && g.ensuredNodeIDs != nil {
 		g.ensuredNodeIDs[id] = true
 	}
@@ -3424,22 +3429,33 @@ func classifyProviderRole(name string) string {
 // ownServiceByName returns the active service node of domainKey whose name is
 // name up to separators (tom-api == tom_api), or nil. It is the rule
 // mergeExternalSystemsIntoServices applies after the fact, asked while a call
-// is being resolved.
+// is being resolved. Two services that fold to the same name are no answer:
+// which of them the host means is not decided here.
+//
+// The domain's services are read once per resolve; a service the resolve
+// itself declares or revives drops the table (see ensureNodeID).
 func (g *Graph) ownServiceByName(domainKey, name string) *store.NodeRow {
 	want := flattenName(name)
 	if want == "" {
 		return nil
 	}
-	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service", Status: "active"})
-	if err != nil {
-		return nil
-	}
-	for i := range nodes {
-		if flattenName(nodes[i].Name) == want {
-			return &nodes[i]
+	if g.ownServices == nil || g.ownServicesDomain != domainKey {
+		nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service", Status: "active"})
+		if err != nil {
+			return nil
 		}
+		table := make(map[string]*store.NodeRow, len(nodes))
+		for i := range nodes {
+			k := flattenName(nodes[i].Name)
+			if _, dup := table[k]; dup {
+				table[k] = nil // ambiguous
+				continue
+			}
+			table[k] = &nodes[i]
+		}
+		g.ownServices, g.ownServicesDomain = table, domainKey
 	}
-	return nil
+	return g.ownServices[want]
 }
 
 // mergeExternalSystemsIntoServices moves the edges of an external_system node
