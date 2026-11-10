@@ -712,16 +712,8 @@ func TestUpdatePaths_FileTypeStatedOutsideTheRegistry(t *testing.T) {
 			if !after.nodes[clientKey] || !after.edges[injects] {
 				t.Errorf("after the update the graph lacks %s or %s", clientKey, injects)
 			}
-			// Known gap, not asserted: on path U the re-read of a .cs file retires
-			// the service -> file CONTAINS edge the project file gave it (it does
-			// so for an unchanged answer too), so only those may be lost here.
-			for _, k := range el {
-				if !strings.HasPrefix(k, "service:service:tom-and-jerry:sales-api->code:") || !strings.HasSuffix(k, ":CONTAINS") {
-					t.Errorf("the update retired edge %s", k)
-				}
-			}
-			if len(ng) != 0 || len(nl) != 0 || len(eg) != 0 {
-				t.Errorf("the update changed the graph: nodes +%v -%v, edges +%v", ng, nl, eg)
+			if len(ng) != 0 || len(nl) != 0 || len(eg) != 0 || len(el) != 0 {
+				t.Errorf("the update changed the graph: nodes +%v -%v, edges +%v -%v", ng, nl, eg, el)
 			}
 			for k := range after.nodes {
 				if strings.HasSuffix(k, ":services/pricing-client") && k != clientKey {

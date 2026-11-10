@@ -622,6 +622,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		}
 	}
 	defer func() { g.scanFileIndex = scanFileIndex{} }()
+	g.restateFileNodes(domainKey, revisionID)
 
 	// Snapshot the domain's own hosts (manifest infra + declared services)
 	// once, before any http_call fact is classified — see isExternalHost.
@@ -3085,6 +3086,19 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 			g.noteEvidenceErr(g.addCreationEvidence(nodeKey, revisionID, name, filePath,
 				"chronicle:resolve:ensure_node", "referenced_entity"))
 		}
+		// The model's path has the same hole. The row that says "this file is
+		// this node" is anchored at the file, so it goes stale when the file
+		// is read again (headless.Run, the snapshot build), and it was written
+		// only on the run that minted the node. A file that still states facts
+		// then kept its node on a stale row: active in the live database for
+		// as long as nothing recomputed it, stale in a replay of the journal.
+		// The reading that names the node states the row again. Only a row
+		// that is not live is touched, so an unchanged resolve writes nothing.
+		if g.det == nil && filePath != "" && filePath == g.currentFilePath && g.ownCreationRowLapsed(id, filePath) {
+			g.noteEvidenceErr(g.addCreationEvidenceAs(nodeKey, revisionID, name, filePath,
+				"chronicle:resolve:ensure_node", "referenced_entity",
+				"unverified", "stated by the reading of the file"))
+		}
 		return id
 	}
 
@@ -3270,6 +3284,13 @@ func (g *Graph) blobForEvidenceFile(filePath string) string {
 // tolerated as before; a failed evidence WRITE is returned — it journals an
 // event, and a dropped journal event corrupts replay.
 func (g *Graph) addCreationEvidence(nodeKey string, revisionID int64, name, filePath, extractorID, assertionKind string) error {
+	return g.addCreationEvidenceAs(nodeKey, revisionID, name, filePath, extractorID, assertionKind, "", "")
+}
+
+// addCreationEvidenceAs is addCreationEvidence that also states the row's
+// verification (see addEdgeCreationEvidenceAs); "" leaves an existing row's
+// verification as it is.
+func (g *Graph) addCreationEvidenceAs(nodeKey string, revisionID int64, name, filePath, extractorID, assertionKind, verification, verificationReason string) error {
 	id, err := g.store.GetNodeIDByKey(nodeKey)
 	if err != nil {
 		return nil
@@ -3319,6 +3340,8 @@ func (g *Graph) addCreationEvidence(nodeKey string, revisionID int64, name, file
 		Metadata:            metadata,
 		ValidFromRevisionID: revisionID,
 		BlobSHA:             g.blobForEvidenceFile(evidenceFile),
+		VerificationStatus:  verification,
+		VerificationReason:  verificationReason,
 	})
 	if err != nil {
 		return fmt.Errorf("creation evidence for %s: %w", nodeKey, err)
@@ -3339,6 +3362,15 @@ func (g *Graph) addCreationEvidence(nodeKey string, revisionID int64, name, file
 // get source_kind "synthetic" with the edge key as locator. A missing edge is
 // tolerated as before; a failed evidence WRITE is returned (journal integrity).
 func (g *Graph) addEdgeCreationEvidence(edgeKey string, revisionID int64, filePath, extractorID, assertionKind, assertion string) error {
+	return g.addEdgeCreationEvidenceAs(edgeKey, revisionID, filePath, extractorID, assertionKind, assertion, "", "")
+}
+
+// addEdgeCreationEvidenceAs is addEdgeCreationEvidence that also states the
+// row's verification. A pass that states its row again after the row's file
+// changed states a new claim: what a verifier said of the old one (the file
+// was missing, the text was gone) is not said of it. "" leaves the
+// verification of an existing row as it is.
+func (g *Graph) addEdgeCreationEvidenceAs(edgeKey string, revisionID int64, filePath, extractorID, assertionKind, assertion, verification, verificationReason string) error {
 	edge, err := g.store.GetEdgeByKey(edgeKey)
 	if err != nil {
 		return nil
@@ -3370,6 +3402,8 @@ func (g *Graph) addEdgeCreationEvidence(edgeKey string, revisionID int64, filePa
 		Metadata:            metadata,
 		ValidFromRevisionID: revisionID,
 		BlobSHA:             g.blobForEvidenceFile(filePath),
+		VerificationStatus:  verification,
+		VerificationReason:  verificationReason,
 	})
 	if err != nil {
 		return fmt.Errorf("creation evidence for %s: %w", edgeKey, err)
@@ -5060,6 +5094,9 @@ func (g *Graph) resolveClassNameTarget(domainKey string, revisionID int64, class
 // deriveServiceContains adds deterministic service→code CONTAINS edges from path
 // ownership: a code node whose file lives under a service's root directory (the
 // dir of its .csproj) and has no CONTAINS parent belongs to that service.
+// The pass owns the row it writes (anchored at the code file, so it goes stale
+// when the file is read again) and states it again on every resolve for as
+// long as the node is there and has no other parent.
 // Restricted to module-less stacks (C# files) — in NestJS the @Module is the
 // container and service→module containment is intentionally not modeled.
 func (g *Graph) deriveServiceContains(domainKey string, revisionID int64) error {
@@ -5088,11 +5125,15 @@ func (g *Graph) deriveServiceContains(domainKey string, revisionID int64) error 
 	}
 	sort.Slice(roots, func(i, j int) bool { return len(roots[i].root) > len(roots[j].root) })
 
+	// parents: the active CONTAINS parents of a node, by key.
 	containsEdges, _ := g.store.ListEdges(store.EdgeFilter{EdgeType: "CONTAINS"})
-	hasParent := map[string]bool{}
+	parents := map[string]map[string]int64{}
 	for _, e := range containsEdges {
 		if e.Active {
-			hasParent[e.ToNodeKey] = true
+			if parents[e.ToNodeKey] == nil {
+				parents[e.ToNodeKey] = map[string]int64{}
+			}
+			parents[e.ToNodeKey][e.FromNodeKey] = e.EdgeID
 		}
 	}
 
@@ -5104,12 +5145,29 @@ func (g *Graph) deriveServiceContains(domainKey string, revisionID int64) error 
 		if !strings.HasSuffix(strings.ToLower(n.FilePath), ".cs") {
 			continue
 		}
-		if hasParent[n.NodeKey] {
+		// Only a node that is there in its own right is contained. A file
+		// whose re-read no longer states the node leaves the node's creation
+		// row lapsed; this edge must not be what keeps such a node, written
+		// anew or stated again.
+		if g.ownCreationRowLapsed(n.NodeID, n.FilePath) {
 			continue
 		}
 		for _, r := range roots {
 			if !strings.HasPrefix(filepath.ToSlash(n.FilePath), r.root) {
 				continue
+			}
+			// A parent that is not this service (a module, another service)
+			// is the container. The edge this pass derived earlier is not
+			// "a parent" that excuses the pass: it is this pass's own
+			// statement, and when the file was read again its row went stale
+			// with the file's other rows — the pass states it again, or the
+			// retire step after resolve withdraws the edge although the node
+			// is still there. A row that is still live is left alone.
+			if ps := parents[n.NodeKey]; len(ps) > 0 {
+				own, mine := ps[r.key]
+				if !mine || len(ps) > 1 || g.edgeHasLiveEvidence(own) {
+					break
+				}
 			}
 			edgeKey := r.key + "->" + n.NodeKey + ":CONTAINS"
 			_, _ = g.store.UpsertEdge(store.EdgeRow{
@@ -5119,14 +5177,75 @@ func (g *Graph) deriveServiceContains(domainKey string, revisionID int64) error 
 				LastSeenRevisionID: revisionID, Confidence: 0.9, Freshness: 1.0, TrustScore: 0.9,
 				Metadata: "{}", ValidFromRevisionID: 0,
 			})
-			if err := g.addEdgeCreationEvidence(edgeKey, revisionID, n.FilePath,
-				"chronicle:resolve:service_containment", "system_generated", ""); err != nil {
+			if err := g.addEdgeCreationEvidenceAs(edgeKey, revisionID, n.FilePath,
+				"chronicle:resolve:service_containment", "system_generated", "",
+				"unverified", "derived from path ownership"); err != nil {
 				return err
 			}
 			break
 		}
 	}
 	return nil
+}
+
+// restateFileNodes states again the creation row of every node whose file this
+// resolve holds a reading of that says what the file is (a from_type). The row
+// is anchored at the file and went stale when the file was read again; a
+// reading with facts states it through ensureNodeID, a reading that gives the
+// type and no facts (a class other files only name) has no fact to do it. A
+// reading that says nothing of the file (no type) leaves the row lapsed, and
+// the retire step then decides about the node. Model path only: deterministic
+// mode keeps its rows by its own replacement contract.
+func (g *Graph) restateFileNodes(domainKey string, revisionID int64) {
+	if g.det != nil {
+		return
+	}
+	paths := make([]string, 0, len(g.scanFileIndex.byPath))
+	for path, t := range g.scanFileIndex.byPath {
+		if t != "" {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		key := canonicalNodeKey(typedNodeKeyFromFile(domainKey, path, g.scanFileIndex.byPath[path]))
+		id, err := g.store.GetNodeIDByKey(key)
+		if err != nil || !g.ownCreationRowLapsed(id, path) {
+			continue
+		}
+		g.noteEvidenceErr(g.addCreationEvidenceAs(key, revisionID, inferNameFromPath(path), path,
+			"chronicle:resolve:ensure_node", "referenced_entity",
+			"unverified", "stated by the reading of the file"))
+	}
+}
+
+// ownCreationRowLapsed reports whether the node's creation row at its own file
+// exists and is not live (stale, superseded, invalidated).
+func (g *Graph) ownCreationRowLapsed(nodeID int64, filePath string) bool {
+	evs, err := g.store.ListEvidenceByNode(nodeID)
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.ExtractorID == "chronicle:resolve:ensure_node" && ev.FilePath == filePath && ev.EvidencePolarity != "negative" {
+			return ev.EvidenceStatus != "valid" && ev.EvidenceStatus != "revalidated"
+		}
+	}
+	return false
+}
+
+// edgeHasLiveEvidence reports whether a positive row of the edge is valid.
+func (g *Graph) edgeHasLiveEvidence(edgeID int64) bool {
+	evs, err := g.store.ListEvidenceByEdge(edgeID)
+	if err != nil {
+		return true // unknown: do not rewrite
+	}
+	for _, ev := range evs {
+		if (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") && ev.EvidencePolarity != "negative" {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupClassNameTarget resolves a class name to an existing (or scanned-file-backed)
