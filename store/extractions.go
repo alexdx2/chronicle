@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 )
 
 // extractPrimaryKind returns the "kind" from the first fact in a JSON array.
@@ -100,14 +101,17 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 		return insert()
 	}
 
-	// flow: dedup within role='flow' only; refresh in place on re-commit.
+	// flow: dedup within role='flow' only; refresh in place on re-commit of the
+	// same revision and blob. A flow reading of other content is a new row, or a
+	// tree at the old blob would adopt flows read from the new one.
 	if role == "flow" {
 		var existingID int64
 		err := s.db.QueryRow(`
 			SELECT extraction_id FROM scan_extractions
 			WHERE domain_key = ? AND file_path = ? AND extraction_role = 'flow'
+			  AND revision_id = ? AND blob_sha = ?
 			ORDER BY extraction_id DESC LIMIT 1
-		`, domainKey, filePath).Scan(&existingID)
+		`, domainKey, filePath, revisionID, blobSHA).Scan(&existingID)
 		if err == nil {
 			_, uerr := s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = ?, error_message = ? WHERE extraction_id = ?`,
 				factsJSON, fromType, status, nullableStr(errorMessage), existingID)
@@ -466,16 +470,22 @@ func (s *Store) ListUnresolvedExtractionsByRole(revisionID int64, domainKey, rol
 // ListResolvableExtractions returns the scan-owned rows with status 'extracted'
 // that a resolve at revisionID may use: every row of revisionID itself, plus
 // rows of other revisions whose blob_sha is non-empty and equals
-// wantBlob[file_path] (the blob of the file in the tree being scanned). Newest
-// matching row per file. A row with an empty blob from another revision is
-// never returned. Revision numbers are not compared: one database serves
-// several branches, so a lower number is not an ancestor.
+// wantBlob[file_path] (the blob of the file in the tree being scanned). A row
+// with an empty blob from another revision is never returned. Revision numbers
+// are not compared: one database serves several branches, so a lower number is
+// not an ancestor.
 //
-// Several rows of one file in revisionID itself (votes, a mid-run edit) are all
-// returned: they are this run's own account, and when a file has any, no row of
-// another revision is borrowed for it. "Newest per file" applies to the rows
-// adopted from other revisions.
+// The unit of adoption is the newest other revision's FULL SET of pending rows
+// for a file at that blob (every vote of a group, the phase-1 row and the flow
+// row together), never a single row. A file that revisionID has ANY scan-owned
+// row for, in any status, borrows nothing: the run's own reading supersedes,
+// however many times resolve has run since (CloseSupersededExtractions closes
+// the older ones).
 func (s *Store) ListResolvableExtractions(revisionID int64, domainKey string, wantBlob map[string]string) ([]ExtractionRow, error) {
+	ownFiles, err := s.scanFilesOfRevision(revisionID, domainKey)
+	if err != nil {
+		return nil, err
+	}
 	all, err := s.db.Query(`SELECT extraction_id, revision_id, domain_key, file_path, status,
 	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
 	             COALESCE(vote_group,''), COALESCE(vote_index,0),
@@ -489,9 +499,13 @@ func (s *Store) ListResolvableExtractions(revisionID int64, domainKey string, wa
 	}
 	defer all.Close()
 
-	var own, borrowed []ExtractionRow
-	ownFiles := map[string]bool{}
-	adopted := map[string]int{} // file_path -> index in borrowed of the adopted row
+	var own []ExtractionRow
+	// file -> revision -> rows; newest = revision holding the highest extraction_id.
+	type group struct {
+		rows  []ExtractionRow
+		maxID int64
+	}
+	borrowed := map[string]map[int64]*group{}
 	for all.Next() {
 		var r ExtractionRow
 		if err := all.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
@@ -502,31 +516,96 @@ func (s *Store) ListResolvableExtractions(revisionID int64, domainKey string, wa
 		}
 		if r.RevisionID == revisionID {
 			own = append(own, r)
-			ownFiles[r.FilePath] = true
 			continue
 		}
-		if r.BlobSHA == "" || r.BlobSHA != wantBlob[r.FilePath] {
+		if ownFiles[r.FilePath] || r.BlobSHA == "" || r.BlobSHA != wantBlob[r.FilePath] {
 			continue
 		}
-		// Rows arrive oldest first: a later one replaces the earlier match.
-		if i, ok := adopted[r.FilePath]; ok {
-			borrowed[i] = r
-			continue
+		byRev := borrowed[r.FilePath]
+		if byRev == nil {
+			byRev = map[int64]*group{}
+			borrowed[r.FilePath] = byRev
 		}
-		adopted[r.FilePath] = len(borrowed)
-		borrowed = append(borrowed, r)
+		g := byRev[r.RevisionID]
+		if g == nil {
+			g = &group{}
+			byRev[r.RevisionID] = g
+		}
+		g.rows = append(g.rows, r)
+		g.maxID = r.ExtractionID
 	}
 	if err := all.Err(); err != nil {
 		return nil, err
 	}
-	// This run's own reading of a file supersedes any borrowed one.
-	out := borrowed[:0:0]
-	for _, r := range borrowed {
-		if !ownFiles[r.FilePath] {
-			out = append(out, r)
+	var out []ExtractionRow
+	for _, byRev := range borrowed {
+		var best *group
+		for _, g := range byRev {
+			if best == nil || g.maxID > best.maxID {
+				best = g
+			}
+		}
+		out = append(out, best.rows...)
+	}
+	out = append(out, own...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ExtractionID < out[j].ExtractionID })
+	return out, nil
+}
+
+// scanFilesOfRevision is the set of files revisionID has any scan-owned row
+// for, whatever its status.
+func (s *Store) scanFilesOfRevision(revisionID int64, domainKey string) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT file_path FROM scan_extractions
+		WHERE domain_key = ? AND revision_id = ?
+		  AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')`, domainKey, revisionID)
+	if err != nil {
+		return nil, fmt.Errorf("scanFilesOfRevision: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out[p] = true
+	}
+	return out, rows.Err()
+}
+
+// CloseSupersededExtractions marks resolved the pending rows of OTHER revisions
+// for files that revisionID has now handled (it has a scan-owned row for them,
+// or adopted some), when their blob equals the tree's: an older reading of the
+// same content that the newer one replaced must not be adopted by a later
+// resolve. Rows of a different blob are left as they are.
+func (s *Store) CloseSupersededExtractions(revisionID int64, domainKey string, wantBlob map[string]string, adoptedFiles map[string]bool) error {
+	ownFiles, err := s.scanFilesOfRevision(revisionID, domainKey)
+	if err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`SELECT extraction_id, file_path, COALESCE(blob_sha,'') FROM scan_extractions
+		WHERE domain_key = ? AND revision_id <> ? AND status = 'extracted'
+		  AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`')`, domainKey, revisionID)
+	if err != nil {
+		return fmt.Errorf("CloseSupersededExtractions: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var file, blob string
+		if err := rows.Scan(&id, &file, &blob); err != nil {
+			rows.Close()
+			return err
+		}
+		if blob != "" && blob == wantBlob[file] && (ownFiles[file] || adoptedFiles[file]) {
+			ids = append(ids, id)
 		}
 	}
-	return append(out, own...), nil
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return s.MarkExtractionIDsResolved(ids)
 }
 
 // ExtractedFilePaths lists the files that have a scan-owned row still waiting

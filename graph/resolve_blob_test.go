@@ -190,3 +190,72 @@ func TestResolve_ResumeUsesMatchingBlob(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve_OlderSameBlobRowIsClosedByTheOwnReading(t *testing.T) {
+	e := newBlobEnv(t)
+	blob := e.checkout(t, "src/a.ts", "a\n")
+	r1 := e.rev(t)
+	e.read(t, r1, "src/a.ts", blob, callsFacts("ExternalAlphaService"))
+	r2 := e.rev(t)
+	e.read(t, r2, "src/a.ts", blob, callsFacts("ExternalAlphaService"))
+	e.resolve(t, r2)
+	rows, _ := e.s.ListExtractions(r1, "testapp")
+	if len(rows) != 1 || rows[0].Status != "resolved" {
+		t.Fatalf("the superseded same-blob row must be closed, got %+v", rows)
+	}
+}
+
+func TestResolve_DoesNotAdoptReadingOfFileNowOutOfScope(t *testing.T) {
+	e := newBlobEnv(t)
+	if err := os.MkdirAll(filepath.Join(e.root, ".depbot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "domains:\n  testapp:\n    scan:\n      include: [\"src/**\"]\ntech: [typescript]\n"
+	if err := os.WriteFile(filepath.Join(e.root, ".depbot", "chronicle.domain.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inBlob := e.checkout(t, "src/in.ts", "in\n")
+	outBlob := e.checkout(t, "lib/out.ts", "out\n")
+	r1 := e.rev(t)
+	e.read(t, r1, "src/in.ts", inBlob, callsFacts("ExternalAlphaService"))
+	e.read(t, r1, "lib/out.ts", outBlob, callsFacts("ExternalOutService"))
+	r2 := e.rev(t)
+	e.resolve(t, r2)
+
+	got := strings.ToLower(e.names(t))
+	if !strings.Contains(got, "alpha") {
+		t.Fatalf("in-scope reading was not adopted:\n%s", got)
+	}
+	if strings.Contains(got, "out") {
+		t.Fatalf("a reading of an out-of-scope file was adopted:\n%s", got)
+	}
+}
+
+func TestSaveFileExtraction_StoresTheBlobOnDisk(t *testing.T) {
+	e := newBlobEnv(t)
+	blob := e.checkout(t, "src/a.ts", "a\n")
+	r1 := e.rev(t)
+	for _, save := range []func() error{
+		func() error {
+			_, err := e.g.SaveFileExtraction(r1, "testapp", "src/a.ts", "extracted", "provider", callsFacts("ExternalAlphaService"), "")
+			return err
+		},
+		func() error {
+			_, err := e.g.SaveFileExtractionWithVote(r1, "testapp", "src/a.ts", "extracted", "provider", callsFacts("ExternalBetaService"), "", "llm_vote", "g", 0)
+			return err
+		},
+	} {
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, _ := e.s.ListExtractions(r1, "testapp")
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for _, r := range rows {
+		if r.BlobSHA == "" || r.BlobSHA != blob {
+			t.Fatalf("blob_sha = %q, want %q", r.BlobSHA, blob)
+		}
+	}
+}

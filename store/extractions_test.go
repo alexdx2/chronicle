@@ -113,24 +113,104 @@ func TestListResolvable_OtherRevisionNeedsMatchingBlob(t *testing.T) {
 	}
 }
 
-func TestListResolvable_OwnRevisionAlwaysAndNewestMatchPerFile(t *testing.T) {
+func save(t *testing.T, s *Store, rev int64, file, blob, role, vg string, vi int, facts string) {
+	t.Helper()
+	if _, _, err := s.SaveExtractionAt(rev, "d", file, blob, "extracted", "", facts, "", role, vg, vi); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListResolvable_OwnRevisionRowsAreReturned(t *testing.T) {
+	s := openTestStore(t)
+	rev := newRev(t, s)
+	save(t, s, rev, "own.ts", "", "single", "", 0, `[{"kind":"endpoint","to":"/a"}]`)
+	got, err := s.ListResolvableExtractions(rev, "d", map[string]string{})
+	if err != nil || len(got) != 1 || got[0].FilePath != "own.ts" {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+}
+
+func TestListResolvable_OwnReadingSupersedesEvenAfterItIsResolved(t *testing.T) {
 	s := openTestStore(t)
 	rev1 := newRev(t, s)
-	f := `[{"kind":"endpoint","to":"/a"}]`
-	s.SaveExtractionAt(rev1, "d", "a.ts", "blobA", "extracted", "", f, "", "single", "", 0)
+	save(t, s, rev1, "a.ts", "blobA", "single", "", 0, `[{"kind":"endpoint","to":"/old"}]`)
 	rev2 := newRev(t, s)
-	s.SaveExtractionAt(rev2, "d", "a.ts", "blobA", "extracted", "", `[{"kind":"model","to":"M"}]`, "", "single", "", 0)
-	s.SaveExtractionAt(rev2, "d", "own.ts", "", "extracted", "", f, "", "single", "", 0)
-	got, err := s.ListResolvableExtractions(rev2, "d", map[string]string{"a.ts": "blobA"})
+	save(t, s, rev2, "a.ts", "blobA", "single", "", 0, `[{"kind":"endpoint","to":"/new"}]`)
+	want := map[string]string{"a.ts": "blobA"}
+
+	got, _ := s.ListResolvableExtractions(rev2, "d", want)
+	if len(got) != 1 || got[0].RevisionID != rev2 {
+		t.Fatalf("before resolve: got %+v, want only the own row", got)
+	}
+	if err := s.MarkExtractionsResolved(rev2, "d"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListResolvableExtractions(rev2, "d", want)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("got %+v, want own.ts and one a.ts", got)
+	if len(got) != 0 {
+		t.Fatalf("after the own row was resolved, the older same-blob row came back: %+v", got)
 	}
-	for _, r := range got {
-		if r.FilePath == "a.ts" && r.RevisionID != rev2 {
-			t.Fatalf("a.ts came from rev %d, want the newest (%d)", r.RevisionID, rev2)
-		}
+}
+
+func TestListResolvable_AdoptsTheWholeSetOfVotes(t *testing.T) {
+	s := openTestStore(t)
+	rev1 := newRev(t, s)
+	for i := 0; i < 3; i++ {
+		save(t, s, rev1, "a.ts", "blobA", "llm_vote", "g1", i, `[{"kind":"endpoint","to":"/a"}]`)
+	}
+	rev2 := newRev(t, s)
+	got, err := s.ListResolvableExtractions(rev2, "d", map[string]string{"a.ts": "blobA"})
+	if err != nil || len(got) != 3 {
+		t.Fatalf("got %d rows (err %v), want all 3 votes", len(got), err)
+	}
+}
+
+func TestListResolvable_AdoptsPhaseOneAndFlowRowTogether(t *testing.T) {
+	s := openTestStore(t)
+	rev1 := newRev(t, s)
+	save(t, s, rev1, "a.ts", "blobA", "single", "", 0, `[{"kind":"endpoint","to":"/a"}]`)
+	save(t, s, rev1, "a.ts", "blobA", "flow", "", 0, `[{"kind":"flow","flow_name":"F"}]`)
+	rev2 := newRev(t, s)
+	got, err := s.ListResolvableExtractions(rev2, "d", map[string]string{"a.ts": "blobA"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %+v (err %v), want the phase-1 row and the flow row", got, err)
+	}
+}
+
+func TestListResolvable_NewestOtherRevisionWins(t *testing.T) {
+	s := openTestStore(t)
+	rev1 := newRev(t, s)
+	save(t, s, rev1, "a.ts", "blobA", "single", "", 0, `[{"kind":"endpoint","to":"/old"}]`)
+	rev2 := newRev(t, s)
+	save(t, s, rev2, "a.ts", "blobA", "single", "", 0, `[{"kind":"endpoint","to":"/new"}]`)
+	rev3 := newRev(t, s)
+	got, err := s.ListResolvableExtractions(rev3, "d", map[string]string{"a.ts": "blobA"})
+	if err != nil || len(got) != 1 || got[0].RevisionID != rev2 {
+		t.Fatalf("got %+v (err %v), want only revision %d's row", got, err, rev2)
+	}
+}
+
+func TestSaveExtraction_FlowOfOtherBlobIsANewRow(t *testing.T) {
+	s := openTestStore(t)
+	rev1 := newRev(t, s)
+	f1 := `[{"kind":"flow","flow_name":"A"}]`
+	save(t, s, rev1, "a.ts", "blobA", "flow", "", 0, f1)
+	rev2 := newRev(t, s)
+	save(t, s, rev2, "a.ts", "blobB", "flow", "", 0, `[{"kind":"flow","flow_name":"B"}]`)
+
+	rows, _ := s.ListExtractions(rev1, "d")
+	if len(rows) != 1 || rows[0].FactsJSON != f1 || rows[0].BlobSHA != "blobA" {
+		t.Fatalf("rev1 flow row was touched: %+v", rows)
+	}
+	rows, _ = s.ListExtractions(rev2, "d")
+	if len(rows) != 1 || rows[0].BlobSHA != "blobB" {
+		t.Fatalf("rev2 rows = %+v, want a blobB flow row", rows)
+	}
+	// Same revision and blob still refreshes in place.
+	save(t, s, rev2, "a.ts", "blobB", "flow", "", 0, `[{"kind":"flow","flow_name":"B2"}]`)
+	if rows, _ = s.ListExtractions(rev2, "d"); len(rows) != 1 {
+		t.Fatalf("same-blob flow re-commit must refresh in place, rows = %d", len(rows))
 	}
 }

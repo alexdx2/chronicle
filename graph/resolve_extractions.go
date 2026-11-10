@@ -18,6 +18,7 @@ import (
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/extract/structural"
 	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
 )
@@ -510,12 +511,12 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	var rawExtractions []store.ExtractionRow
 	var err error
 	var adoptedIDs []int64 // rows of other revisions this resolve takes over
+	var wantBlob map[string]string
 	if opts.ExtractionRole == "" {
 		// A scan's resolve uses its own revision's readings plus readings of
 		// other revisions made from exactly the content now in the tree (an
 		// interrupted run resumed under a new revision). Revision numbers say
 		// nothing about which tree a reading belongs to — only the blob does.
-		var wantBlob map[string]string
 		wantBlob, err = g.currentBlobsOfExtractedFiles(domainKey)
 		if err == nil {
 			rawExtractions, err = g.store.ListResolvableExtractions(revisionID, domainKey, wantBlob)
@@ -777,6 +778,15 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	}
 	if err := g.store.MarkExtractionIDsResolved(adoptedIDs); err != nil {
 		return nil, fmt.Errorf("ResolveExtractions mark adopted resolved: %w", err)
+	}
+	if opts.ExtractionRole == "" {
+		adoptedFiles := map[string]bool{}
+		for _, r := range rawExtractions {
+			adoptedFiles[r.FilePath] = true
+		}
+		if err := g.store.CloseSupersededExtractions(revisionID, domainKey, wantBlob, adoptedFiles); err != nil {
+			return nil, fmt.Errorf("ResolveExtractions close superseded: %w", err)
+		}
 	}
 	if opts.ExtractionRole != "" {
 		result.ExtractionsResolved = len(extractions)
@@ -3006,13 +3016,32 @@ func (g *Graph) currentBlobsOfExtractedFiles(domainKey string) (map[string]strin
 		return nil, err
 	}
 	root := ProjectRoot()
+	cfg := domainScanScope(root, domainKey)
 	want := make(map[string]string, len(files))
 	for _, f := range files {
+		if !InScope(f, cfg) {
+			continue
+		}
 		if blob, berr := gitutil.FileBlobSHA(root, f); berr == nil {
 			want[f] = blob
 		}
 	}
 	return want, nil
+}
+
+// domainScanScope is the domain's current scan scope as discovery applies it:
+// its own include/exclude when the manifest declares it, the merged view for an
+// unknown domain, nil (everything) when there is no manifest.
+func domainScanScope(root, domainKey string) *manifest.ScanConfig {
+	m, err := manifest.LoadFile(filepath.Join(paths.DirAt(root), "chronicle.domain.yaml"))
+	if err != nil || m == nil {
+		return nil
+	}
+	if cfg, ok := m.ScanConfigFor(domainKey); ok {
+		return cfg
+	}
+	merged := m.MergedScanConfig()
+	return &merged
 }
 
 // blobForEvidenceFile computes the git blob of filePath's current on-disk
@@ -4864,13 +4893,17 @@ func (g *Graph) resolveInjectTarget(domainKey string, revisionID int64, classNam
 	return g.resolveClassNameTarget(domainKey, revisionID, className)
 }
 
-// SaveFileExtraction stores extraction results from a scan agent.
+// SaveFileExtraction stores extraction results from a scan agent. The reading
+// is tied to the blob of the file on disk now (see SaveExtractionAt); a file
+// that cannot be read is stored with "" (unknown).
 func (g *Graph) SaveFileExtraction(revisionID int64, domain, filePath, status, fromType, factsJSON, errorMsg string) (int64, error) {
-	return g.store.SaveExtraction(revisionID, domain, filePath, status, fromType, factsJSON, errorMsg)
+	return g.SaveFileExtractionWithVote(revisionID, domain, filePath, status, fromType, factsJSON, errorMsg, "single", "", 0)
 }
 
 func (g *Graph) SaveFileExtractionWithVote(revisionID int64, domain, filePath, status, fromType, factsJSON, errorMsg, role, voteGroup string, voteIndex int) (int64, error) {
-	return g.store.SaveExtractionWithVote(revisionID, domain, filePath, status, fromType, factsJSON, errorMsg, role, voteGroup, voteIndex)
+	blob, _ := gitutil.FileBlobSHA(ProjectRoot(), filePath)
+	id, _, err := g.store.SaveExtractionAt(revisionID, domain, filePath, blob, status, fromType, factsJSON, errorMsg, role, voteGroup, voteIndex)
+	return id, err
 }
 
 func fileNodeTypeFromFacts(facts []Fact) string {
