@@ -8,12 +8,15 @@ import (
 
 // RefreshResult summarizes a zero-token structural refresh.
 type RefreshResult struct {
-	RevisionID      int64             `json:"revision_id"`
-	HeadSHA         string            `json:"head_sha"`
-	ChangedFiles    int               `json:"changed_files"`
-	DeletedFiles    int               `json:"deleted_files"`
-	Invalidated     *InvalidateResult `json:"invalidated"`
-	PendingSemantic []string          `json:"pending_semantic"`
+	RevisionID   int64             `json:"revision_id"`
+	HeadSHA      string            `json:"head_sha"`
+	ChangedFiles int               `json:"changed_files"`
+	DeletedFiles int               `json:"deleted_files"`
+	Invalidated  *InvalidateResult `json:"invalidated"`
+	// RetiredEdges and RetiredNodes count what only the deleted files stated.
+	RetiredEdges    int64    `json:"retired_edges,omitempty"`
+	RetiredNodes    int64    `json:"retired_nodes,omitempty"`
+	PendingSemantic []string `json:"pending_semantic"`
 }
 
 // RecordRefreshNoop names HEAD as re-verified when the diff since the base
@@ -104,6 +107,16 @@ func (g *Graph) RefreshFromDiff(domainKey, headSHA string, changedFiles, deleted
 	}
 	res.Invalidated = inv
 	res.PendingSemantic = inv.NeedsClaude
+
+	// A deleted file states nothing any more and no later step reads it again
+	// (`chronicle extract` plans from files that exist), so what only it
+	// vouched for leaves the graph here. Its evidence was just marked stale;
+	// a fact another file still states has live evidence and stays.
+	if len(deletedFiles) > 0 {
+		if res.RetiredEdges, res.RetiredNodes, err = g.store.RetireUnbackedByFiles(domainKey, deletedFiles, revID); err != nil {
+			return nil, fmt.Errorf("RefreshFromDiff: retire deleted files' facts: %w", err)
+		}
+	}
 
 	// Snapshot so the dashboard and changelog record the refresh point.
 	stats, err := g.QueryStats(domainKey)
