@@ -870,6 +870,16 @@ func stillAssertedByAnImporter(outerTable, ownerCol string) (string, []any) {
 // MarkEvidenceStaleByFiles marks all valid/revalidated evidence from the given file paths as stale.
 // Returns the count and the affected edge/node IDs.
 func (s *Store) MarkEvidenceStaleByFiles(filePaths []string) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+	return s.MarkEvidenceStaleByFilesExcept(filePaths, nil)
+}
+
+// MarkEvidenceStaleByFilesExcept is MarkEvidenceStaleByFiles that leaves the
+// rows of keepExtractorIDs as they are. A pass that re-reads a file stales what
+// its own earlier reading of the file vouched for; rows another pass wrote from
+// the same file, and replaces by its own contract when it runs, are not that
+// reading's to withdraw (the model reads package.json and states nothing about
+// dependencies: the dependency pass's rows there stay).
+func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []string) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 	if len(filePaths) == 0 {
 		return 0, nil, nil, nil
 	}
@@ -903,6 +913,14 @@ func (s *Store) MarkEvidenceStaleByFiles(filePaths []string) (staleCount int64, 
 	// not the code scan's to invalidate — see notOwnedByAnotherWriter.
 	skipOwned, ownedArgs := notOwnedByAnotherWriter("e.")
 	skipOwnedBare, _ := notOwnedByAnotherWriter("")
+	if len(keepExtractorIDs) > 0 {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(keepExtractorIDs)), ",")
+		skipOwned += " AND e.extractor_id NOT IN (" + marks + ")"
+		skipOwnedBare += " AND extractor_id NOT IN (" + marks + ")"
+		for _, id := range keepExtractorIDs {
+			ownedArgs = append(ownedArgs, id)
+		}
+	}
 	fileAndOwnedArgs := append(append([]any{}, args...), ownedArgs...)
 
 	selQ := `SELECT e.evidence_id, COALESCE(e.evidence_uid,''), e.target_kind,

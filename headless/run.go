@@ -411,7 +411,11 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	}
 	reread = dedupe(append(reread, pending...))
 	sort.Strings(reread)
-	if _, _, _, err := st.MarkEvidenceStaleByFiles(reread); err != nil {
+	// Only what the model's readings stated: the dependency pass owns its rows
+	// on the manifests the model also reads and replaces them itself when it
+	// runs (WriteDepsExtractions); `chronicle extract` does not run it, so a
+	// manifest read as a neighbour would lose its service and dependencies.
+	if _, _, _, err := st.MarkEvidenceStaleByFilesExcept(reread, []string{graph.DepsExtractorID}); err != nil {
 		return nil, fmt.Errorf("headless: mark previous evidence stale: %w", err)
 	}
 	if res.Resolve, err = g.ResolveExtractionsWithOptions(in.Domain, rev, graph.ResolveOptions{AllowDegraded: true, IncludeDevDeps: includeDev}); err != nil {
