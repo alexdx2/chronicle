@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 )
 
@@ -28,15 +30,73 @@ var modelFactKinds = map[string]bool{
 	"model_relation": true, "declares_service": true, "dependency": true,
 }
 
-// CleanModelFacts removes "origin" from every fact (only the merge sets it;
-// any capitalisation, since the resolver decodes keys case-insensitively),
-// drops facts whose kind is neither a schema kind nor an alias spelling the
-// resolver maps (flow facts are kept only when allowFlow), and fails with
+// factJSONKeys are the keys the resolver reads into Fact, from its json tags.
+// The decoder matches them in any capitalisation; the merge reads them exactly.
+var factJSONKeys = func() map[string]bool {
+	keys := map[string]bool{}
+	t := reflect.TypeOf(Fact{})
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys[name] = true
+		}
+	}
+	return keys
+}()
+
+// canonicalFactKeys lower-cases every key Fact reads. When several keys fold
+// to one name the exact lower-case key wins, otherwise the first in sorted order.
+func canonicalFactKeys(f map[string]json.RawMessage) {
+	keys := make([]string, 0, len(f))
+	for k := range f {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		lower := strings.ToLower(k)
+		if k == lower || !factJSONKeys[lower] {
+			continue
+		}
+		v := f[k]
+		delete(f, k)
+		if _, taken := f[lower]; !taken {
+			f[lower] = v
+		}
+	}
+}
+
+// decodesAsFact reports whether the resolver can decode this one fact; a
+// field of the wrong JSON type would otherwise fail the whole file's facts.
+func decodesAsFact(f map[string]json.RawMessage) bool {
+	b, err := json.Marshal([]map[string]json.RawMessage{f})
+	if err != nil {
+		return false
+	}
+	var facts []Fact
+	return json.Unmarshal([]byte(normalizeFacts(string(b))), &facts) == nil
+}
+
+// CleanModelFacts removes "origin" from every fact (only the merge sets it),
+// lower-cases every key Fact reads (the resolver decodes keys in any
+// capitalisation), drops facts whose kind is neither a schema kind nor an
+// alias spelling the resolver maps (flow facts are kept only when allowFlow)
+// and facts with a field of a JSON type Fact cannot decode, and fails with
 // ErrTooManyFacts above MaxModelFactsPerFile. dropped counts removed facts.
-// Empty input stays empty; input that cannot be read as facts is ErrNotFacts.
+// Empty input stays empty; an empty object and null are no facts ("[]");
+// other input that cannot be read as facts is ErrNotFacts.
 func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped int, err error) {
-	if t := strings.TrimSpace(factsJSON); t == "" || t == "null" {
+	t := strings.TrimSpace(factsJSON)
+	if t == "" {
 		return "", 0, nil
+	}
+	if t == "null" {
+		return "[]", 0, nil
+	}
+	if strings.HasPrefix(t, "{") {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(t), &obj) == nil && len(obj) == 0 {
+			return "[]", 0, nil
+		}
 	}
 	// Expand the object form the way the resolver does, then clean: the
 	// result is always a flat array of flat facts.
@@ -89,22 +149,20 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 				delete(f, k)
 			}
 		}
+		canonicalFactKeys(f)
+		delete(f, "origin")
 		var kind string
-		for k, v := range f {
-			switch {
-			case strings.EqualFold(k, "origin"):
-				delete(f, k)
-			case strings.EqualFold(k, "kind"):
-				delete(f, k)
-				_ = json.Unmarshal(v, &kind)
-			}
-		}
+		_ = json.Unmarshal(f["kind"], &kind)
 		_, alias := factKindAliases[kind]
 		if !(modelFactKinds[kind] || alias || (allowFlow && kind == "flow")) {
 			dropped++
 			continue
 		}
 		f["kind"], _ = json.Marshal(kind)
+		if !decodesAsFact(f) {
+			dropped++
+			continue
+		}
 		out = append(out, f)
 	}
 	b, merr := json.Marshal(out)

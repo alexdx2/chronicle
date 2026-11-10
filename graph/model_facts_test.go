@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -137,5 +138,86 @@ func TestCleanModelFacts_NotFactsIsAnError(t *testing.T) {
 	}
 	if out, _, err := CleanModelFacts(`{"candidate_decisions":[],"additional_facts":[]}`, false); err != nil || out != "[]" && out != "null" {
 		t.Errorf("empty structured: out=%q err=%v", out, err)
+	}
+}
+
+func factKeysOf(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var facts []map[string]any
+	if err := json.Unmarshal([]byte(out), &facts); err != nil {
+		t.Fatalf("out is not a fact array: %v: %s", err, out)
+	}
+	return facts
+}
+
+func TestCleanModelFacts_KeysAreCanonical(t *testing.T) {
+	out, dropped, err := CleanModelFacts(`[{"Kind":"endpoint","TARGET":"/a","Method":"GET"}]`, false)
+	if err != nil || dropped != 0 {
+		t.Fatalf("err=%v dropped=%d", err, dropped)
+	}
+	facts := factKeysOf(t, out)
+	if len(facts) != 1 || len(facts[0]) != 3 {
+		t.Fatalf("out = %s", out)
+	}
+	for k, want := range map[string]string{"kind": "endpoint", "target": "/a", "method": "GET"} {
+		if got, _ := facts[0][k].(string); got != want {
+			t.Errorf("%s = %q; want %q (out %s)", k, got, want, out)
+		}
+	}
+}
+
+func TestCleanModelFacts_FoldedKeysAreDeterministic(t *testing.T) {
+	// The exact lower-case key wins; without one, the first in sorted order.
+	in := `[{"Kind":"teleports","kind":"import","To":"b","TO":"a"}]`
+	first, _, err := CleanModelFacts(in, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		out, dropped, err := CleanModelFacts(in, false)
+		if err != nil || dropped != 0 || out != first {
+			t.Fatalf("call %d: out=%s dropped=%d err=%v; first=%s", i, out, dropped, err, first)
+		}
+	}
+	facts := factKeysOf(t, first)
+	if len(facts) != 1 || facts[0]["kind"] != "import" || facts[0]["to"] != "a" || len(facts[0]) != 2 {
+		t.Errorf("out = %s", first)
+	}
+}
+
+func TestCleanModelFacts_WrongFieldTypeDropsTheFact(t *testing.T) {
+	in := `[{"kind":"model_relation","from":["Ghost"],"to":"User"},{"kind":"injects","to":"X","confidence":"high"},{"kind":"import","to":"a"}]`
+	out, dropped, err := CleanModelFacts(in, false)
+	if err != nil || dropped != 2 {
+		t.Fatalf("err=%v dropped=%d out=%s", err, dropped, out)
+	}
+	var facts []Fact
+	if err := json.Unmarshal([]byte(normalizeFacts(out)), &facts); err != nil || len(facts) != 1 || facts[0].To != "a" {
+		t.Errorf("facts=%+v err=%v out=%s", facts, err, out)
+	}
+}
+
+func TestCleanModelFacts_EmptyAnswerIsNoFacts(t *testing.T) {
+	for _, in := range []string{`{}`, ` { } `, `null`} {
+		out, dropped, err := CleanModelFacts(in, false)
+		if err != nil || dropped != 0 || out != "[]" {
+			t.Errorf("%q: out=%q dropped=%d err=%v", in, out, dropped, err)
+		}
+	}
+	if _, _, err := CleanModelFacts(`{"foo":1}`, false); !errors.Is(err, ErrNotFacts) {
+		t.Errorf("non-empty object: err = %v", err)
+	}
+}
+
+func TestUnionFacts_ModelFactWithoutFromTakesTheParsers(t *testing.T) {
+	for _, llm := range []map[string]any{
+		{"kind": "model_relation", "to": "User"},
+		{"kind": "model_relation", "to": "User", "from": ""},
+	} {
+		ast := []map[string]any{{"kind": "model_relation", "from": "Order", "to": "User"}}
+		got := unionFacts(ast, []map[string]any{llm})
+		if len(got) != 1 || got[0]["from"] != "Order" || got[0]["origin"] != "ast+llm" {
+			t.Errorf("got %v", got)
+		}
 	}
 }

@@ -276,8 +276,10 @@ func unionFacts(astFacts, llmFacts []map[string]any) []map[string]any {
 		corroborated[ai] = true
 		// The surviving LLM fact is corroborated by AST — mark it.
 		llmF["origin"] = "ast+llm"
-		// Copy fields present in AST but absent in LLM.
-		for _, field := range []string{"transport", "to_type"} {
+		// Copy fields present in AST but absent in LLM. "from" too: a model
+		// fact that names no source is about the parser's source, and without
+		// it the resolver would drop the relation the parser found.
+		for _, field := range []string{"transport", "to_type", "from"} {
 			if astVal, ok := astF[field]; ok {
 				if astVal != nil && astVal != "" {
 					if _, hasInLLM := llmF[field]; !hasInLLM {

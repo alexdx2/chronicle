@@ -427,3 +427,141 @@ func TestCommitScanOutbox_GarbageFactsFailTheFile(t *testing.T) {
 		t.Errorf("result = %+v", res)
 	}
 }
+
+const relationSchema = `model Order {
+  id     String @id
+  user   User   @relation(fields: [userId], references: [id])
+  userId String
+}
+
+model User {
+  id     String  @id
+  orders Order[]
+}
+`
+
+type relEdge struct {
+	extractors []string
+	confidence float64
+}
+
+// commitPrismaAnswer commits one model answer (raw "facts" value) for a schema
+// whose only parser relation is Order->User, resolves, and returns
+// the REFERENCES_MODEL edges by "from->to" (lower-cased model names).
+func commitPrismaAnswer(t *testing.T, rawFacts any) (map[string]relEdge, *OutboxCommitResult) {
+	t.Helper()
+	dir := t.TempDir()
+	setProjectRootForTest(t, dir)
+	g, rev, chronicleDir := outboxFixture(t, dir, map[string]string{"prisma/schema.prisma": relationSchema}, nil)
+	data, _ := json.Marshal(map[string]any{
+		"file_path": "prisma/schema.prisma", "status": "extracted", "from_type": "",
+		"facts": rawFacts, "revision_id": rev, "domain": "d",
+	})
+	outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
+	if err := os.WriteFile(graph.OutboxArtifactPath(outboxDir, "prisma/schema.prisma"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := CommitScanOutbox(g, chronicleDir, "d", rev, true)
+	if err != nil || res.Errors != 0 {
+		t.Fatalf("commit: %v %+v", err, res)
+	}
+	rr, err := g.ResolveExtractions("d", rev)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	for _, u := range rr.Unresolved {
+		if u.Kind == "parse_error" {
+			t.Errorf("parse error: %+v", u)
+		}
+	}
+	edges, err := g.Store().ListEdges(store.EdgeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]relEdge{}
+	for _, e := range edges {
+		if e.EdgeType != "REFERENCES_MODEL" {
+			continue
+		}
+		parts := strings.SplitN(strings.TrimSuffix(e.EdgeKey, ":REFERENCES_MODEL"), "->", 2)
+		if len(parts) != 2 {
+			t.Fatalf("edge key %q", e.EdgeKey)
+		}
+		name := func(k string) string { return k[strings.LastIndex(k, ":")+1:] }
+		re := relEdge{confidence: e.Confidence}
+		evs, _ := g.Store().ListEvidenceByEdge(e.EdgeID)
+		for _, ev := range evs {
+			re.extractors = append(re.extractors, ev.ExtractorID)
+		}
+		out[name(parts[0])+"->"+name(parts[1])] = re
+	}
+	return out, res
+}
+
+func wantParserEdge(t *testing.T, edges map[string]relEdge, key string) {
+	t.Helper()
+	e, ok := edges[key]
+	if !ok {
+		t.Errorf("parser edge %s missing; edges = %+v", key, edges)
+		return
+	}
+	if len(e.extractors) == 0 || e.confidence < 0.85 {
+		t.Errorf("%s = %+v; want chronicle-ast at 0.85", key, e)
+	}
+	for _, x := range e.extractors {
+		if x != "chronicle-ast" {
+			t.Errorf("%s extractor = %q; want chronicle-ast", key, x)
+		}
+	}
+}
+
+func TestCommitScanOutbox_CapitalFromIsAnotherSource(t *testing.T) {
+	edges, _ := commitPrismaAnswer(t, []any{map[string]any{"kind": "model_relation", "From": "Ghost", "to": "User"}})
+	wantParserEdge(t, edges, "order->user")
+	ghost, ok := edges["ghost->user"]
+	if !ok {
+		t.Fatalf("ghost->user missing; edges = %+v", edges)
+	}
+	if ghost.confidence > 0.65 || len(ghost.extractors) == 0 {
+		t.Errorf("ghost->user = %+v; want chronicle-scan at <= 0.65", ghost)
+	}
+	for _, x := range ghost.extractors {
+		if x != "chronicle-scan" {
+			t.Errorf("ghost->user extractor = %q; want chronicle-scan", x)
+		}
+	}
+}
+
+func TestCommitScanOutbox_RelationWithoutFromKeepsTheParserEdge(t *testing.T) {
+	edges, _ := commitPrismaAnswer(t, []any{map[string]any{"kind": "model_relation", "to": "User"}})
+	wantParserEdge(t, edges, "order->user")
+}
+
+func TestCommitScanOutbox_WrongFieldTypeDropsOnlyThatFact(t *testing.T) {
+	edges, res := commitPrismaAnswer(t, []any{
+		map[string]any{"kind": "model_relation", "from": []any{"Ghost"}, "to": "User"},
+		map[string]any{"kind": "model_relation", "from": "Order", "to": "Extra"},
+	})
+	if res.DroppedFacts != 1 || res.Imported != 1 {
+		t.Errorf("result = %+v; want 1 dropped, 1 imported", res)
+	}
+	wantParserEdge(t, edges, "order->user")
+	if _, ok := edges["order->extra"]; !ok {
+		t.Errorf("good model fact not resolved; edges = %+v", edges)
+	}
+}
+
+func TestCommitScanOutbox_EmptyAnswerIsNoFacts(t *testing.T) {
+	for name, raw := range map[string]any{"empty object": map[string]any{}, "null": nil, "object as string": "{}"} {
+		t.Run(name, func(t *testing.T) {
+			res := commitOneArtifactRaw(t, raw)
+			if res.Errors != 0 || res.Imported != 1 {
+				t.Errorf("result = %+v", res)
+			}
+		})
+	}
+	res := commitOneArtifactRaw(t, map[string]any{"foo": 1})
+	if res.Errors != 1 || res.Imported != 0 {
+		t.Errorf("non-empty object: result = %+v", res)
+	}
+}
