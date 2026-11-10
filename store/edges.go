@@ -416,6 +416,48 @@ func (s *Store) RepointEdge(edgeID int64, r EdgeRepoint) error {
 	})
 }
 
+// FoldEdgeInto merges dup into the current edge under twinKey, which states the
+// same relationship: dup's live positive evidence is restated on the twin (which
+// is switched on again if it was retired) and dup is deactivated, which
+// invalidates the rows left on it. The evidence of the two edges ends on one
+// edge. Every step is an ordinary journaled write (evidence_add, edge_upsert,
+// edge_status), so replay repeats the fold without knowing it was one.
+func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
+	evidence, err := s.ListEvidenceByEdge(dup.EdgeID)
+	if err != nil {
+		return err
+	}
+	var live []EvidenceRow
+	for _, ev := range evidence {
+		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
+			live = append(live, ev)
+		}
+	}
+	if len(live) > 0 {
+		twin, err := s.GetEdgeByKey(twinKey)
+		if err != nil {
+			return err
+		}
+		if !twin.Active {
+			row := dup
+			row.EdgeID, row.EdgeKey = 0, twinKey
+			row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = twin.FromNodeID, twin.FromNodeKey, twin.ToNodeID, twin.ToNodeKey
+			row.Active, row.ValidFromRevisionID = true, 0
+			if _, err := s.UpsertEdge(row); err != nil {
+				return err
+			}
+		}
+		for _, ev := range live {
+			ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twin.EdgeID
+			ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
+			if _, err := s.AddEvidence(ev); err != nil {
+				return err
+			}
+		}
+	}
+	return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
+}
+
 // DeactivateEdge sets active=0 on an edge by id and journals an edge_status
 // event keyed by edge_key, with a reason for forensics. Transition-only:
 // an already-inactive edge emits nothing.

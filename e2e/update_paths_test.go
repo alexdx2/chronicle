@@ -618,3 +618,127 @@ func TestJournalVerify_PackageNamedLikeASourceFile(t *testing.T) {
 	}
 	verifyJournal(t, s.g)
 }
+
+// newRepoStand is an updateStand over a repository made of the given files
+// instead of the fixture, with one fake answer per file.
+func newRepoStand(t *testing.T, files map[string]string, answers map[string]map[string]any) *updateStand {
+	t.Helper()
+	root := t.TempDir()
+	for rel, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitIn(t, root, "init", "-q", "-b", "main")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-qm", "base")
+	paths.SetProjectRoot(root)
+	t.Cleanup(func() { paths.SetProjectRoot("") })
+	s := &updateStand{t: t, root: root, fake: t.TempDir()}
+	s.setAnswer("default", map[string]any{"status": "no_runtime_architecture", "facts": []any{}})
+	for rel, a := range answers {
+		s.setAnswer(rel, a)
+	}
+	s.reopen()
+	t.Cleanup(func() { s.st.Close() })
+	return s
+}
+
+// The merge request the acceptance stand could not build: a C# client class
+// gains a method, and on the re-read the model calls the file a "service" and
+// states the class's calls to its own methods as calls_service to itself.
+//
+// "service" is the registry's provider. The file's own facts were keyed through
+// the registry and a reference to the class by name was not, so the file's node
+// was re-keyed provider -> service -> provider within one resolve; the call to
+// itself was written twice as an edge from the node to itself under two
+// spellings, and the next re-key brought both rows to one edge key ("RekeyNode:
+// edge_key recompute: UNIQUE constraint failed").
+//
+// On both update paths the node keeps its key, a class that calls itself gains
+// no edge, and the journal replays to the live graph.
+func TestUpdatePaths_FileTypeStatedOutsideTheRegistry(t *testing.T) {
+	const client = "Services/PricingClient.cs"
+	const controller = "Controllers/OrdersController.cs"
+	const clientKey = "code:provider:tom-and-jerry:services/pricing-client"
+	const injects = "code:controller:tom-and-jerry:controllers/orders-controller->" + clientKey + ":INJECTS"
+	for _, path := range []string{"U", "F"} {
+		t.Run(path, func(t *testing.T) {
+			s := newRepoStand(t, map[string]string{
+				"SalesApi.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <PropertyGroup>\n    <AssemblyName>SalesApi</AssemblyName>\n  </PropertyGroup>\n</Project>\n",
+				client:            "namespace SalesApi.Services;\n\npublic class PricingClient\n{\n    private readonly HttpClient _http;\n    public PricingClient(HttpClient http) => _http = http;\n    public async Task<PriceQuote> GetQuoteAsync(string sku) =>\n        (await _http.GetFromJsonAsync<PriceQuote>($\"/prices/{sku}\"))!;\n}\n",
+				controller:        "namespace SalesApi.Controllers;\n\n[ApiController]\n[Route(\"orders\")]\npublic class OrdersController : ControllerBase\n{\n    private readonly PricingClient _pricing;\n    public OrdersController(PricingClient pricing) => _pricing = pricing;\n\n    [HttpGet]\n    public IActionResult List() => Ok();\n}\n",
+			}, map[string]map[string]any{
+				client: {"status": "extracted", "from_type": "provider", "facts": []any{
+					map[string]any{"kind": "injects", "to": "HttpClient"},
+					map[string]any{"kind": "http_call", "method": "GET", "target": "/prices/{sku}"},
+				}},
+				controller: {"status": "extracted", "from_type": "controller", "facts": []any{
+					map[string]any{"kind": "endpoint", "method": "GET", "target": "/orders", "from_type": "controller"},
+					map[string]any{"kind": "injects", "to": "PricingClient"},
+				}},
+			})
+			s.fullScan()
+			before := s.active()
+			if !before.nodes[clientKey] || !before.edges[injects] {
+				t.Fatalf("base scan lacks %s or %s", clientKey, injects)
+			}
+			verifyJournal(t, s.g)
+
+			s.edit(client, func(src string) string {
+				i := strings.LastIndex(src, "}")
+				return src[:i] + "    public async Task<List<PriceQuote>> GetHistoryAsync(string sku) =>\n        (await _http.GetFromJsonAsync<List<PriceQuote>>($\"/prices/{sku}/history\"))!;\n}\n"
+			})
+			s.setAnswer(client, map[string]any{"status": "extracted", "from_type": "service", "facts": []any{
+				map[string]any{"kind": "injects", "to": "HttpClient"},
+				map[string]any{"kind": "calls_service", "method": "GetQuoteAsync", "to": "PricingClient"},
+				map[string]any{"kind": "calls_service", "method": "GetHistoryAsync", "to": "PricingClient"},
+				map[string]any{"kind": "http_call", "method": "GET", "target": "/prices/{sku}"},
+				map[string]any{"kind": "http_call", "method": "GET", "target": "/prices/{sku}/history"},
+			}})
+			s.commit("ask pricing-api for the history")
+			if path == "U" {
+				s.refreshExtract()
+			} else {
+				s.fullScan()
+			}
+			after := s.active()
+			ng, nl := setDiff(before.nodes, after.nodes)
+			eg, el := setDiff(before.edges, after.edges)
+			if !after.nodes[clientKey] || !after.edges[injects] {
+				t.Errorf("after the update the graph lacks %s or %s", clientKey, injects)
+			}
+			// Known gap, not asserted: on path U the re-read of a .cs file retires
+			// the service -> file CONTAINS edge the project file gave it (it does
+			// so for an unchanged answer too), so only those may be lost here.
+			for _, k := range el {
+				if !strings.HasPrefix(k, "service:service:tom-and-jerry:sales-api->code:") || !strings.HasSuffix(k, ":CONTAINS") {
+					t.Errorf("the update retired edge %s", k)
+				}
+			}
+			if len(ng) != 0 || len(nl) != 0 || len(eg) != 0 {
+				t.Errorf("the update changed the graph: nodes +%v -%v, edges +%v", ng, nl, eg)
+			}
+			for k := range after.nodes {
+				if strings.HasSuffix(k, ":services/pricing-client") && k != clientKey {
+					t.Errorf("the file has a second node: %s", k)
+				}
+			}
+			on := true
+			edges, err := s.st.ListEdges(store.EdgeFilter{Active: &on})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range edges {
+				if e.FromNodeID == e.ToNodeID {
+					t.Errorf("active edge from a node to itself: %s", e.EdgeKey)
+				}
+			}
+			verifyJournal(t, s.g)
+		})
+	}
+}

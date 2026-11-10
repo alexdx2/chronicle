@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -653,5 +654,152 @@ func TestNodeEventFieldsExcludeDerived(t *testing.T) {
 		if strings.Contains(fields, banned) {
 			t.Errorf("event fields contain derived value %q: %s", banned, fields)
 		}
+	}
+}
+
+// liveEdgeEvidenceLines lists the line_start of the live positive evidence on
+// the current edge under key, sorted.
+func liveEdgeEvidenceLines(t *testing.T, s *Store, key string) []int {
+	t.Helper()
+	e, err := s.GetEdgeByKey(key)
+	if err != nil {
+		t.Fatalf("edge %s: %v", key, err)
+	}
+	rows, err := s.ListEvidenceByEdge(e.EdgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, ev := range rows {
+		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
+			lines = append(lines, ev.LineStart)
+		}
+	}
+	sort.Ints(lines)
+	return lines
+}
+
+func addEdgeEvidenceAt(t *testing.T, s *Store, edgeID, revID int64, line int) {
+	t.Helper()
+	if _, err := s.AddEvidence(EvidenceRow{
+		TargetKind: "edge", EdgeID: edgeID, SourceKind: "file", FilePath: "a.ts",
+		LineStart: line, ExtractorID: "x", ExtractorVersion: "1.0",
+		Confidence: 0.8, AssertionKind: "import", Metadata: "{}",
+		ValidFromRevisionID: revID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A node is re-keyed and one of its edges would take a key another edge
+// already goes by (that edge was written for the same two nodes under the key
+// the node is about to get). edge_key is unique: before, the rewrite failed
+// with "UNIQUE constraint failed: graph_edges.edge_key" and took the resolve
+// down. Now the edge that has to move is folded into the one that holds the
+// key: its evidence is restated there, it is retired and stays behind under
+// its old key. Re-keying the node back folds the other way.
+func TestRekeyNodeOntoExistingEdgeFoldsIt(t *testing.T) {
+	const (
+		oldA    = "code:module:dom:a"
+		newA    = "code:module:dom:src/a"
+		b       = "code:module:dom:b"
+		oldEdge = oldA + "->" + b + ":IMPORTS"
+		newEdge = newA + "->" + b + ":IMPORTS"
+	)
+	s := openJournalTestStore(t)
+	revID, _ := s.CreateRevision("dom", "", "abc", "manual", "full", "{}")
+	aID, bID, edgeID := seedNodesAndEdge(t, s, revID)
+	addEdgeEvidenceAt(t, s, edgeID, revID, 3)
+	// The same relationship, already written under the key a is about to get.
+	twinID, err := s.UpsertEdge(EdgeRow{
+		EdgeKey: newEdge, FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: newA, ToNodeKey: b,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addEdgeEvidenceAt(t, s, twinID, revID, 9)
+
+	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+		t.Fatalf("RekeyNode onto an existing edge key: %v", err)
+	}
+	one := func(keeper, retired string) {
+		t.Helper()
+		var rows, active int
+		s.QueryRowScan(`SELECT COUNT(*), COALESCE(SUM(active),0) FROM graph_edges`, &rows, &active)
+		if rows != 2 || active != 1 {
+			t.Fatalf("edges = %d (%d active), want 2 rows, 1 active", rows, active)
+		}
+		k, err := s.GetEdgeByKey(keeper)
+		if err != nil || !k.Active || k.FromNodeID != aID || k.ToNodeID != bID {
+			t.Fatalf("keeper %s = %+v, %v; want active on a -> b", keeper, k, err)
+		}
+		if got := liveEdgeEvidenceLines(t, s, keeper); len(got) != 2 || got[0] != 3 || got[1] != 9 {
+			t.Errorf("live evidence on %s at lines %v, want [3 9]: both edges' evidence ends on one edge", keeper, got)
+		}
+		r, err := s.GetEdgeByKey(retired)
+		if err != nil || r.Active {
+			t.Fatalf("retired %s = %+v, %v; want an inactive row under its old key", retired, r, err)
+		}
+		if got := liveEdgeEvidenceLines(t, s, retired); len(got) != 0 {
+			t.Errorf("retired edge %s still holds live evidence at lines %v", retired, got)
+		}
+	}
+	one(newEdge, oldEdge)
+	kinds := outboxKinds(t, s)
+	if kinds[EvNodeRekey] != 1 {
+		t.Errorf("node_rekey = %d, want 1", kinds[EvNodeRekey])
+	}
+	var reason string
+	s.QueryRowScan(`SELECT fields FROM journal_outbox WHERE kind='edge_status' AND subject_key='`+oldEdge+`'`, &reason)
+	if !strings.Contains(reason, `"active":false`) || !strings.Contains(reason, "merged into "+newA) {
+		t.Errorf("the fold is not journaled as a retirement of %s: %s", oldEdge, reason)
+	}
+
+	// And back: the edge under the new key now meets the retired row.
+	if err := s.RekeyNode(aID, newA, oldA, "", revID); err != nil {
+		t.Fatalf("RekeyNode back: %v", err)
+	}
+	one(oldEdge, newEdge)
+}
+
+// Two edges of the node that come to ONE key under the node's new key (both
+// are a -> b; one was written under another spelling of a). The first in rekey
+// order — active, then by key — keeps the key; the order does not depend on
+// row ids, so a replayed database picks the same one.
+func TestRekeyNodeFoldsItsOwnEdgesThatMeet(t *testing.T) {
+	const (
+		oldA = "code:module:dom:a"
+		newA = "code:module:dom:src/a"
+		b    = "code:module:dom:b"
+	)
+	s := openJournalTestStore(t)
+	revID, _ := s.CreateRevision("dom", "", "abc", "manual", "full", "{}")
+	aID, bID, edgeID := seedNodesAndEdge(t, s, revID)
+	addEdgeEvidenceAt(t, s, edgeID, revID, 3)
+	const other = "code:module:dom:zz-a->" + b + ":IMPORTS"
+	otherID, err := s.UpsertEdge(EdgeRow{
+		EdgeKey: other, FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: "code:module:dom:zz-a", ToNodeKey: b,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addEdgeEvidenceAt(t, s, otherID, revID, 9)
+
+	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+		t.Fatalf("RekeyNode: %v", err)
+	}
+	const kept = newA + "->" + b + ":IMPORTS"
+	k, err := s.GetEdgeByKey(kept)
+	if err != nil || !k.Active || k.EdgeID != edgeID {
+		t.Fatalf("keeper = %+v, %v; want the edge first in key order (id %d), active under %s", k, err, edgeID, kept)
+	}
+	if got := liveEdgeEvidenceLines(t, s, kept); len(got) != 2 || got[0] != 3 || got[1] != 9 {
+		t.Errorf("live evidence on the keeper at lines %v, want [3 9]", got)
+	}
+	r, err := s.GetEdgeByKey(other)
+	if err != nil || r.Active || len(liveEdgeEvidenceLines(t, s, other)) != 0 {
+		t.Errorf("the edge that met it = %+v, %v; want retired under its old key with no live evidence", r, err)
 	}
 }

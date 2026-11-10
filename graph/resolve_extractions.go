@@ -610,6 +610,17 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		allScanned, _ = g.store.ListScanExtractions(revisionID, domainKey)
 	}
 	g.scanFileIndex = buildScanFileIndex(allScanned)
+	// The index answers "what type is the node of this file" for a reference
+	// from another file (or from the file to itself), and Phase 2 answers it
+	// for the file's own facts. Both read the same from_type, so both read it
+	// through the registry: with a raw "service" here and "provider" there the
+	// two asked ensureNodeID for one file under two keys, and the node was
+	// re-keyed back and forth while callers still held the key it had left.
+	for path, t := range g.scanFileIndex.byPath {
+		if t != "" {
+			g.scanFileIndex.byPath[path], _ = NormalizeNodeType(g.reg, "code", t)
+		}
+	}
 	defer func() { g.scanFileIndex = scanFileIndex{} }()
 
 	// Snapshot the domain's own hosts (manifest infra + declared services)
@@ -1708,7 +1719,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// injection already created it. Import-map first: class names like
 			// PrismaService collide across services.
 			toKey, toID := g.resolveViaImportMapThenClassName(domainKey, revisionID, toName, g.currentFileImportMap)
-			if toID != 0 && toKey != fromNodeKey {
+			// By id: a class that calls its own method depends on nothing new,
+			// whatever key the lookup named it by.
+			if toID != 0 && toID != fromID {
 				edgeKey := fromNodeKey + "->" + toKey + ":INJECTS"
 				if _, err := g.store.UpsertEdge(store.EdgeRow{
 					EdgeKey: edgeKey, FromNodeID: fromID, ToNodeID: toID,
@@ -3551,46 +3564,12 @@ func (g *Graph) mergeExternalSystemsIntoServices(domainKey string) {
 // placeholder.
 func (g *Graph) foldEdgeInto(dup store.EdgeRow, svc store.NodeRow, toSide bool) error {
 	fromKey, toKey := dup.FromNodeKey, dup.ToNodeKey
-	fromID, toID := dup.FromNodeID, dup.ToNodeID
 	if toSide {
-		toKey, toID = svc.NodeKey, svc.NodeID
+		toKey = svc.NodeKey
 	} else {
-		fromKey, fromID = svc.NodeKey, svc.NodeID
+		fromKey = svc.NodeKey
 	}
-	twinKey := fromKey + "->" + toKey + ":" + dup.EdgeType
-	evidence, err := g.store.ListEvidenceByEdge(dup.EdgeID)
-	if err != nil {
-		return err
-	}
-	var live []store.EvidenceRow
-	for _, ev := range evidence {
-		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
-			live = append(live, ev)
-		}
-	}
-	if len(live) > 0 {
-		twin, err := g.store.GetEdgeByKey(twinKey)
-		if err != nil {
-			return err
-		}
-		if !twin.Active {
-			row := dup
-			row.EdgeID, row.EdgeKey = 0, twinKey
-			row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = fromID, fromKey, toID, toKey
-			row.Active, row.ValidFromRevisionID = true, 0
-			if _, err := g.store.UpsertEdge(row); err != nil {
-				return err
-			}
-		}
-		for _, ev := range live {
-			ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twin.EdgeID
-			ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
-			if _, err := g.store.AddEvidence(ev); err != nil {
-				return err
-			}
-		}
-	}
-	return g.store.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
+	return g.store.FoldEdgeInto(dup, fromKey+"->"+toKey+":"+dup.EdgeType)
 }
 
 // materializeExternalEndpoints creates boundary endpoint nodes for HTTP calls
