@@ -233,14 +233,14 @@ func commentedOut(path string, content []byte, mask []bool, kind string, f map[s
 		}
 		// The line alone is not enough (a doc comment above a live route):
 		// the anchor must also occur only inside comments.
-		return anchorOnlyInComments(content, mask, anchor)
+		return anchorOnlyInComments(content, mask, anchor, kind == "endpoint")
 	}
-	return anchorOnlyInComments(content, mask, anchor)
+	return anchorOnlyInComments(content, mask, anchor, kind == "endpoint")
 }
 
 // anchorOnlyInComments is true when the anchor text occurs in the file and
 // every occurrence is inside a comment.
-func anchorOnlyInComments(content []byte, mask []bool, anchor string) bool {
+func anchorOnlyInComments(content []byte, mask []bool, anchor string, bySegments bool) bool {
 	full := anchor
 	// A route with parameters ("/orders/{id}") is written other ways in code;
 	// judge only the literal head of it.
@@ -274,28 +274,49 @@ func anchorOnlyInComments(content []byte, mask []bool, anchor string) bool {
 	// A route assembled from a prefix and a decorator never appears joined in
 	// code; the joined text in a comment must not drop it when every segment
 	// is also written in live code.
-	return !segmentsInLiveCode(content, mask, full)
+	return !(bySegments && segmentsInLiveCode(content, mask, full))
 }
 
-// segmentsInLiveCode is true when the anchor is a path and each of its concrete
-// segments occurs (case-insensitive) in the content with comments blanked out,
-// the way verify matches a route declared piecewise.
+// segmentsInLiveCode is true when the route path has at least two concrete
+// segments and every one of them is a path token of a string literal in live
+// code (outside comments): bounded on each side by a quote or a slash,
+// case-sensitive. An identifier such as `items` or `OrdersController` is not a
+// route segment; a prefix literal "/orders" plus a method literal "/items" are.
 func segmentsInLiveCode(content []byte, mask []bool, anchor string) bool {
-	if !strings.Contains(anchor, "/") {
-		return false
-	}
 	segs := verify.RouteSegments(anchor)
-	if len(segs) == 0 {
+	if len(segs) < 2 {
 		return false
 	}
-	live := bytes.ToLower(content)
-	for i := range live {
-		if i < len(mask) && mask[i] && live[i] != '\n' {
-			live[i] = ' '
+	live := make([]byte, len(content))
+	for i, c := range content {
+		if i < len(mask) && mask[i] && c != '\n' {
+			c = ' '
 		}
+		live[i] = c
+	}
+	tokens := map[string]bool{}
+	for i := 0; i < len(live); i++ {
+		q := live[i]
+		if q != '"' && q != '\'' && q != '`' {
+			continue
+		}
+		j := i + 1
+		for j < len(live) && live[j] != q && (q == '`' || live[j] != '\n') {
+			if live[j] == '\\' {
+				j++
+			}
+			j++
+		}
+		if j >= len(live) || live[j] != q {
+			continue
+		}
+		for _, tok := range strings.Split(string(live[i+1:j]), "/") {
+			tokens[tok] = true
+		}
+		i = j
 	}
 	for _, s := range segs {
-		if !bytes.Contains(live, bytes.ToLower([]byte(s))) {
+		if !tokens[s] {
 			return false
 		}
 	}

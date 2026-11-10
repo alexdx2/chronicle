@@ -3,6 +3,7 @@ package headless
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -887,5 +888,87 @@ func TestRun_SinglePartStillTimesOut(t *testing.T) {
 	f := res.Files[0]
 	if f.Status != "failed" || !strings.HasPrefix(f.Error, "timeout:") {
 		t.Fatalf("file = %+v", f)
+	}
+}
+
+// halvingBackend refuses the first request with llm.ErrTruncated (after d) and
+// answers every later one after d.
+type halvingBackend struct {
+	d     time.Duration
+	calls atomic.Int64
+}
+
+func (*halvingBackend) Name() string  { return "halving" }
+func (*halvingBackend) Model() string { return "halving" }
+func (h *halvingBackend) Complete(ctx context.Context, _ llm.Request) (llm.Response, error) {
+	n := h.calls.Add(1)
+	select {
+	case <-time.After(h.d):
+	case <-ctx.Done():
+		return llm.Response{}, ctx.Err()
+	}
+	if n == 1 {
+		return llm.Response{}, fmt.Errorf("llm: halving: %w", llm.ErrTruncated)
+	}
+	return llm.Response{Text: `{"status":"extracted","facts":[]}`}, nil
+}
+
+func TestRun_TimeLimitExtendsOnHalving(t *testing.T) {
+	e := newRunEnv(t)
+	write(t, e.root, "src/half.ts", strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 90)) // ~6 KB, no window: 1 part
+	commitAll(t, e.root, "half")
+	hb := &halvingBackend{d: 45 * time.Millisecond}
+	in := e.input(hb, "src/half.ts")
+	in.FileTimeout = 100 * time.Millisecond // 3 calls x 45 ms > 1 x limit, < 2 x limit
+	res, err := Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Files[0]
+	if f.Status != "extracted" || f.Parts != 2 || hb.calls.Load() != 3 {
+		t.Fatalf("file = %+v, calls %d; want extracted in 2 parts after 3 calls", f, hb.calls.Load())
+	}
+}
+
+func TestRun_TimeoutMessageNamesEffectiveLimit(t *testing.T) {
+	e := newRunEnv(t)
+	write(t, e.root, "src/long.ts", strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 400))
+	commitAll(t, e.root, "long")
+	in := e.input(&sleepBackend{window: 12000, d: time.Second}, "src/long.ts")
+	in.FileTimeout = 50 * time.Millisecond
+	res, err := Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Files[0]
+	want := (50 * time.Millisecond * time.Duration(f.Parts)).String()
+	if f.Parts < 2 || f.Status != "failed" || !strings.Contains(f.Error, "within "+want) {
+		t.Fatalf("file = %+v; want an error naming %s", f, want)
+	}
+}
+
+func TestRun_HeaderCutIsRecorded(t *testing.T) {
+	e := newRunEnv(t)
+	body := "import { Router } from 'router-marker-line-one';\n" +
+		strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 400)
+	write(t, e.root, "src/long.ts", body)
+	commitAll(t, e.root, "long")
+	// a roomy window keeps the whole header, a tight one cuts it
+	res, err := Run(context.Background(), e.input(&windowBackend{window: 12000}, "src/long.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := res.Files[0]; f.Parts < 2 || f.HeaderCut {
+		t.Fatalf("roomy window: %+v", f)
+	}
+	e2 := newRunEnv(t)
+	write(t, e2.root, "src/long.ts", body)
+	commitAll(t, e2.root, "long")
+	res, err = Run(context.Background(), e2.input(&windowBackend{window: 8000}, "src/long.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := res.Files[0]; f.Parts < 2 || !f.HeaderCut {
+		t.Fatalf("tight window: %+v; want HeaderCut", f)
 	}
 }

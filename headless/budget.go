@@ -277,3 +277,19 @@ func partPrefix(header []byte, off int) string {
 	}
 	return partHeaderMarker + string(header) + "\n"
 }
+
+// piece is a part of a file with the byte offset where it starts.
+type piece struct {
+	data []byte
+	off  int
+}
+
+// piecesAt tags consecutive parts of a file, the first starting at base.
+func piecesAt(parts [][]byte, base int) []piece {
+	out := make([]piece, len(parts))
+	for i, p := range parts {
+		out[i] = piece{data: p, off: base}
+		base += len(p)
+	}
+	return out
+}

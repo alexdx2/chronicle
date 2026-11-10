@@ -180,3 +180,29 @@ def listing():
 		t.Fatalf("a route that only a comment mentions was kept (%d): %s", dropped, out)
 	}
 }
+
+func TestSanitize_SegmentsNeedLiveStringLiterals(t *testing.T) {
+	drop := []struct{ name, file, src, fact string }{
+		{"identifiers items/users", "a.ts", "const users = 1;\nconst items = 2;\n// GET /users/items\n",
+			`{"kind":"endpoint","method":"GET","target":"/users/items"}`},
+		{"single segment, controller class", "a.cs", "class OrdersController {}\n// GET /orders\n",
+			`{"kind":"endpoint","method":"GET","target":"/orders"}`},
+		{"param path, controller class", "a.cs", "class OrdersController {}\n// GET /orders/:id\n",
+			`{"kind":"endpoint","method":"GET","target":"/orders/:id"}`},
+		{"substrings of identifiers", "a.ts", "const capital = 1;\nconst pingable = 2;\n// GET /api/ping\n",
+			`{"kind":"endpoint","method":"GET","target":"/api/ping"}`},
+		{"calls_endpoint is not by segments", "a.py", "router = APIRouter(prefix=\"/orders\")\n@router.get(\"/items\")\n# calls /orders/items\n",
+			`{"kind":"calls_endpoint","method":"GET","target":"/orders/items"}`},
+	}
+	for _, c := range drop {
+		_, d := sanitizeFacts(c.file, []byte(c.src), json.RawMessage("["+c.fact+"]"))
+		if d != 1 {
+			t.Errorf("%s: kept a route that only a comment holds", c.name)
+		}
+	}
+	nest := "@Controller('orders')\nclass C {\n  // GET /orders/items\n  @Get('items')\n  list() {}\n}\n"
+	_, d := sanitizeFacts("c.ts", []byte(nest), json.RawMessage(`[{"kind":"endpoint","method":"GET","target":"/orders/items"}]`))
+	if d != 0 {
+		t.Errorf("NestJS controller + method literal was dropped")
+	}
+}

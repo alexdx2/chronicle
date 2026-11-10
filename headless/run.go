@@ -99,6 +99,9 @@ type FileUsage struct {
 	Bytes int64 `json:"bytes,omitempty"`
 	// Parts is the number of window parts the file was sent in (1 = whole).
 	Parts int `json:"parts,omitempty"`
+	// HeaderCut is set when a part after the first went out with the file header
+	// cut short or left out because the window had no room for all of it.
+	HeaderCut bool `json:"header_cut,omitempty"`
 	// Facts is the number of the model's facts left after sanitizeFacts and
 	// the commit's cleaner.
 	Facts int `json:"facts,omitempty"`
@@ -653,6 +656,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		// otherwise the runtime would drop the start of the prompt (the schema).
 		chunks := [][]byte{content}
 		header := partHeader(content)
+		fullHeader := len(header)
 		if fixed := BuildPrompt(sys, item.FilePath, nil, cands); window > 0 {
 			// Every part after the first carries the header: reserve room for it.
 			// In a tight window the header is cut to a quarter of the room the
@@ -669,6 +673,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 			}
 		}
 		parts := len(chunks)
+		queue := piecesAt(chunks, 0)
 		// The time limit is per part: it is set once the number of parts is
 		// known and grows when a part is halved.
 		fctx, cancelCtx := context.WithCancel(ctx)
@@ -684,20 +689,19 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 			cancelCtx()
 		}()
 		var answers []*parsedAnswer
-		queue := chunks
 		labelled := len(chunks) > 1
 		for len(queue) > 0 {
-			chunk := queue[0]
+			chunk, off := queue[0].data, queue[0].off
 			queue = queue[1:]
 			ci, total := len(answers), len(answers)+1+len(queue)
-			// Every piece is a subslice of content that keeps its capacity, so
-			// the capacity difference is where the piece starts in the file.
-			off := cap(content) - cap(chunk)
 			creq := req
 			if labelled {
 				chunkCands := cands
 				if ci > 0 {
 					chunkCands = nil // the deterministic list belongs to the whole file; send it once
+				}
+				if off > 0 && len(header) < fullHeader {
+					fu.HeaderCut = true
 				}
 				creq = BuildPrompt(sys, item.FilePath, chunk, chunkCands)
 				creq.MaxTokens = maxTokens
@@ -712,7 +716,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 					// in halves. Halving ends at minChunkBytes, so a model that
 					// never stops repeating itself still fails below.
 					if halves := splitLines(chunk, (len(chunk)+1)/2); len(halves) > 1 {
-						queue = append(append(make([][]byte, 0, len(halves)+len(queue)), halves...), queue...)
+						queue = append(append(make([]piece, 0, len(halves)+len(queue)), piecesAt(halves, off)...), queue...)
 						parts += len(halves) - 1
 						if limit != nil {
 							deadline = deadline.Add(in.FileTimeout * time.Duration(len(halves)-1))
@@ -725,7 +729,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 				}
 				if failed == "cancelled" && ctx.Err() == nil && fctx.Err() != nil {
 					// The file's own limit ended, not the run.
-					fail("failed", fmt.Sprintf("timeout: no answer within %s", in.FileTimeout))
+					fail("failed", fmt.Sprintf("timeout: no answer within %s", in.FileTimeout*time.Duration(parts)))
 					answers = nil
 					break
 				}
