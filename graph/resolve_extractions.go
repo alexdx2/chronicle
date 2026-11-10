@@ -1333,6 +1333,17 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				}
 			}
 			if !resolved {
+				// The host is one of this domain's own services: the call lands
+				// on it, as the merge pass would put it. A placeholder minted
+				// here would be merged into an edge that may already exist (the
+				// file was read before, or it also states calls_service), and
+				// the evidence written below would then stay on the placeholder.
+				if svc := g.ownServiceByName(domainKey, targetName); svc != nil {
+					toNodeKey, toID = svc.NodeKey, svc.NodeID
+					resolved, aliasLocal = true, true
+				}
+			}
+			if !resolved {
 				// No alias match — create external_system node
 				toNodeKey = canonicalNodeKey("service:external_system:" + domainKey + ":" + targetName)
 				toID = g.ensureNodeID(domainKey, revisionID, toNodeKey, targetName, "")
@@ -2644,6 +2655,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 		// Find parent node by name in the domain
 		parentNode := g.findNodeByNameInDomain(domainKey, fact.To)
+		if parentNode != nil && parentNode.NodeType == "external_system" {
+			// A placeholder for one of the domain's own services is not the
+			// parent: the service is.
+			if svc := g.ownServiceByName(domainKey, parentNode.Name); svc != nil {
+				parentNode = svc
+			}
+		}
 		if parentNode == nil {
 			// Parent not found — store a discovery warning
 			g.store.AddDiscovery(store.Discovery{
@@ -3403,13 +3421,40 @@ func classifyProviderRole(name string) string {
 	}
 }
 
-// mergeExternalSystemsIntoServices repoints CALLS_SERVICE edges from
-// external_system nodes to in-domain service nodes with the same normalized
-// name, then removes the redundant external node. HTTP calls between a
-// domain's own services are internal — minting an external system for them
-// makes the C1 diagram show the system's own services as outsiders.
+// ownServiceByName returns the active service node of domainKey whose name is
+// name up to separators (tom-api == tom_api), or nil. It is the rule
+// mergeExternalSystemsIntoServices applies after the fact, asked while a call
+// is being resolved.
+func (g *Graph) ownServiceByName(domainKey, name string) *store.NodeRow {
+	want := flattenName(name)
+	if want == "" {
+		return nil
+	}
+	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service", Status: "active"})
+	if err != nil {
+		return nil
+	}
+	for i := range nodes {
+		if flattenName(nodes[i].Name) == want {
+			return &nodes[i]
+		}
+	}
+	return nil
+}
+
+// mergeExternalSystemsIntoServices moves the edges of an external_system node
+// onto the in-domain service node with the same normalized name, then removes
+// the redundant external node. HTTP calls between a domain's own services are
+// internal — minting an external system for them makes the C1 diagram show the
+// system's own services as outsiders.
 // Runs as a post-pass because service nodes (declares_service facts) may
 // resolve after the http_call facts that referenced them.
+//
+// No active edge is left on the node it deletes: an edge whose twin on the
+// service already exists is folded into the twin (its live evidence is restated
+// there, then it is deactivated). An active edge with live evidence on a deleted
+// node is a state the journal cannot replay: node status is derived from
+// evidence, and the replayed node comes back.
 func (g *Graph) mergeExternalSystemsIntoServices(domainKey string) {
 	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey})
 	if err != nil {
@@ -3420,7 +3465,10 @@ func (g *Graph) mergeExternalSystemsIntoServices(domainKey string) {
 	for _, n := range nodes {
 		switch n.NodeType {
 		case "service":
-			services[flattenName(n.Name)] = n
+			// An active service wins the name over a retired one.
+			if cur, ok := services[flattenName(n.Name)]; !ok || (cur.Status != "active" && n.Status == "active") {
+				services[flattenName(n.Name)] = n
+			}
 		case "external_system":
 			externals = append(externals, n)
 		}
@@ -3428,24 +3476,81 @@ func (g *Graph) mergeExternalSystemsIntoServices(domainKey string) {
 	active := true
 	for _, ext := range externals {
 		svc, ok := services[flattenName(ext.Name)]
-		if !ok {
+		if !ok || svc.Status == "stale" || svc.Status == "deleted" {
 			continue
 		}
-		edges, _ := g.store.ListEdges(store.EdgeFilter{Active: &active})
-		for _, e := range edges {
-			if e.ToNodeKey != ext.NodeKey {
-				continue
+		for _, f := range []store.EdgeFilter{
+			{ToNodeID: ext.NodeID, Active: &active},
+			{FromNodeID: ext.NodeID, Active: &active},
+		} {
+			edges, _ := g.store.ListEdges(f)
+			for _, e := range edges {
+				var r store.EdgeRepoint
+				if e.ToNodeID == ext.NodeID {
+					r.NewToNodeID, r.NewToNodeKey = svc.NodeID, svc.NodeKey
+				} else {
+					r.NewFromNodeID, r.NewFromNodeKey = svc.NodeID, svc.NodeKey
+				}
+				err := g.store.RepointEdge(e.EdgeID, r)
+				if errors.Is(err, store.ErrEdgeKeyConflict) {
+					err = g.foldEdgeInto(e, svc, e.ToNodeID == ext.NodeID)
+				}
+				g.noteEvidenceErr(err)
 			}
-			err := g.store.RepointEdge(e.EdgeID, store.EdgeRepoint{
-				NewToNodeID: svc.NodeID, NewToNodeKey: svc.NodeKey,
-			})
-			if errors.Is(err, store.ErrEdgeKeyConflict) {
-				continue // an edge to the real service already exists — keep behavior: leave this one as-is
-			}
-			g.noteEvidenceErr(err)
 		}
-		g.noteEvidenceErr(g.store.SetNodeStatus(ext.NodeID, "deleted"))
+		if ext.Status != "deleted" {
+			g.noteEvidenceErr(g.store.SetNodeStatus(ext.NodeID, "deleted"))
+		}
 	}
+}
+
+// foldEdgeInto merges dup, an edge on an external_system placeholder, into the
+// edge of the same type that already exists on the service svc: dup's live
+// positive evidence is restated on that edge (which is switched on again if it
+// was retired) and dup is deactivated. toSide says which end of dup is the
+// placeholder.
+func (g *Graph) foldEdgeInto(dup store.EdgeRow, svc store.NodeRow, toSide bool) error {
+	fromKey, toKey := dup.FromNodeKey, dup.ToNodeKey
+	fromID, toID := dup.FromNodeID, dup.ToNodeID
+	if toSide {
+		toKey, toID = svc.NodeKey, svc.NodeID
+	} else {
+		fromKey, fromID = svc.NodeKey, svc.NodeID
+	}
+	twinKey := fromKey + "->" + toKey + ":" + dup.EdgeType
+	evidence, err := g.store.ListEvidenceByEdge(dup.EdgeID)
+	if err != nil {
+		return err
+	}
+	var live []store.EvidenceRow
+	for _, ev := range evidence {
+		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
+			live = append(live, ev)
+		}
+	}
+	if len(live) > 0 {
+		twin, err := g.store.GetEdgeByKey(twinKey)
+		if err != nil {
+			return err
+		}
+		if !twin.Active {
+			row := dup
+			row.EdgeID, row.EdgeKey = 0, twinKey
+			row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = fromID, fromKey, toID, toKey
+			row.Active, row.ValidFromRevisionID = true, 0
+			if _, err := g.store.UpsertEdge(row); err != nil {
+				return err
+			}
+		}
+		for _, ev := range live {
+			ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twin.EdgeID
+			ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
+			if _, err := g.store.AddEvidence(ev); err != nil {
+				return err
+			}
+		}
+	}
+	return g.store.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
 }
 
 // materializeExternalEndpoints creates boundary endpoint nodes for HTTP calls
