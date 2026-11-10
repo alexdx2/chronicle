@@ -624,6 +624,34 @@ func (s *Store) MarkStaleNodes(domainKey string, revisionID int64) (int64, error
 	return int64(len(subjects)), nil
 }
 
+// RetireNode marks one active node stale and journals the transition, and
+// stales its evidence in the same write so the derived status stays coherent
+// (a stale node with valid evidence recomputes back to active). No-op for a
+// node that is not active. Returns whether the node was retired.
+func (s *Store) RetireNode(nodeID, revisionID int64) (bool, error) {
+	var key, domain string
+	err := s.db.QueryRow(`SELECT node_key, domain_key FROM graph_nodes WHERE node_id=? AND status='active'`, nodeID).Scan(&key, &domain)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("RetireNode lookup: %w", err)
+	}
+	if _, err := s.db.Exec(`UPDATE graph_nodes SET status='stale' WHERE node_id=? AND status='active'`, nodeID); err != nil {
+		return false, fmt.Errorf("RetireNode update: %w", err)
+	}
+	if err := s.appendEvent(journalEvent{
+		DomainKey: domain, RevisionID: revisionID, Kind: EvNodeStatus, Key: key,
+		Fields: map[string]any{"status": "stale"},
+	}); err != nil {
+		return false, err
+	}
+	if err := s.markEvidenceStatusForOwner("node", nodeID, key, "stale"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // nullableStr returns nil for empty strings so they're stored as NULL.
 func nullableStr(s string) any {
 	if s == "" {

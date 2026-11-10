@@ -543,6 +543,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	}
 	g.pendingExtEndpoints = nil
 	g.evidenceErr = nil
+	g.ensuredNodeIDs = map[int64]bool{}
+	defer func() { g.ensuredNodeIDs = nil }()
 
 	// Collect all facts across all files
 	var allFiles []fileFacts
@@ -637,6 +639,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		// This allows provides/parent resolution to consult this file's imports first,
 		// making CONTAINS edges deterministic and immune to same-class-name collisions.
 		g.currentFileImportMap = buildFileImportMap(ff.filePath, ff.facts)
+		g.currentFilePkgImports = buildFilePackageImports(ff.facts)
 		g.currentFilePath = ff.filePath
 		g.detSetFile(ff.filePath, ff.extractionID)
 		// Definitions before references within a file: a model_relation processed
@@ -668,6 +671,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			}
 		}
 		g.currentFileImportMap = nil
+		g.currentFilePkgImports = nil
 		g.currentFilePath = ""
 	}
 
@@ -718,6 +722,14 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// Everything past this point is derived from the graph, not read out of a
 	// file — nothing more is attributed to an extraction.
 	g.detSetFile("", 0)
+
+	// A fact the verifier rejected at creation leaves its edge inactive, but
+	// the node it named was minted by the ensure-node path with a row of its
+	// own. Retire those before the passes below read the node set: an
+	// external_system that is gone cannot be materialized into an endpoint.
+	if err := g.retireRejectedOnlyNodes(domainKey, revisionID); err != nil {
+		return nil, err
+	}
 
 	// Post-resolve: detect module nodes from graph structure and fix edge types.
 	// A module = node with ≥2 outbound import edges, 0 endpoints, 0 service actions.
@@ -1647,6 +1659,18 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				counts.evidence++
 			}
 			return counts, nil, nil
+		}
+
+		// A bare identifier is a function or variable, not a service: it
+		// names a boundary only when the graph already knows it as one.
+		// A class-shaped name (PaymentGateway) is how a typed client is
+		// written in code, so it keeps its boundary; the rule is for the
+		// function and variable shapes (getDb, update_state, _call).
+		if bareIdentifierRe.MatchString(toName) && !(toName[0] >= 'A' && toName[0] <= 'Z') && !g.callsServiceTargetKnown(domainKey, toName) {
+			return counts, &UnresolvedRef{
+				FromFile: filePath, Kind: "calls_service", Target: toName,
+				Reason: "bare identifier names no service, alias, configured host or imported package",
+			}, nil
 		}
 
 		// Try service layer first (service:service:domain:name)
@@ -2875,6 +2899,14 @@ func (g *Graph) findNodeByNameInDomain(domainKey, name string) *store.NodeRow {
 // If the exact key doesn't exist but a stem-based node with the same name does,
 // merges by updating the old node's key to the new path-based key.
 func (g *Graph) ensureNodeID(domainKey string, revisionID int64, nodeKey, name, filePath string) int64 {
+	id := g.ensureNodeIDInner(domainKey, revisionID, nodeKey, name, filePath)
+	if id != 0 && g.ensuredNodeIDs != nil {
+		g.ensuredNodeIDs[id] = true
+	}
+	return id
+}
+
+func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, name, filePath string) int64 {
 	// SQ-Contract 3: the single chokepoint every resolve-pipeline key flows
 	// through, so it is where the canonical spelling is enforced. Callers
 	// already build canonical keys via canonicalNodeKey; this is the guard
@@ -6445,4 +6477,139 @@ func channelEvidence(fact Fact, rawTo string) string {
 		return fact.EvidenceText
 	}
 	return evidenceSubstring(rawTo, fact.To)
+}
+
+// bareIdentifierRe matches a name that could be a function or variable.
+var bareIdentifierRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// buildFilePackageImports lists what a file imports from outside the
+// repository: each named symbol and the package's own stem.
+func buildFilePackageImports(facts []Fact) map[string]bool {
+	var m map[string]bool
+	for _, f := range facts {
+		if f.Kind != "import" || f.To == "" || strings.HasPrefix(f.To, ".") || strings.HasPrefix(f.To, "/") {
+			continue
+		}
+		if m == nil {
+			m = map[string]bool{}
+		}
+		for _, sym := range f.Symbols {
+			m[sym] = true
+		}
+		if stem := inferNameFromImport(f.To); stem != "" {
+			m[stem] = true
+		}
+	}
+	return m
+}
+
+// callsServiceTargetKnown reports whether a bare-identifier calls_service
+// target is something the graph or the configuration knows as a service
+// boundary: a service node, an external system already minted for the name,
+// a DNS/service alias of a service, a configured host, or a symbol the file
+// imports from another package.
+func (g *Graph) callsServiceTargetKnown(domainKey, name string) bool {
+	if g.currentFilePkgImports[name] {
+		return true
+	}
+	for _, key := range []string{
+		canonicalNodeKey("service:service:" + domainKey + ":" + normalizePackageName(name)),
+		canonicalNodeKey("service:external_system:" + domainKey + ":" + name),
+	} {
+		if n, _ := g.store.GetNodeByKey(key); n != nil && n.Status != "deleted" && n.Status != "stale" {
+			return true
+		}
+	}
+	if aliases, err := g.store.ListAliasesByNormalizedAnyKind(strings.ToLower(name)); err == nil {
+		for _, a := range aliases {
+			if n, err := g.store.GetNodeByID(a.NodeID); err == nil && n.Layer == "service" {
+				return true
+			}
+		}
+	}
+	if c := g.domainConfig; c != nil {
+		for _, e := range c.Entries {
+			if strings.EqualFold(e.Host, name) || strings.EqualFold(e.Key, name) {
+				return true
+			}
+		}
+		for _, a := range c.Aliases {
+			if strings.EqualFold(a.Host, name) || strings.EqualFold(a.Service, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// retireRejectedOnlyNodes retires, through the store, every node this resolve
+// named whose only positive support is the ensure-node creation row and whose
+// every incoming edge is inactive with rejected evidence: the model's fact
+// was refuted by the file, so nothing but the resolver's own bookkeeping
+// holds the node up.
+func (g *Graph) retireRejectedOnlyNodes(domainKey string, revisionID int64) error {
+	ids := make([]int64, 0, len(g.ensuredNodeIDs))
+	for id := range g.ensuredNodeIDs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		n, err := g.store.GetNodeByID(id)
+		if err != nil || n.DomainKey != domainKey || n.Status != "active" {
+			continue
+		}
+		evs, err := g.store.ListEvidenceByNode(id)
+		if err != nil {
+			return err
+		}
+		onlyEnsure := true
+		for _, ev := range evs {
+			if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
+				continue
+			}
+			if ev.EvidenceStatus == "stale" || ev.EvidenceStatus == "superseded" || ev.EvidenceStatus == "invalidated" {
+				continue
+			}
+			if ev.ExtractorID != "chronicle:resolve:ensure_node" {
+				onlyEnsure = false
+				break
+			}
+		}
+		if !onlyEnsure {
+			continue
+		}
+		in, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: id})
+		if err != nil || len(in) == 0 {
+			continue
+		}
+		allRejected := true
+		for _, e := range in {
+			if e.Active || !edgeEvidenceAllRejected(g.store, e.EdgeID) {
+				allRejected = false
+				break
+			}
+		}
+		if !allRejected {
+			continue
+		}
+		if _, err := g.store.RetireNode(id, revisionID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// edgeEvidenceAllRejected is true when the edge has evidence and every row of
+// it was rejected by the verifier.
+func edgeEvidenceAllRejected(s *store.Store, edgeID int64) bool {
+	evs, err := s.ListEvidenceByEdge(edgeID)
+	if err != nil || len(evs) == 0 {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.VerificationStatus != "rejected" {
+			return false
+		}
+	}
+	return true
 }

@@ -35,6 +35,14 @@ type Graph struct {
 	// the module's own import declarations before falling back to class-name heuristics.
 	// symbol → resolved file path (no extension, relative to module file dir)
 	currentFileImportMap map[string]string
+	// currentFilePkgImports holds the symbols (and package stems) the file
+	// being resolved imports from outside the repository: a call that names
+	// one of them reaches another package, not a local function.
+	currentFilePkgImports map[string]bool
+	// ensuredNodeIDs are the nodes the facts of this resolve named through the
+	// ensure-node path; the end-of-resolve pass looks at them for rejected-only
+	// support.
+	ensuredNodeIDs map[int64]bool
 
 	// currentFilePath is the file whose facts are being resolved; it tells
 	// path-or-package decisions (resolveClassNameTarget) which language the
