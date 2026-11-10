@@ -197,8 +197,14 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	in.Files = dedupe(in.Files)
 	if len(in.Files) == 0 {
 		// An empty scope would mean "no filter" to discovery: refuse to
-		// send the whole domain to the model.
-		return &RunResult{Files: []FileUsage{}, Limitations: []string{"no files to extract"}}, nil
+		// send the whole domain to the model. Readings an interrupted run left
+		// unresolved still get resolved (and what they no longer state
+		// retired): that needs no model call.
+		if pending, err := HasPendingReadings(in.G, in.Domain, in.HeadSHA); err != nil {
+			return nil, err
+		} else if !pending {
+			return &RunResult{Files: []FileUsage{}, Limitations: []string{"no files to extract"}}, nil
+		}
 	}
 	if in.MaxFileBytes <= 0 {
 		in.MaxFileBytes = defaultMaxFileBytes
@@ -219,17 +225,21 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("headless: create scan run: %w", err)
 	}
-	disc, err := g.DiscoverFilesOpts(in.RepoRoot, in.Domain, rev, in.Manifest, graph.DiscoverOpts{VotesNeeded: 1, Files: in.Files})
-	if err != nil {
-		return nil, fmt.Errorf("headless: discover: %w", err)
+	var discFiles []string
+	if len(in.Files) > 0 {
+		disc, err := g.DiscoverFilesOpts(in.RepoRoot, in.Domain, rev, in.Manifest, graph.DiscoverOpts{VotesNeeded: 1, Files: in.Files})
+		if err != nil {
+			return nil, fmt.Errorf("headless: discover: %w", err)
+		}
+		discFiles = disc.Files
 	}
-	if err := st.TransitionScanRun(runID, "phase1_extract", len(disc.Files)); err != nil {
+	if err := st.TransitionScanRun(runID, "phase1_extract", len(discFiles)); err != nil {
 		return nil, fmt.Errorf("headless: scan run: %w", err)
 	}
 
 	res := &RunResult{RevisionID: rev, Model: model, Commit: &mcpserver.OutboxCommitResult{}}
 	discovered := map[string]bool{}
-	for _, f := range disc.Files {
+	for _, f := range discFiles {
 		discovered[f] = true
 	}
 	for _, f := range in.Files {
@@ -286,7 +296,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		return nil
 	}
 	waves := 0
-	for {
+	for len(in.Files) > 0 {
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
@@ -340,7 +350,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			}
 		}
 	}
-	if pending, err := st.CountPendingObligations(rev, "scan_file"); err == nil && pending > 0 {
+	if pending, err := st.CountPendingObligations(rev, "scan_file"); len(in.Files) > 0 && err == nil && pending > 0 {
 		return fail(fmt.Errorf("headless: %d obligations still claimed by a previous run; retry after the claim TTL or on a new head", pending))
 	}
 
@@ -391,6 +401,23 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		res.Limitations = append(res.Limitations, "nothing to extract: all files already satisfied for this head")
 	}
 	return res, nil
+}
+
+// HasPendingReadings says whether readings of domain are waiting to be
+// resolved at the tree of head: rows of the head's own revision, or of other
+// revisions made from the content now in the tree.
+func HasPendingReadings(g *graph.Graph, domain, head string) (bool, error) {
+	var rev int64
+	if r, err := g.Store().GetRevisionBySHA(domain, head); err == nil && r != nil {
+		rev = r.RevisionID
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, fmt.Errorf("headless: look up revision: %w", err)
+	}
+	files, err := g.ResolvableFiles(domain, rev)
+	if err != nil {
+		return false, fmt.Errorf("headless: list readings to resolve: %w", err)
+	}
+	return len(files) > 0, nil
 }
 
 // rereadFiles lists the files this run read to the end: a failed, cancelled or

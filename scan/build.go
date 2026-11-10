@@ -645,7 +645,7 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	if r.o.OnPlan != nil {
 		r.o.OnPlan(Plan{Domain: d.Key, InScope: len(candidates), AlreadyCovered: len(done), ToSend: len(todo)})
 	}
-	if len(todo) > 0 {
+	if len(todo) > 0 || len(r.pendingReadings(d)) > 0 {
 		r.extracted = nil
 		if err := r.extract(ctx, d, todo, &dr, guide); err != nil {
 			return err

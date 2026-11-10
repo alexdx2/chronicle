@@ -317,7 +317,8 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err != nil {
 		return err
 	}
-	todo, done = forceConfigConsumers(r.o.RepoRoot, table, list, todo, done)
+	pending := r.pendingReadings(d)
+	todo, done = forceConfigConsumers(r.o.RepoRoot, table, list, todo, done, pending)
 	dr.AlreadyCovered = len(done)
 	dr.Sent = len(todo)
 	if err := reopenObligations(st, d.Key, r.head, done); err != nil {
@@ -336,6 +337,13 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 		dr.Sent = 0
 		r.addExtra("semantic extraction not run (structural pass only)")
 	case len(todo) == 0:
+		// Readings an interrupted run left unresolved are resolved (and what
+		// they no longer state retired) although nothing is left to send.
+		if len(pending) > 0 {
+			if err := r.extract(ctx, d, nil, &dr, guide); err != nil {
+				return err
+			}
+		}
 		r.addExtra("nothing to extract: every in-scope file already covered at its current blob")
 	default:
 		if err := r.extract(ctx, d, todo, &dr, guide); err != nil {
@@ -355,19 +363,41 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	return ctx.Err()
 }
 
+// pendingReadings lists the files of d whose readings wait to be resolved at
+// the current tree (an earlier run was cut before its resolve).
+func (r *fullRun) pendingReadings(d manifest.DomainEntry) []string {
+	var rev int64
+	if row, err := r.g.Store().GetRevisionBySHA(d.Key, r.head); err == nil && row != nil {
+		rev = row.RevisionID
+	}
+	files, err := r.g.ResolvableFiles(d.Key, rev)
+	if err != nil {
+		return nil
+	}
+	return files
+}
+
 // forceConfigConsumers moves the consumers of a config file that is about to be
-// read again from done to todo, as the snapshot build does: a call whose
-// address comes from the config rests on a config_value row that only
-// resolving its consumer rewrites, so re-reading the config alone would retire
-// a call whose code and value did not change.
-func forceConfigConsumers(root string, table *graph.ConfigHosts, list, todo, done []string) ([]string, []string) {
+// read again, or whose reading is waiting to be resolved, from done to todo, as
+// the snapshot build does: a call whose address comes from the config rests on
+// a config_value row that only resolving its consumer rewrites, so re-reading
+// the config alone would retire a call whose code and value did not change. A
+// consumer whose own reading is pending resolve restates the row already.
+func forceConfigConsumers(root string, table *graph.ConfigHosts, list, todo, done, pending []string) ([]string, []string) {
 	changed := map[string]bool{}
 	for _, p := range todo {
 		if IsConfigFile(p) {
 			changed[p] = true
 		}
 	}
-	if len(changed) == 0 {
+	inPending := map[string]bool{}
+	for _, p := range pending {
+		inPending[p] = true
+		if IsConfigFile(p) {
+			changed[p] = true
+		}
+	}
+	if len(changed) == 0 || len(done) == 0 {
 		return todo, done
 	}
 	force := map[string]bool{}
@@ -383,7 +413,7 @@ func forceConfigConsumers(root string, table *graph.ConfigHosts, list, todo, don
 	}
 	var still []string
 	for _, p := range done {
-		if force[p] && !inTodo[p] {
+		if force[p] && !inTodo[p] && !inPending[p] {
 			todo = append(todo, p)
 		} else {
 			still = append(still, p)
