@@ -81,7 +81,7 @@ const diffEdgesQ = `
 const diffEvidenceQ = `
 	SELECT COALESCE(evidence_uid, CAST(evidence_id AS TEXT)) AS uid,
 	       MIN(target_kind), MIN(source_kind), MIN(COALESCE(file_path,'')), MIN(COALESCE(line_start,0)),
-	       MIN(extractor_id), MIN(evidence_polarity), MIN(evidence_status), MAX(evidence_status), COUNT(*)
+	       MIN(extractor_id), MIN(evidence_polarity), MIN(evidence_status), MAX(evidence_status), MIN(COALESCE(verification_status,'')), MAX(COALESCE(verification_status,'')), COUNT(*)
 	FROM graph_evidence
 	WHERE (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)
 	GROUP BY uid

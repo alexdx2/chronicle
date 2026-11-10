@@ -26,32 +26,19 @@ func gitIn(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// verifyJournal does what `chronicle journal verify` does: flush, replay the
-// journal into a temp db, recompute derived trust there, diff against live.
+// verifyJournal runs the same validator as `chronicle journal verify`.
 func verifyJournal(t *testing.T, g *graph.Graph) {
 	t.Helper()
-	live := g.Store()
-	if _, err := live.FlushJournal(); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	replayed, err := store.Open(filepath.Join(t.TempDir(), "replay.db"))
+	res, err := g.VerifyJournal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer replayed.Close()
-	if _, err := replayed.ReplayJournal(filepath.Join(live.Dir(), "events")); err != nil {
-		t.Fatalf("replay: %v", err)
+	if res.NoJournal {
+		t.Fatal("no journal written")
 	}
-	if err := graph.New(replayed, g.Registry()).RecalculateAllTrust(); err != nil {
-		t.Fatal(err)
-	}
-	diff, err := store.DiffGraphStores(live, replayed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !diff.Clean() {
+	if d := res.Diff; !d.Clean() {
 		t.Errorf("replay diverges from live db (%d only-live, %d only-replay, %d changed)\n%s",
-			len(diff.OnlyInA), len(diff.OnlyInB), len(diff.Changed), diff.String())
+			len(d.OnlyInA), len(d.OnlyInB), len(d.Changed), d.String())
 	}
 }
 
@@ -63,9 +50,7 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	}
 	root := t.TempDir()
 	src := filepath.Join("..", "fixtures", "tom-and-jerry")
-	if out, err := exec.Command("cp", "-r", src+"/.", root).CombinedOutput(); err != nil {
-		t.Fatalf("copy fixture: %v %s", err, out)
-	}
+	copyTree(t, src, root)
 	os.RemoveAll(filepath.Join(root, ".depbot"))
 	gitIn(t, root, "init", "-q", "-b", "main")
 	gitIn(t, root, "add", "-A")
@@ -78,7 +63,10 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	reg, _ := registry.LoadDefaults()
+	reg, err := registry.LoadDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
 	g := graph.New(st, reg)
 	backend := llm.NewFake(filepath.Join("testdata", "journal-scan"))
 	opts := scan.FullOptions{RepoRoot: root, ProjectPath: "tom-and-jerry", Backend: backend, Concurrency: 1}
@@ -92,8 +80,13 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	mustStatus(t, g, topicKey, "stale")
 	verifyJournal(t, g)
 
-	// Second run: the producer loses its topic literal (its fact is retired),
-	// and the previously invented topic becomes true (its node is revived).
+	const producerEdge = "code:provider:tom-and-jerry:arena-api/src/arena/battle-result-producer->contract:topic:tom-and-jerry:battle-results:PUBLISHES_TOPIC"
+	mustEdgeActive(t, g, producerEdge, true)
+
+	// Second run: the producer loses its topic literal, so the model restating
+	// the fact is rejected by the verifier and the edge is retired while the
+	// topic stays active (two consumers still state it); the previously
+	// invented battle-started topic becomes true (its node is revived).
 	edit := func(rel, from, to string) {
 		p := filepath.Join(root, rel)
 		b, err := os.ReadFile(p)
@@ -118,6 +111,8 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	}
 	mustStatus(t, g, topicKey, "active")
 	mustStatus(t, g, notifKey, "stale")
+	mustEdgeActive(t, g, producerEdge, false)
+	mustStatus(t, g, "contract:topic:tom-and-jerry:battle-results", "active")
 	verifyJournal(t, g)
 }
 
@@ -129,5 +124,16 @@ func mustStatus(t *testing.T, g *graph.Graph, key, want string) {
 	}
 	if n.Status != want {
 		t.Errorf("node %s status = %s, want %s (the scenario no longer exercises its path)", key, n.Status, want)
+	}
+}
+
+func mustEdgeActive(t *testing.T, g *graph.Graph, key string, want bool) {
+	t.Helper()
+	e, err := g.Store().GetEdgeByKey(key)
+	if err != nil {
+		t.Fatalf("edge %s: %v", key, err)
+	}
+	if e.Active != want {
+		t.Errorf("edge %s active = %v, want %v", key, e.Active, want)
 	}
 }

@@ -200,7 +200,7 @@ func PositiveConfidence(evidence []store.EvidenceRow) float64 {
 		if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
 			continue
 		}
-		if e.VerificationStatus == "rejected" || e.VerificationStatus == "missing" {
+		if store.VerificationRefutes(e.VerificationStatus) {
 			continue
 		}
 		confidences = append(confidences, effectiveRowConfidence(e))
@@ -295,7 +295,7 @@ func ComputeEdgeStatus(evidence []store.EvidenceRow) string {
 				// nothing: same predicate as PositiveConfidence. It leaves
 				// allInvalidated alone, so rejected-only evidence ends up
 				// "removed" rather than "active" at confidence 0.
-				if e.VerificationStatus == "rejected" || e.VerificationStatus == "missing" {
+				if store.VerificationRefutes(e.VerificationStatus) {
 					continue
 				}
 				hasValidPositive = true
@@ -595,5 +595,5 @@ func isPositiveLive(e store.EvidenceRow) bool {
 	if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
 		return false
 	}
-	return e.VerificationStatus != "rejected" && e.VerificationStatus != "missing"
+	return !store.VerificationRefutes(e.VerificationStatus)
 }

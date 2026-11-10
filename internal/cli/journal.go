@@ -314,45 +314,17 @@ func newJournalVerifyCmd() *cobra.Command {
 			cmd.SilenceUsage = true
 
 			g := openGraph()
-			live := g.Store()
-			defer live.Close()
+			defer g.Store().Close()
 
-			if _, err := live.FlushJournal(); err != nil {
-				return fmt.Errorf("flush before verify: %w", err)
-			}
-
-			tmpDir, err := os.MkdirTemp("", "chronicle-journal-verify-*")
+			res, err := g.VerifyJournal()
 			if err != nil {
 				return err
 			}
-			defer os.RemoveAll(tmpDir)
-
-			replayed, err := store.Open(filepath.Join(tmpDir, "replay.db"))
-			if err != nil {
-				return fmt.Errorf("open replay db: %w", err)
+			if res.NoJournal {
+				fmt.Println("journal verify: no journal yet (events dir missing, nothing to replay)")
+				return nil
 			}
-			defer replayed.Close()
-
-			eventsDir := filepath.Join(live.Dir(), "events")
-			res, err := replayed.ReplayJournal(eventsDir)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					fmt.Println("journal verify: no journal yet (events dir missing, nothing to replay)")
-					return nil
-				}
-				return fmt.Errorf("replay: %w", err)
-			}
-
-			// Trust/confidence are derived, never journaled — recompute on the
-			// replayed db so derived statuses match the live db before diffing.
-			if err := graph.New(replayed, g.Registry()).RecalculateAllTrust(); err != nil {
-				return fmt.Errorf("recalculate trust on replay db: %w", err)
-			}
-
-			diff, err := store.DiffGraphStores(live, replayed)
-			if err != nil {
-				return fmt.Errorf("diff: %w", err)
-			}
+			diff := res.Diff
 			if diff.Clean() {
 				fmt.Printf("journal verify: OK — replay matches live db (%d applied, %d skipped)\n",
 					res.Applied, res.Skipped)

@@ -1799,7 +1799,7 @@ func (s *Store) EvidenceSummaries() (nodes map[int64]EvidenceSummary, edges map[
 			target, id, k = edges, eid, [2]int64{1, eid}
 		}
 		sum := target[id]
-		if verification == "rejected" || verification == "missing" {
+		if VerificationRefutes(verification) {
 			sum.Rejected++
 			target[id] = sum
 			continue
@@ -1849,4 +1849,32 @@ func (s *Store) ListEvidenceByEdgeIDs(ids []int64) (map[int64][]EvidenceRow, err
 		}
 	}
 	return out, nil
+}
+
+// refutedVerification lists the verification statuses of a positive row that
+// verification could not confirm: the claim was not found in the file
+// (rejected) or the file is gone (missing). Such a row asserts nothing, so it
+// is never live positive evidence. One definition for trust (graph/trust.go),
+// the evidence summaries and the SQL of RetireUnbackedByFiles.
+var refutedVerification = []string{"rejected", "missing"}
+
+// VerificationRefutes reports whether a row's verification status means the
+// row asserts nothing.
+func VerificationRefutes(status string) bool {
+	for _, r := range refutedVerification {
+		if status == r {
+			return true
+		}
+	}
+	return false
+}
+
+// notRefutedSQL is a predicate over alias.verification_status that holds for
+// every row that VerificationRefutes does not reject.
+func notRefutedSQL(alias string) string {
+	quoted := make([]string, len(refutedVerification))
+	for i, r := range refutedVerification {
+		quoted[i] = "'" + r + "'"
+	}
+	return "COALESCE(" + alias + ".verification_status,'') NOT IN (" + strings.Join(quoted, ",") + ")"
 }

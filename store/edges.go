@@ -704,11 +704,12 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 	for i, f := range files {
 		fileArgs[i] = f
 	}
-	const deadFrom = `EXISTS (SELECT 1 FROM graph_evidence de WHERE de.%[1]s = %[2]s.%[1]s
+	deadFrom := `EXISTS (SELECT 1 FROM graph_evidence de WHERE de.%[1]s = %[2]s.%[1]s
 		      AND de.file_path IN (%[3]s) AND de.evidence_status IN ('stale','superseded','invalidated'))
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence le WHERE le.%[1]s = %[2]s.%[1]s
 		      AND le.evidence_polarity = 'positive' AND le.evidence_status IN ('valid','revalidated')
-		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`')`
+		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`'
+		      AND ` + notRefutedSQL("le") + `)`
 
 	// A call derived from a configuration value is as live as that value: when
 	// the config row went stale and no config row is live, the unchanged code
