@@ -1397,3 +1397,35 @@ func TestFullScan_RefusedDomainWithNothingSentStatesReasonAndResends(t *testing.
 		t.Fatalf("after the refusal the files are sent again: complete=%v coverage=%+v", rep.Complete, rep.ModelCoverage)
 	}
 }
+
+func TestFullScan_RefusedDomainClearsOnSameCommitWhenTheModelAnswers(t *testing.T) {
+	files, good := corroboratedControllers(12)
+	e := newScanRepoT(t, files, true)
+	warn := "the model returned no facts for any of"
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || !strings.Contains(strings.Join(rep.QualityWarnings, "|"), warn) {
+		t.Fatalf("run 1: complete=%v warnings=%v", rep.Complete, rep.QualityWarnings)
+	}
+	if o := modelOrigins(t, e.s, "d", rep.HeadSHA); o["ast"] != 12 || o["ast+llm"] != 0 || o[""] != 0 {
+		t.Fatalf("run 1 origins = %v, want 12 parser-only facts", o)
+	}
+	for run := 2; run <= 3; run++ {
+		rep, err = FullScan(context.Background(), e.g, fullOpts(e, good))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := ModelCoverage{}
+		if run == 2 {
+			want = ModelCoverage{Sent: 12, WithFacts: 12}
+		}
+		if !rep.Complete || rep.ModelCoverage != want || strings.Contains(strings.Join(rep.QualityWarnings, "|"), warn) {
+			t.Fatalf("run %d: complete=%v coverage=%+v warnings=%v", run, rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+		}
+		if o := modelOrigins(t, e.s, "d", rep.HeadSHA); o["ast+llm"] != 12 || o["ast"] != 0 {
+			t.Fatalf("run %d origins = %v, want 12 ast+llm", run, o)
+		}
+	}
+}

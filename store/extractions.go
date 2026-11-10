@@ -145,6 +145,16 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 			s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = 'extracted', extraction_role = ? WHERE extraction_id = ?`, factsJSON, fromType, role, existingID)
 			return existingID, true, nil
 		}
+		// A stored row that holds no model fact is the parser's placeholder,
+		// not a reading to protect: the model's answer replaces it in place and
+		// the row is open again, so the next resolve reads it. A row that
+		// already holds a model fact keeps first-writer-wins below.
+		if !holdsModelFact(existingFacts) && holdsModelFact(factsJSON) {
+			if _, err := s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = 'extracted', extraction_role = ? WHERE extraction_id = ?`, factsJSON, fromType, role, existingID); err != nil {
+				return 0, false, fmt.Errorf("SaveExtraction: replace parser-only row: %w", err)
+			}
+			return existingID, true, nil
+		}
 		// Same primary fact kind already stored for this file — dedup.
 		//
 		// Scoped to the same conversation, exactly like the lookup above. The
@@ -730,14 +740,29 @@ func (s *Store) GetScanCoverage(revisionID int64, domainKey string) (total, extr
 	return total, extracted, noArch, skipped, errored, rows.Err()
 }
 
+// holdsModelFact reports whether a facts_json value holds at least one fact
+// that is not the parser's alone: origin absent, empty or "ast+llm" ("ast" is
+// a fact only the parser found). Facts that are not a flat list hold none.
+func holdsModelFact(factsJSON string) bool {
+	var list []map[string]any
+	if json.Unmarshal([]byte(factsJSON), &list) != nil {
+		return false
+	}
+	for _, f := range list {
+		if o, _ := f["origin"].(string); o != "ast" {
+			return true
+		}
+	}
+	return false
+}
+
 // ModelStatedFact reports whether the model stated anything in domainKey,
 // read from the stored readings of the files that have a coverage row of
 // extractorID with a status other than skipped and failed. A file's reading is
 // its newest scan-owned row (any role except the structural and the deps one).
 // stated: some such reading holds at least one fact that is not the parser's
 // alone — origin absent, empty or "ast+llm"; "ast" is a fact only the parser
-// found. The walk stops at the first such file. A reading whose facts are not
-// a flat list holds no such fact.
+// found (holdsModelFact). The walk stops at the first such file.
 //
 // unstored, meaningful only when stated is false, counts the covered files
 // that have no stored reading at all: a database restored from a snapshot
@@ -771,14 +796,8 @@ func (s *Store) ModelStatedFact(domainKey, extractorID string) (stated bool, uns
 			unstored++
 			continue
 		}
-		var list []map[string]any
-		if json.Unmarshal([]byte(facts.String), &list) != nil {
-			continue
-		}
-		for _, f := range list {
-			if o, _ := f["origin"].(string); o != "ast" {
-				return true, 0, nil
-			}
+		if holdsModelFact(facts.String) {
+			return true, 0, nil
 		}
 	}
 	if err := rows.Err(); err != nil {

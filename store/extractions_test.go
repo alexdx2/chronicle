@@ -214,3 +214,62 @@ func TestSaveExtraction_FlowOfOtherBlobIsANewRow(t *testing.T) {
 		t.Fatalf("same-blob flow re-commit must refresh in place, rows = %d", len(rows))
 	}
 }
+
+func TestSaveExtraction_ParserOnlyRowIsReplacedByModelAnswer(t *testing.T) {
+	s, rev := testStoreWithRevision(t)
+	first, written, err := s.SaveExtractionAt(rev, "test-domain", "a.ts", "blobA", "extracted", "controller",
+		`[{"kind":"endpoint","method":"GET","target":"/a","origin":"ast"}]`, "", "llm_single", "", 0)
+	if err != nil || !written {
+		t.Fatalf("first save: written=%v err=%v", written, err)
+	}
+	if err := s.MarkExtractionIDsResolved([]int64{first}); err != nil {
+		t.Fatal(err)
+	}
+	id, written, err := s.SaveExtractionAt(rev, "test-domain", "a.ts", "blobA", "extracted", "controller",
+		`[{"kind":"endpoint","method":"GET","target":"/a"}]`, "", "llm_single", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !written || id != first {
+		t.Fatalf("the model's answer must replace the parser-only row in place: written=%v id=%d first=%d", written, id, first)
+	}
+	rows, err := s.ListScanExtractions(rev, "test-domain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Status != "extracted" || strings.Contains(rows[0].FactsJSON, `"origin":"ast"`) || !strings.Contains(rows[0].FactsJSON, `"target":"/a"`) {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+func TestSaveExtraction_RowWithModelFactsStillDedups(t *testing.T) {
+	s, rev := testStoreWithRevision(t)
+	for _, firstFacts := range []string{
+		`[{"kind":"endpoint","method":"GET","target":"/a"}]`,
+		`[{"kind":"endpoint","method":"GET","target":"/a","origin":"ast+llm"}]`,
+		`[{"kind":"endpoint","method":"GET","target":"/p","origin":"ast"},{"kind":"endpoint","method":"GET","target":"/a"}]`,
+	} {
+		path := fmt.Sprintf("f%d.ts", len(firstFacts))
+		first, written, err := s.SaveExtractionAt(rev, "test-domain", path, "blobA", "extracted", "controller", firstFacts, "", "llm_single", "", 0)
+		if err != nil || !written {
+			t.Fatalf("first save: written=%v err=%v", written, err)
+		}
+		id, written, err := s.SaveExtractionAt(rev, "test-domain", path, "blobA", "extracted", "controller",
+			`[{"kind":"endpoint","method":"GET","target":"/other"}]`, "", "llm_single", "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if written || id != first {
+			t.Fatalf("%s: a reading that holds a model fact keeps first-writer-wins: written=%v id=%d first=%d", firstFacts, written, id, first)
+		}
+	}
+	// A parser-only answer does not replace a parser-only row either.
+	first, _, err := s.SaveExtractionAt(rev, "test-domain", "p.ts", "blobA", "extracted", "controller", `[{"kind":"endpoint","target":"/p","origin":"ast"}]`, "", "llm_single", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, written, err := s.SaveExtractionAt(rev, "test-domain", "p.ts", "blobA", "extracted", "controller", `[{"kind":"endpoint","target":"/q","origin":"ast"}]`, "", "llm_single", "", 0)
+	if err != nil || written || id != first {
+		t.Fatalf("parser-only over parser-only: written=%v id=%d first=%d err=%v", written, id, first, err)
+	}
+}
