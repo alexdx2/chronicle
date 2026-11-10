@@ -89,9 +89,7 @@ func runScanFull(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot stri
 		if err := writeJSON(w, rep); err != nil {
 			return 1, fmt.Errorf("chronicle scan: write report: %w", err)
 		}
-		c := rep.ModelCoverage
-		fmt.Fprintf(os.Stderr, "model_coverage: sent=%d with_facts=%d empty=%d empty_with_candidates=%d failed=%d\n",
-			c.Sent, c.WithFacts, c.Empty, c.EmptyWithCandidates, c.Failed)
+		printModelCoverage(rep.ModelCoverage)
 		if opts.UsageOut != "" {
 			if data, err := json.MarshalIndent(rep, "", "  "); err != nil {
 				return 1, fmt.Errorf("chronicle scan: encode usage: %w", err)
@@ -114,6 +112,16 @@ func runScanFull(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot stri
 		return 4, nil
 	}
 	return 0, nil
+}
+
+// printModelCoverage says on stderr what came back from the model; a scan that
+// sent no file (structural only, everything covered) has nothing to say.
+func printModelCoverage(c scan.ModelCoverage) {
+	if c.Sent == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "model_coverage: sent=%d with_facts=%d empty=%d empty_with_candidates=%d failed=%d\n",
+		c.Sent, c.WithFacts, c.Empty, c.EmptyWithCandidates, c.Failed)
 }
 
 // validateScanFlags rejects flag combinations in which a flag would be
@@ -221,7 +229,8 @@ func runScanSnapshot(ctx context.Context, w io.Writer, repoRoot string, opts sca
 	}
 	report := map[string]any{
 		"code_sha": res.CodeSha, "out": opts.Out, "partial": res.Partial, "failed": res.Failed,
-		"limitations": res.Limitations, "profile_seeded": res.Profile != nil && res.Profile.Seeded,
+		"limitations": res.Limitations, "model_coverage": res.ModelCoverage, "quality_warnings": res.QualityWarnings,
+		"profile_seeded": res.Profile != nil && res.Profile.Seeded,
 	}
 	if err := writeJSON(w, report); err != nil {
 		return 1, fmt.Errorf("chronicle scan: write report: %w", err)
@@ -238,6 +247,7 @@ func runScanSnapshot(ctx context.Context, w io.Writer, repoRoot string, opts sca
 			return 1, fmt.Errorf("chronicle scan: write usage: %w", err)
 		}
 	}
+	printModelCoverage(res.ModelCoverage)
 	if res.Partial {
 		return 4, nil
 	}

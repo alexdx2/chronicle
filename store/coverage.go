@@ -98,3 +98,14 @@ func (s *Store) DeleteCoverageFiles(domainKey string, files []string) error {
 	}
 	return nil
 }
+
+// DeleteCoverageOf removes one extractor's coverage rows of domainKey for the
+// given files, so the next run reads them again. Other extractors' rows stay.
+func (s *Store) DeleteCoverageOf(domainKey, extractorID string, files []string) error {
+	for _, f := range files {
+		if _, err := s.db.Exec(`DELETE FROM file_coverage WHERE domain_key = ? AND file_path = ? AND extractor_id = ?`, domainKey, f, extractorID); err != nil {
+			return fmt.Errorf("DeleteCoverageOf: %w", err)
+		}
+	}
+	return nil
+}

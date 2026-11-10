@@ -100,6 +100,9 @@ type BuildResult struct {
 	Profile *ProfileFile
 	// Partial: files failed extraction, so the snapshot has known gaps.
 	Partial bool
+	// ModelCoverage and QualityWarnings are the extraction report's.
+	ModelCoverage   ModelCoverage `json:"model_coverage"`
+	QualityWarnings []string      `json:"quality_warnings"`
 }
 
 // buildMu serialises builds: paths is process-global state (project root), so
@@ -130,7 +133,7 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	buildMu.Lock()
 	defer buildMu.Unlock()
 
-	res := &BuildResult{CodeSha: in.Sha, Failed: []FailedFile{}, Skipped: []FailedFile{}, Limitations: []string{}, Metrics: []FileMetric{}, Profile: &ProfileFile{}}
+	res := &BuildResult{CodeSha: in.Sha, Failed: []FailedFile{}, Skipped: []FailedFile{}, Limitations: []string{}, QualityWarnings: []string{}, Metrics: []FileMetric{}, Profile: &ProfileFile{}}
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
@@ -342,11 +345,14 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 		res.Skipped = append(res.Skipped, rep.Skipped...)
 		res.Metrics = append(res.Metrics, rep.Metrics...)
 		res.Limitations = append(res.Limitations, rep.Limitations...)
+		res.ModelCoverage, res.QualityWarnings = rep.ModelCoverage, rep.QualityWarnings
 		for _, d := range rep.Domains {
 			res.ChangedFiles += d.Sent
 		}
 	}
-	res.Partial = len(res.Failed) > 0
+	// Partial: files failed, or the model found nothing at all in a run big
+	// enough for that to be a defect. (A structural gap alone is not.)
+	res.Partial = len(res.Failed) > 0 || (rep != nil && rep.allEmpty())
 	var checks []LayerCheck
 	if rep != nil {
 		checks = rep.Checks
@@ -820,7 +826,11 @@ func BuildWithStore(ctx context.Context, st snapshot.Store, in BuildInput, so St
 		return snapshot.PutResult{}, res, err
 	}
 	if res.Partial && !in.AllowPartial {
-		return snapshot.PutResult{}, res, fmt.Errorf("%w: %d files failed extraction", ErrIncomplete, len(res.Failed))
+		why := fmt.Sprintf("%d files failed extraction", len(res.Failed))
+		if len(res.Failed) == 0 {
+			why = strings.Join(res.QualityWarnings, "; ")
+		}
+		return snapshot.PutResult{}, res, fmt.Errorf("%w: %s", ErrIncomplete, why)
 	}
 	po := so.Put
 	// A build that fell back to a full scan (the base commit was missing) has

@@ -333,6 +333,13 @@ func TestCleanModelFacts_HonestExtraFieldsAreKept(t *testing.T) {
 			t.Errorf("%s: out=%s", c.in, out)
 			continue
 		}
+		unread := "target"
+		if c.field == "target" {
+			unread = "to"
+		}
+		if _, still := facts[0][unread]; still {
+			t.Errorf("%s: the unread field %q is still in %s", c.in, unread, out)
+		}
 		if facts[0][c.field] != c.want {
 			t.Errorf("%s: %s = %v, want %s (out %s)", c.in, c.field, facts[0][c.field], c.want, out)
 		}

@@ -1051,3 +1051,87 @@ func TestFullScan_ModelEmptyIsReported(t *testing.T) {
 		t.Fatalf("one empty answer keeps the run complete: %v", rep.Limitations)
 	}
 }
+
+func TestFullScan_AllEmptyRerunIsStillIncomplete(t *testing.T) {
+	files := manyFiles(12)
+	e := newScanRepoT(t, files, true)
+	warn := "the model returned no facts for any of 12 files"
+	for run := 1; run <= 2; run++ {
+		ab := allAnswers(files, emptyAnswer)
+		rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Complete || rep.ModelCoverage.Sent != 12 || !containsStr(rep.QualityWarnings, warn) {
+			t.Fatalf("run %d: complete=%v coverage=%+v warnings=%v", run, rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+		}
+	}
+	good := &answerBackend{answers: map[string]string{}}
+	for p := range files {
+		good.answers[p] = ctrlAnswer("/" + p)
+	}
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Complete || rep.ModelCoverage.WithFacts != 12 {
+		t.Fatalf("third run: complete=%v coverage=%+v limitations=%v", rep.Complete, rep.ModelCoverage, rep.Limitations)
+	}
+}
+
+func TestFullScan_TenFilesBoundary(t *testing.T) {
+	files := manyFiles(10)
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || !containsStr(rep.QualityWarnings, "the model returned no facts for any of 10 files") {
+		t.Fatalf("10 empty files: complete=%v warnings=%v", rep.Complete, rep.QualityWarnings)
+	}
+
+	e2 := newScanRepoT(t, files, true)
+	ab := allAnswers(files, emptyAnswer)
+	ab.answers["src/f3.ts"] = ctrlAnswer("/a")
+	rep, err = FullScan(context.Background(), e2.g, fullOpts(e2, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Complete || len(rep.QualityWarnings) != 0 {
+		t.Fatalf("10 files, one with facts: complete=%v warnings=%v", rep.Complete, rep.QualityWarnings)
+	}
+}
+
+func TestFullScan_FactsDroppedAtCommitCountAsEmpty(t *testing.T) {
+	files := fiveFiles()
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/f1.ts"] = `{"status":"extracted","facts":[{"kind":"banana","to":"x"}]}`
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (ModelCoverage{Sent: 5, WithFacts: 4, Empty: 1}); rep.ModelCoverage != want {
+		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+}
+
+func TestFullScan_ImportOnlyMergeIsPlainEmpty(t *testing.T) {
+	files := fiveFiles()
+	files["src/types.ts"] = "import { Thing } from './f1';\nexport type T = Thing;\n"
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/types.ts"] = emptyAnswer
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rep.Metrics {
+		if m.Path == "src/types.ts" && m.ModelEmpty {
+			t.Errorf("import-only merge marked model_empty")
+		}
+	}
+	if rep.ModelCoverage.Empty != 1 || rep.ModelCoverage.EmptyWithCandidates != 0 {
+		t.Fatalf("model_coverage = %+v", rep.ModelCoverage)
+	}
+}

@@ -108,9 +108,9 @@ type FullReport struct {
 	QualityWarnings []string      `json:"quality_warnings"`
 	// Complete: every planned file was processed without failure, the
 	// structural pass finished everywhere and the context was not cancelled.
-	// It says nothing about how much the model found, except that a run of
-	// allEmptyIncomplete or more files in which it found nothing at all is not
-	// complete.
+	// How much the model found does not enter into it, with one exception: a
+	// run of allEmptyIncomplete or more files in which it found nothing at all
+	// is not complete.
 	Complete bool `json:"complete"`
 }
 
@@ -141,6 +141,13 @@ func qualityWarnings(c ModelCoverage) []string {
 	return out
 }
 
+// allEmpty: enough files were sent for it to be a defect that the model found
+// nothing in any of them.
+func (rep *FullReport) allEmpty() bool {
+	c := rep.ModelCoverage
+	return c.Sent >= allEmptyIncomplete && c.WithFacts == 0 && c.Empty > 0
+}
+
 // finish fills the report's closing fields from what the run accumulated.
 func (r *fullRun) finish(ctx context.Context, runErr error) {
 	rep := r.rep
@@ -148,8 +155,17 @@ func (r *fullRun) finish(ctx context.Context, runErr error) {
 	rep.ModelCoverage = cov
 	rep.QualityWarnings = qualityWarnings(cov)
 	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
-	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK &&
-		!(cov.Sent >= allEmptyIncomplete && cov.WithFacts == 0 && cov.Empty > 0)
+	allEmpty := rep.allEmpty()
+	rep.Complete = runErr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK && !allEmpty
+	if allEmpty {
+		// The empty files stay unread as far as coverage goes, so the next run
+		// sends them again and the condition persists until the model answers.
+		for domain, files := range r.emptyFiles {
+			if err := r.g.Store().DeleteCoverageOf(domain, scanExtractorID, files); err != nil {
+				rep.Limitations = append(rep.Limitations, "coverage of empty answers not cleared: "+err.Error())
+			}
+		}
+	}
 }
 
 // scanExtractorID and the version string are the coverage identity the
@@ -258,6 +274,8 @@ type fullRun struct {
 	head      string
 	rep       *FullReport
 	coverage  ModelCoverage
+	// emptyFiles are the files whose answer held no fact, by domain.
+	emptyFiles map[string][]string
 
 	extra        []string // limitations beyond limitationsFor's
 	cat          *prompts.Catalog
@@ -701,10 +719,14 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 				// not done, not an error: the next run picks it up
 			default:
 				r.coverage.Sent++
-				if f.Facts > 0 && !f.ModelEmpty {
+				if f.Facts > 0 {
 					r.coverage.WithFacts++
 				} else {
 					r.coverage.Empty++
+					if r.emptyFiles == nil {
+						r.emptyFiles = map[string][]string{}
+					}
+					r.emptyFiles[d.Key] = append(r.emptyFiles[d.Key], f.Path)
 					if f.ModelEmpty {
 						r.coverage.EmptyWithCandidates++
 					}

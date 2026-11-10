@@ -182,8 +182,11 @@ type OutboxCommitResult struct {
 	Imported     int      `json:"imported"`
 	// ModelEmpty lists the files whose answer held no fact and to which the
 	// deterministic merge added at least one.
-	ModelEmpty  []string `json:"model_empty,omitempty"`
-	RowsWritten int      `json:"rows_written"`
+	ModelEmpty []string `json:"model_empty,omitempty"`
+	// ModelFacts is, per file, how many of the model's facts survived the
+	// cleaner (counted before the parser's facts are merged in).
+	ModelFacts  map[string]int `json:"model_facts,omitempty"`
+	RowsWritten int            `json:"rows_written"`
 }
 
 // CommitScanOutbox imports every artifact in <chronicleDir>/scan-outbox/<revisionID>/
@@ -209,6 +212,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	deduped := 0
 	droppedFacts := 0
 	var modelEmpty []string
+	modelFactCounts := map[string]int{}
 	errors := 0
 	var errMsgs []string
 	for _, entry := range entries {
@@ -267,10 +271,15 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		// An answer that says there is nothing to extract (no_runtime_architecture,
 		// config_only, type_only) does not erase what the parser found: the merge
 		// runs for those too, and a file that then holds facts is "extracted".
+		if overCap == nil {
+			modelFactCounts[ext.FilePath] = countFactsJSON(factsJSON)
+		}
 		if mergesASTFacts[ext.Status] && !isFlow {
 			modelFacts := countFactsJSON(factsJSON)
 			factsJSON, ext.FromType = graph.MergeASTFactsJSON(ext.FilePath, factsJSON, ext.FromType, manifestTech)
-			if merged := countFactsJSON(factsJSON); merged > modelFacts && modelFacts == 0 {
+			// An import alone is not something the model missed: the parser
+			// states every import of every file.
+			if modelFacts == 0 && hasNonImportFact(factsJSON) {
 				modelEmpty = append(modelEmpty, ext.FilePath)
 			}
 			if ext.Status != "extracted" && countFactsJSON(factsJSON) > 0 {
@@ -348,12 +357,30 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		ErrorMsgs:    errMsgs,
 		DroppedFacts: droppedFacts,
 		ModelEmpty:   modelEmpty,
+		ModelFacts:   modelFactCounts,
 	}, nil
 }
 
 // mergesASTFacts are the artifact statuses whose file gets the parser's facts.
 var mergesASTFacts = map[string]bool{
 	"extracted": true, "no_runtime_architecture": true, "config_only": true, "type_only": true,
+}
+
+// hasNonImportFact reports whether a JSON array of facts holds a fact of a
+// kind other than import.
+func hasNonImportFact(factsJSON string) bool {
+	var fs []struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal([]byte(factsJSON), &fs) != nil {
+		return false
+	}
+	for _, f := range fs {
+		if f.Kind != "import" {
+			return true
+		}
+	}
+	return false
 }
 
 // countFactsJSON is the number of elements of a JSON array of facts.

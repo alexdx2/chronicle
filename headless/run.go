@@ -99,7 +99,8 @@ type FileUsage struct {
 	Bytes int64 `json:"bytes,omitempty"`
 	// Parts is the number of window parts the file was sent in (1 = whole).
 	Parts int `json:"parts,omitempty"`
-	// Facts is the number of facts left after sanitizeFacts.
+	// Facts is the number of the model's facts left after sanitizeFacts and
+	// the commit's cleaner.
 	Facts int `json:"facts,omitempty"`
 	// ModelEmpty: the model returned no fact and the deterministic merge added
 	// at least one.
@@ -344,6 +345,11 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			res.Commit.ModelEmpty = append(res.Commit.ModelEmpty, cr.ModelEmpty...)
 			for _, list := range [][]FileUsage{res.Files, files} {
 				for i := range list {
+					// Facts is what the model's answer held after the commit's
+					// cleaner, not before it.
+					if n, ok := cr.ModelFacts[list[i].Path]; ok && list[i].Status == "extracted" {
+						list[i].Facts = n
+					}
 					for _, p := range cr.ModelEmpty {
 						if list[i].Path == p {
 							list[i].ModelEmpty = true

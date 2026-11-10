@@ -227,3 +227,23 @@ func TestScanCmd_StructuralOnlyWritesDependencies(t *testing.T) {
 		t.Fatalf("exported graph has no package nodes / DEPENDS_ON:\n%s", s)
 	}
 }
+
+func TestScanCmd_OutReportCarriesModelCoverage(t *testing.T) {
+	e := scanRepoEnv(t)
+	var buf bytes.Buffer
+	code, err := runScanFull(context.Background(), &buf, nil, e.root, scanCLIOptions{
+		Full: true, NoProfile: true, Out: t.TempDir(), Model: "fake:" + filepath.Join("testdata", "extract-fake"), Concurrency: 1,
+	}, noEnv)
+	if code != 0 || err != nil {
+		t.Fatalf("code=%d err=%v\n%s", code, err, buf.String())
+	}
+	var rep map[string]json.RawMessage
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"model_coverage", "quality_warnings"} {
+		if _, ok := rep[k]; !ok {
+			t.Errorf("--out report lacks %s: %s", k, buf.String())
+		}
+	}
+}

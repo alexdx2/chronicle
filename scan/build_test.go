@@ -566,3 +566,15 @@ func TestBuildSnapshot_IncrementalReportsSkippedSymlink(t *testing.T) {
 		t.Fatalf("Skipped = %+v", res.Skipped)
 	}
 }
+
+func TestBuildSnapshot_AllEmptyAnswersIsPartial(t *testing.T) {
+	files := manyFiles(12)
+	repo, c1 := newCodeRepoT(t, files)
+	res, err := BuildSnapshot(context.Background(), buildIn(repo, c1, t.TempDir(), allAnswers(files, emptyAnswer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") || res.ModelCoverage.Sent != 12 {
+		t.Fatalf("partial=%v coverage=%+v warnings=%v", res.Partial, res.ModelCoverage, res.QualityWarnings)
+	}
+}
