@@ -67,6 +67,22 @@ var (
 // Note: source_kind "file" alone says nothing about the asserter —
 // LLM evidence is also file-anchored. Classification leans on extractor_id.
 func asserterTier(e store.EvidenceRow) float64 {
+	tier := unpromotedTier(e)
+	// Verification promotion: a verified row counts as structural evidence,
+	// regardless of who originally asserted it. Never demotes a higher tier.
+	// A text_contains verification proves only that a token occurs in the
+	// file, so it unlocks tierTokenMatch, not the structural tier.
+	if e.VerificationStatus == "verified" {
+		if p := verifiedTier(e); tier < p {
+			tier = p
+		}
+	}
+	return tier
+}
+
+// unpromotedTier is the tier the asserter alone earns, before any
+// verification promotion.
+func unpromotedTier(e store.EvidenceRow) float64 {
 	tier := tierDefault
 	switch {
 	case manualSourceKinds[e.SourceKind] || strings.HasPrefix(e.ExtractorID, "mcp:"):
@@ -80,15 +96,6 @@ func asserterTier(e store.EvidenceRow) float64 {
 	case strings.HasPrefix(e.ExtractorID, "chronicle:resolve:") ||
 		derivedExtractors[e.ExtractorID] || e.SourceKind == "synthetic":
 		tier = tierDerived
-	}
-	// Verification promotion: a verified row counts as structural evidence,
-	// regardless of who originally asserted it. Never demotes a higher tier.
-	// A text_contains verification proves only that a token occurs in the
-	// file, so it unlocks tierTokenMatch, not the structural tier.
-	if e.VerificationStatus == "verified" {
-		if p := verifiedTier(e); tier < p {
-			tier = p
-		}
 	}
 	return tier
 }
@@ -139,25 +146,22 @@ func CombineConfidence(confidences []float64) float64 {
 	return 1 - product
 }
 
-// verifiedConfidenceFloor is the minimum contribution of a mechanically
-// verified evidence row. Verification replaces the asserter's self-reported
-// uncertainty: once an assertion is confirmed against the source, the row is
-// at least as trustworthy as a structural extraction.
-const verifiedConfidenceFloor = tierStructural
-
 // verifiedTier is the tier a verified row is promoted to: a token match is
-// weaker proof than any other mechanical verification.
+// weaker proof than any other mechanical verification, so for a row whose
+// asserter earns less than the structural tier it unlocks tierTokenMatch only.
+// An asserter that is already structural or better is never demoted by it.
 func verifiedTier(e store.EvidenceRow) float64 {
-	if e.AssertionKind == "text_contains" {
+	if e.AssertionKind == "text_contains" && unpromotedTier(e) < tierStructural {
 		return tierTokenMatch
 	}
 	return tierStructural
 }
 
 // effectiveRowConfidence returns the confidence a single evidence row
-// contributes to positive confidence. Verified rows are floored at the
-// structural tier — a mechanically confirmed assertion is no longer the
-// asserter's uncertainty.
+// contributes to positive confidence. A verified row is floored at its
+// verified tier: the structural tier, or tierTokenMatch when only a
+// text_contains token match confirmed a non-structural asserter's claim.
+// A mechanically confirmed assertion is no longer the asserter's uncertainty.
 func effectiveRowConfidence(e store.EvidenceRow) float64 {
 	if e.VerificationStatus == "verified" {
 		if f := verifiedTier(e); e.Confidence < f {
@@ -168,12 +172,14 @@ func effectiveRowConfidence(e store.EvidenceRow) float64 {
 }
 
 // EffectiveRowConfidence is the exported form of effectiveRowConfidence: the
-// confidence a single evidence row is actually worth, floored at the
-// structural tier once the row has been mechanically verified.
+// confidence a single evidence row is actually worth, floored once the row
+// has been mechanically verified: at the structural tier, or at tierTokenMatch
+// (0.70) when the only verification is a text_contains token match on a row
+// from a non-structural asserter (a model's claim).
 //
 // It exists because the stored confidence column is the ASSERTER's number and
 // verification never rewrites it — a reverified row can still read 0.1 on
-// disk while every trust computation treats it as verifiedConfidenceFloor.
+// disk while every trust computation treats it as at least its verified tier.
 // Anything outside this package that derives a confidence from a raw evidence
 // row (Pro's package tier, for one) must go through here, or the same edge
 // gets two different confidences depending on who is asked.
@@ -183,7 +189,8 @@ func EffectiveRowConfidence(row store.EvidenceRow) float64 {
 
 // PositiveConfidence computes combined confidence from valid/revalidated positive evidence.
 // Rows whose verification_status is "rejected" or "missing" do not count as positive evidence.
-// Verified rows contribute at least verifiedConfidenceFloor (see effectiveRowConfidence).
+// Verified rows contribute at least their verified tier: structural, or 0.70 for a
+// token-match-only verification of a model's claim (see effectiveRowConfidence).
 func PositiveConfidence(evidence []store.EvidenceRow) float64 {
 	var confidences []float64
 	for _, e := range evidence {

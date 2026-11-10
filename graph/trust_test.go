@@ -652,9 +652,44 @@ func TestTier_VerifiedImportStaysStructural(t *testing.T) {
 }
 
 func TestTier_StructuralTextContainsNotDemoted(t *testing.T) {
-	row := store.EvidenceRow{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file",
-		ExtractorID: "chronicle-ast", VerificationStatus: "verified", AssertionKind: "text_contains", Confidence: 0.6}
-	if got := asserterTier(row); math.Abs(got-0.85) > 0.001 {
-		t.Errorf("asserterTier = %v, want 0.85", got)
+	for _, ex := range []string{"chronicle-ast", "chronicle-structural", "chronicle:manifest", "chronicle-deps"} {
+		row := store.EvidenceRow{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file",
+			ExtractorID: ex, VerificationStatus: "verified", AssertionKind: "text_contains", Confidence: 0.6}
+		if got := asserterTier(row); math.Abs(got-0.85) > 0.001 {
+			t.Errorf("%s: asserterTier = %v, want 0.85", ex, got)
+		}
+		if got := effectiveRowConfidence(row); math.Abs(got-0.85) > 0.001 {
+			t.Errorf("%s: effectiveRowConfidence = %v, want 0.85", ex, got)
+		}
+	}
+}
+
+func edgeTrustFor(t *testing.T, extractor, kind string) (float64, float64) {
+	t.Helper()
+	conf, _, trust, _ := ComputeTrust([]store.EvidenceRow{{EvidencePolarity: "positive", EvidenceStatus: "valid",
+		SourceKind: "file", ExtractorID: extractor, VerificationStatus: "verified", AssertionKind: kind, Confidence: 0.6}})
+	return conf, trust
+}
+
+func TestComputeTrust_ModelTokenMatchEdgeIs070(t *testing.T) {
+	conf, trust := edgeTrustFor(t, "chronicle-scan", "text_contains")
+	if math.Abs(conf-0.70) > 0.001 || math.Abs(trust-0.70) > 0.001 {
+		t.Errorf("conf=%v trust=%v, want 0.70", conf, trust)
+	}
+}
+
+func TestComputeTrust_StructuralTokenMatchEdgeStays085(t *testing.T) {
+	for _, ex := range []string{"chronicle-ast", "chronicle-structural", "chronicle:manifest", "chronicle-deps"} {
+		conf, trust := edgeTrustFor(t, ex, "text_contains")
+		if math.Abs(conf-0.85) > 0.001 || math.Abs(trust-0.85) > 0.001 {
+			t.Errorf("%s: conf=%v trust=%v, want 0.85", ex, conf, trust)
+		}
+	}
+}
+
+func TestComputeTrust_ModelVerifiedImportEdgeIs085(t *testing.T) {
+	conf, trust := edgeTrustFor(t, "chronicle-scan", "import_specifier")
+	if math.Abs(conf-0.85) > 0.001 || math.Abs(trust-0.85) > 0.001 {
+		t.Errorf("conf=%v trust=%v, want 0.85", conf, trust)
 	}
 }
