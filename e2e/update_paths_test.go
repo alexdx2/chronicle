@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/headless"
 	"github.com/alexdx2/chronicle-core/llm"
@@ -75,17 +74,30 @@ func newUpdateStand(t *testing.T) *updateStand {
 
 	paths.SetProjectRoot(root)
 	t.Cleanup(func() { paths.SetProjectRoot("") })
-	st, err := store.Open(filepath.Join(root, ".depbot", "chronicle.db"))
-	if err != nil {
-		t.Fatal(err)
+	s := &updateStand{t: t, root: root, fake: fake}
+	s.reopen()
+	t.Cleanup(func() { s.st.Close() })
+	return s
+}
+
+// reopen starts a new process, as far as the graph can tell: every command of
+// the command line opens the database and builds its Graph anew, so nothing a
+// previous command left in memory (the config table a full scan installs, a
+// resolver cache) is there for the next one.
+func (s *updateStand) reopen() {
+	s.t.Helper()
+	if s.st != nil {
+		s.st.Close()
 	}
-	t.Cleanup(func() { st.Close() })
+	st, err := store.Open(filepath.Join(s.root, ".depbot", "chronicle.db"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
 	reg, err := registry.LoadDefaults()
 	if err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
-	s := &updateStand{t: t, root: root, fake: fake, st: st, g: graph.New(st, reg)}
-	return s
+	s.st, s.g = st, graph.New(st, reg)
 }
 
 // setAnswer replaces the fake model's answer for one file.
@@ -136,70 +148,70 @@ func (s *updateStand) commit(msg string) {
 	gitIn(s.t, s.root, "commit", "-qam", msg)
 }
 
-// fullScan is `chronicle scan --full --model fake:<dir>`.
+// fullScan is `chronicle scan --full --model fake:<dir>`: the scan and the
+// graph.jsonl export that follows it.
 func (s *updateStand) fullScan() {
 	s.t.Helper()
+	s.reopen()
 	_, err := scan.FullScan(context.Background(), s.g, scan.FullOptions{
 		RepoRoot: s.root, ProjectPath: tjDomain, Backend: llm.NewFake(s.fake), Concurrency: 1,
 	})
 	if err != nil {
 		s.t.Fatalf("full scan: %v", err)
 	}
+	s.graphUpdate()
 }
 
-// refreshExtract is `chronicle refresh` followed by `chronicle extract --base
-// HEAD~1 --model fake:<dir>`: the calls the two commands make, in their order.
+// refreshExtract is `chronicle refresh`, `chronicle extract --base HEAD~1
+// --model fake:<dir>` and `chronicle graph update`, through the functions the
+// three commands are wrappers of.
 func (s *updateStand) refreshExtract() *headless.RunResult {
 	s.t.Helper()
 	chronicleDir := filepath.Join(s.root, ".depbot")
 	env := scan.Env{RepoDir: s.root, ManifestPath: filepath.Join(chronicleDir, "chronicle.domain.yaml")}
-	rev, err := env.RefreshBase(s.st)
-	if err != nil {
-		s.t.Fatalf("refresh base: %v", err)
-	}
-	head, err := gitutil.Run(s.root, "rev-parse", "HEAD")
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	head = strings.TrimSpace(head)
-	if _, _, _, err := env.VerifyPhase(s.g, rev.DomainKey, rev.GitAfterSHA, head, false); err != nil {
-		s.t.Fatalf("refresh, phase 1: %v", err)
-	}
-	if _, err := env.StructuralPhase(s.g, rev.DomainKey, head, 0, false); err != nil {
-		s.t.Fatalf("refresh, phase 2: %v", err)
+	s.reopen()
+	if _, _, _, structuralErr, err := env.Refresh(s.g, scan.RefreshOptions{}); err != nil || structuralErr != nil {
+		s.t.Fatalf("refresh: %v / structural: %v", err, structuralErr)
 	}
 
+	s.reopen()
 	m, err := manifest.LoadFile(env.ManifestPath)
 	if err != nil {
 		s.t.Fatalf("manifest: %v", err)
 	}
-	if len(m.Domains) != 1 {
-		s.t.Fatalf("manifest has %d domains", len(m.Domains))
-	}
-	domain := m.Domains[0].Name
-	scanCfg, ok := m.ScanConfigFor(domain)
-	if !ok {
-		merged := m.MergedScanConfig()
-		scanCfg = &merged
-	}
-	plan, err := headless.BuildPlan(headless.PlanInput{
-		G: s.g, RepoRoot: s.root, Domain: domain, Scan: scanCfg,
+	o := scan.ExtractOptions{
+		RepoRoot: s.root, ChronicleDir: chronicleDir, Manifest: m,
 		Base: "HEAD~1", Head: "HEAD", Radius: 1, MaxFiles: 80, MaxBytes: 1 << 20,
-	})
+		Backend: llm.NewFake(s.fake), Concurrency: 1,
+	}
+	plan, err := scan.PlanExtract(s.g, o)
 	if err != nil {
 		s.t.Fatalf("extract plan: %v", err)
 	}
-	if err := scan.UseConfigHosts(s.g, s.root, m, domain); err != nil {
-		s.t.Fatalf("extract config: %v", err)
-	}
-	res, err := headless.Run(context.Background(), headless.RunInput{
-		G: s.g, RepoRoot: s.root, ChronicleDir: chronicleDir, Domain: domain, Manifest: m,
-		HeadSHA: head, Files: plan.Paths(), Backend: llm.NewFake(s.fake), Concurrency: 1,
-	})
+	res, err := scan.Extract(context.Background(), s.g, o, plan)
 	if err != nil {
 		s.t.Fatalf("extract: %v", err)
 	}
+	s.graphUpdate()
 	return res
+}
+
+// graphUpdate is `chronicle graph update`. The export drops an edge whose end
+// is not an exported node and says so; after an update that is a fact the
+// graph lost, so no scenario may produce one.
+func (s *updateStand) graphUpdate() {
+	s.t.Helper()
+	s.reopen()
+	var warnings []string
+	path := filepath.Join(s.root, ".depbot", "graph.jsonl")
+	if _, _, err := scan.GraphUpdate(s.st, s.g.Registry(), path, false, func(msg string) { warnings = append(warnings, msg) }); err != nil {
+		s.t.Fatalf("graph update: %v", err)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w, "dangling_edge") {
+			s.t.Errorf("graph update: %s", w)
+		}
+	}
 }
 
 // activeSets is what a reader of the graph sees: the keys of the active nodes
@@ -452,5 +464,80 @@ func TestJournalVerify_AfterScanWithSiblingServiceCalls(t *testing.T) {
 	s.fullScan()
 	mustChange(t, after, s.active(), nil, nil, nil, nil)
 	noPlaceholderEdges()
+	verifyJournal(t, s.g)
+}
+
+// A service that becomes a node only after the call to it was resolved: the
+// call is first resolved while the callee has no manifest (and so no active
+// service: it lost its caller, then its manifest), the manifest arrives in the
+// same commit as the call, and the dependency pass
+// declares the service after the model's readings were resolved. The call then
+// sits on a placeholder whose twin on the service already exists from the
+// scans before, and the merge pass has to fold one into the other. The journal
+// must replay to the live graph after every step, and after a rescan.
+func TestJournalVerify_ServiceDeclaredAfterItsCaller(t *testing.T) {
+	const svc = "service:service:tom-and-jerry:tom-api"
+	const placeholderCall = tomClientKey + "->service:external_system:tom-and-jerry:tom-api:CALLS_SERVICE"
+	s := newUpdateStand(t)
+	withCall := s.answer(tomClientFile)
+
+	s.fullScan()
+	base := s.active()
+	if !base.nodes[svc] || !base.edges[tomCallsSvc] {
+		t.Fatalf("base scan: service active=%v, call active=%v", base.nodes[svc], base.edges[tomCallsSvc])
+	}
+	verifyJournal(t, s.g)
+
+	// The only caller of the service stops calling it.
+	s.edit(tomClientFile, func(src string) string {
+		return strings.Replace(src, "const response = await fetch(`${TOM_API_URL}/tom/status`);", "const response = await Promise.resolve(new Response('{}'));", 1)
+	})
+	s.setAnswer(tomClientFile, map[string]any{"status": "extracted", "from_type": "provider", "facts": []any{}})
+	s.commit("the caller stops calling tom-api")
+	s.fullScan()
+	if a := s.active(); a.edges[tomCallsSvc] || !a.nodes[svc] {
+		t.Fatalf("after the call was removed: call active=%v, service active=%v", a.edges[tomCallsSvc], a.nodes[svc])
+	}
+	verifyJournal(t, s.g)
+
+	// Then the service loses its manifest.
+	gitIn(t, s.root, "rm", "-q", "tom-api/package.json")
+	s.commit("tom-api loses its manifest")
+	s.fullScan()
+	gone := s.active()
+	if gone.nodes[svc] || gone.edges[tomCallsSvc] {
+		t.Fatalf("after the removal: service active=%v, call active=%v — the scenario needs both gone", gone.nodes[svc], gone.edges[tomCallsSvc])
+	}
+	verifyJournal(t, s.g)
+
+	// Both come back in one commit: the call is resolved before the
+	// dependency pass declares the service again.
+	gitIn(t, s.root, "checkout", "-q", "HEAD~2", "--", "tom-api/package.json", tomClientFile)
+	s.setAnswer(tomClientFile, withCall)
+	s.commit("tom-api and the call come back")
+	s.fullScan()
+	back := s.active()
+	if !back.nodes[svc] {
+		t.Errorf("the service did not come back")
+	}
+	if !back.edges[tomCallsSvc] {
+		t.Errorf("the call to the service did not come back")
+	}
+	if back.edges[placeholderCall] {
+		t.Errorf("the call is active on the placeholder")
+	}
+	// The scenario is only worth its name if the merge pass had to fold: the
+	// placeholder edge was written and then switched off.
+	if e, err := s.st.GetEdgeByKey(placeholderCall); err != nil || e.Active {
+		t.Fatalf("the merge fallback was not reached: placeholder edge %v, err %v", e, err)
+	}
+	mustChange(t, base, back, nil, nil, nil, nil)
+	verifyJournal(t, s.g)
+
+	// A rescan that reads the caller again changes nothing.
+	s.edit(tomClientFile, func(src string) string { return src + "// touched\n" })
+	s.commit("touch the caller")
+	s.fullScan()
+	mustChange(t, back, s.active(), nil, nil, nil, nil)
 	verifyJournal(t, s.g)
 }
