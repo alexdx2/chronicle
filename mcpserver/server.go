@@ -1021,6 +1021,11 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 			return errorResult(fmt.Errorf("file_path, status, revision_id, and domain are required")), nil
 		}
 
+		factsJSON, _, cerr := cleanModelFacts(factsJSON)
+		if cerr != nil {
+			return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
+		}
+
 		// Both voting and normal mode: write to DB.
 		// In voting mode, vote_group + vote_index are stored so mergeVotedExtractions
 		// can combine them during resolve.
@@ -1168,7 +1173,16 @@ func importExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 				role = "llm_vote"
 			}
 
-			_, err = g.SaveFileExtractionWithVote(rev, dom, ext.FilePath, ext.Status, ext.FromType, ext.Facts, ext.Error, role, ext.VoteGroup, ext.VoteIndex)
+			cleanFacts, _, cerr := cleanModelFacts(ext.Facts)
+			if cerr != nil {
+				errors++
+				if errors <= 3 {
+					fmt.Fprintf(os.Stderr, "import error: %s: %v\n", ext.FilePath, cerr)
+				}
+				continue
+			}
+
+			_, err = g.SaveFileExtractionWithVote(rev, dom, ext.FilePath, ext.Status, ext.FromType, cleanFacts, ext.Error, role, ext.VoteGroup, ext.VoteIndex)
 			if err != nil {
 				errors++
 				// Log first few errors for debugging

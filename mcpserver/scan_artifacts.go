@@ -126,6 +126,13 @@ func hasFlowFacts(factsJSON string) bool {
 	return false
 }
 
+// cleanModelFacts is the one gate between a model's answer and the store:
+// origin is stripped, unknown kinds dropped, the count capped. Flow facts
+// survive only in an artifact that carries them (phase 2).
+func cleanModelFacts(factsJSON string) (string, int, error) {
+	return graph.CleanModelFacts(factsJSON, hasFlowFacts(factsJSON))
+}
+
 func commitScanOutboxTool() mcp.Tool {
 	return mcp.NewTool("chronicle_commit_scan_outbox",
 		mcp.WithDescription("Import extraction JSON artifacts from .depbot/scan-outbox/{revision_id}/ into the database and satisfy obligations. Orchestrator-only single-writer commit step after a wave finishes."),
@@ -140,12 +147,14 @@ func commitScanOutboxTool() mcp.Tool {
 type OutboxCommitResult struct {
 	// Field order is alphabetical by JSON key: the handler used to marshal a
 	// map, so this keeps its output byte-identical.
-	Deduped     int      `json:"deduped"`
-	Dir         string   `json:"dir"`
-	ErrorMsgs   []string `json:"error_msgs"`
-	Errors      int      `json:"errors"`
-	Imported    int      `json:"imported"`
-	RowsWritten int      `json:"rows_written"`
+	Deduped int    `json:"deduped"`
+	Dir     string `json:"dir"`
+	// DroppedFacts counts model facts removed by CleanModelFacts.
+	DroppedFacts int      `json:"dropped_facts,omitempty"`
+	ErrorMsgs    []string `json:"error_msgs"`
+	Errors       int      `json:"errors"`
+	Imported     int      `json:"imported"`
+	RowsWritten  int      `json:"rows_written"`
 }
 
 // CommitScanOutbox imports every artifact in <chronicleDir>/scan-outbox/<revisionID>/
@@ -168,6 +177,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	imported := 0
 	rowsWritten := 0
 	deduped := 0
+	droppedFacts := 0
 	errors := 0
 	var errMsgs []string
 	for _, entry := range entries {
@@ -198,6 +208,16 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 			errMsgs = append(errMsgs, ext.FilePath+": "+err.Error())
 			continue
 		}
+
+		// What a model may send: no origin, schema kinds only, a bounded count.
+		// Before the merge, which is the only writer of origin.
+		factsJSON, dropped, err := cleanModelFacts(factsJSON)
+		if err != nil {
+			errors++
+			errMsgs = append(errMsgs, ext.FilePath+": "+err.Error())
+			continue
+		}
+		droppedFacts += dropped
 
 		// Phase-2 flow artifacts are saved under role="flow" and skip the
 		// AST merge: prepended AST import facts used to flip the artifact's
@@ -450,6 +470,11 @@ func commitOneFileExtracted(g *graph.Graph, ctx context.Context, item map[string
 	voteGroup, _ := item["vote_group"].(string)
 	voteIndex := int(int64Param(item, "vote_index"))
 	obligationID := int64Param(item, "obligation_id")
+
+	factsJSON, _, cerr := cleanModelFacts(factsJSON)
+	if cerr != nil {
+		return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
+	}
 
 	// Same server-side AST merge as the outbox commit path — clients reporting
 	// via batch (read-only sandboxes) must not get systematically worse graphs.
