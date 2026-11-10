@@ -584,3 +584,153 @@ func TestRun_OnFileDoneBeforeWaveCommit(t *testing.T) {
 		}
 	}
 }
+
+// answerBackend answers each file from a map the test edits between runs.
+type answerBackend struct {
+	mu      sync.Mutex
+	answers map[string]string
+}
+
+func (b *answerBackend) Name() string  { return "fake" }
+func (b *answerBackend) Model() string { return "fake" }
+func (b *answerBackend) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
+	first, _, _ := strings.Cut(req.User, "\n")
+	path := strings.TrimPrefix(first, "File: ")
+	b.mu.Lock()
+	text, ok := b.answers[path]
+	b.mu.Unlock()
+	if !ok {
+		text = `{"status":"extracted","from_type":"provider","facts":[]}`
+	}
+	return llm.Response{Text: text, Model: "fake", Usage: llm.Usage{InputTokens: 10, OutputTokens: 10}}, nil
+}
+
+func (b *answerBackend) set(path, text string) {
+	b.mu.Lock()
+	b.answers[path] = text
+	b.mu.Unlock()
+}
+
+func (e *runEnv) newHead(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command("git", "-C", e.root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.head = strings.TrimSpace(string(out))
+}
+
+func endpointsAnswer(paths ...string) string {
+	var facts []string
+	for _, p := range paths {
+		facts = append(facts, `{"kind":"endpoint","method":"GET","target":"`+p+`","from_type":"controller"}`)
+	}
+	return `{"status":"extracted","from_type":"controller","facts":[` + strings.Join(facts, ",") + `]}`
+}
+
+func activeNodeByName(t *testing.T, e *runEnv, nodeType, contains string) (found, active bool) {
+	t.Helper()
+	nodes, err := e.g.Store().ListNodes(store.NodeFilter{Domain: "d", NodeType: nodeType})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if strings.Contains(n.NodeKey, contains) {
+			found = true
+			if n.Status == "active" {
+				active = true
+			}
+		}
+	}
+	return
+}
+
+func TestRun_RereadFileRetiresVanishedFacts(t *testing.T) {
+	e := newRunEnv(t)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a", "/b")}}
+	write(t, e.root, "src/ctrl.ts", "// GET /a GET /b\n")
+	commitAll(t, e.root, "ctrl")
+	e.newHead(t)
+	if _, err := Run(context.Background(), e.input(b, "src/ctrl.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if found, active := activeNodeByName(t, e, "endpoint", "/b"); !found || !active {
+		t.Fatalf("setup: endpoint /b found=%v active=%v", found, active)
+	}
+	write(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	commitAll(t, e.root, "drop b")
+	e.newHead(t)
+	b.set("src/ctrl.ts", endpointsAnswer("/a"))
+	res, err := Run(context.Background(), e.input(b, "src/ctrl.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, active := activeNodeByName(t, e, "endpoint", "/b"); !found || active {
+		t.Errorf("endpoint /b found=%v active=%v, want present but not active", found, active)
+	}
+	if _, active := activeNodeByName(t, e, "endpoint", "/a"); !active {
+		t.Errorf("endpoint /a must stay active")
+	}
+	edges, err := e.g.Store().ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeA, activeB int
+	for _, ed := range edges {
+		if !ed.Active {
+			continue
+		}
+		if strings.HasSuffix(ed.EdgeKey, "/b:EXPOSES_ENDPOINT") || strings.Contains(ed.EdgeKey, "/b:") {
+			activeB++
+		} else if strings.Contains(ed.EdgeKey, "/a:") {
+			activeA++
+		}
+	}
+	if activeB != 0 || activeA == 0 {
+		t.Errorf("EXPOSES_ENDPOINT active a=%d b=%d (edges %+v)", activeA, activeB, edges)
+	}
+	if res.Retired.Edges < 1 {
+		t.Errorf("Retired = %+v, want Edges >= 1", res.Retired)
+	}
+}
+
+func TestRun_FactStillStatedElsewhereSurvives(t *testing.T) {
+	e := newRunEnv(t)
+	cons := func(topic string) string {
+		return `{"status":"extracted","from_type":"provider","facts":[{"kind":"consumes","to":"` + topic + `","from_type":"provider"}]}`
+	}
+	b := &answerBackend{answers: map[string]string{"src/a.ts": cons("t"), "src/b.ts": cons("t")}}
+	write(t, e.root, "src/a.ts", "// consumes \"t\"\n")
+	write(t, e.root, "src/b.ts", "// consumes \"t\"\n")
+	commitAll(t, e.root, "consumers")
+	e.newHead(t)
+	if _, err := Run(context.Background(), e.input(b, "src/a.ts", "src/b.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if found, active := activeNodeByName(t, e, "topic", ":t"); !found || !active {
+		t.Fatalf("setup: topic t found=%v active=%v", found, active)
+	}
+	write(t, e.root, "src/a.ts", "export const a = 2;\n")
+	commitAll(t, e.root, "edit a")
+	e.newHead(t)
+	b.set("src/a.ts", `{"status":"extracted","from_type":"provider","facts":[]}`)
+	if _, err := Run(context.Background(), e.input(b, "src/a.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if _, active := activeNodeByName(t, e, "topic", ":t"); !active {
+		t.Errorf("topic t is still consumed by src/b.ts and must stay active")
+	}
+	edges, err := e.g.Store().ListEdges(store.EdgeFilter{EdgeType: "CONSUMES_TOPIC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := 0
+	for _, ed := range edges {
+		if ed.Active {
+			active++
+		}
+	}
+	if active != 1 {
+		t.Errorf("active CONSUMES edges = %d, want 1 (b's): %+v", active, edges)
+	}
+}

@@ -86,3 +86,15 @@ func (s *Store) ClearCoverageBlob(domainKey, filePath string) error {
 	}
 	return nil
 }
+
+// DeleteCoverageFiles removes every extractor's coverage row of domainKey for
+// the given files: the files are gone from the tree. file_coverage is local
+// state (not a graph table), so nothing is journaled.
+func (s *Store) DeleteCoverageFiles(domainKey string, files []string) error {
+	for _, f := range files {
+		if _, err := s.db.Exec(`DELETE FROM file_coverage WHERE domain_key = ? AND file_path = ?`, domainKey, f); err != nil {
+			return fmt.Errorf("DeleteCoverageFiles: %w", err)
+		}
+	}
+	return nil
+}

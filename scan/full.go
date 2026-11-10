@@ -83,7 +83,10 @@ type DomainReport struct {
 	Sent           int    `json:"sent"`
 	// Extracted counts the sent files the model handled to the end (any
 	// artifact status except failed, cancelled and intentionally skipped).
-	Extracted          int                     `json:"extracted"`
+	Extracted int `json:"extracted"`
+	// Retired counts the edges and nodes the files read (or deleted) in this
+	// run no longer state and that no other live evidence backs.
+	Retired            int                     `json:"retired"`
 	Structural         *graph.StructuralResult `json:"structural,omitempty"`
 	UnmatchedHTTPCalls int                     `json:"unmatched_http_calls"`
 }
@@ -306,6 +309,9 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if _, err := r.readConfig(domainRef{key: d.Key, multi: multi}); err != nil {
 		return err
 	}
+	if err := r.retireDeleted(d, &dr); err != nil {
+		return err
+	}
 	todo, done, err := pendingFiles(st, d.Key, r.o.RepoRoot, list, versionFrom(guide, r.o.RepoRoot))
 	if err != nil {
 		return err
@@ -345,6 +351,52 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	unmatched, _ := r.g.FindUnmatchedHTTPCalls(d.Key)
 	dr.UnmatchedHTTPCalls = len(unmatched)
 	return ctx.Err()
+}
+
+// retireDeleted takes out of the graph what only files deleted from the tree
+// vouched for: the domain's coverage rows name every file an earlier scan read,
+// those no longer tracked are gone, their evidence goes stale, the facts nothing
+// else backs are retired, and the coverage rows are dropped.
+func (r *fullRun) retireDeleted(d manifest.DomainEntry, dr *DomainReport) error {
+	st := r.g.Store()
+	cov, err := st.ListCoverage(d.Key)
+	if err != nil {
+		return fmt.Errorf("scan: list coverage: %w", err)
+	}
+	if len(cov) == 0 {
+		return nil
+	}
+	tracked, err := trackedModes(r.o.RepoRoot)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	var gone []string
+	for _, c := range cov {
+		if _, ok := tracked[c.FilePath]; !ok && !seen[c.FilePath] {
+			seen[c.FilePath] = true
+			gone = append(gone, c.FilePath)
+		}
+	}
+	if len(gone) == 0 {
+		return nil
+	}
+	sort.Strings(gone)
+	if _, _, _, err := st.MarkEvidenceStaleByFiles(gone); err != nil {
+		return fmt.Errorf("scan: mark deleted files' evidence stale: %w", err)
+	}
+	var revID int64
+	if rev, err := st.GetRevisionBySHA(d.Key, r.head); err == nil {
+		revID = rev.RevisionID
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("scan: look up revision at %s: %w", ShortSHA(r.head), err)
+	}
+	e, n, err := st.RetireUnbackedByFiles(d.Key, gone, revID)
+	if err != nil {
+		return fmt.Errorf("scan: retire deleted files' facts: %w", err)
+	}
+	dr.Retired += int(e + n)
+	return st.DeleteCoverageFiles(d.Key, gone)
 }
 
 // writeDeps stores the dependency extractions of the manifests this domain
@@ -535,6 +587,9 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 				r.extracted = append(r.extracted, f.Path)
 			}
 		}
+	}
+	if res != nil {
+		dr.Retired += int(res.Retired.Edges + res.Retired.Nodes)
 	}
 	if runErr != nil {
 		return fmt.Errorf("scan: extract domain %s: %w", d.Key, runErr)

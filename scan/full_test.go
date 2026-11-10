@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -517,5 +518,239 @@ func TestFullScan_PlainRunWritesDeterministicDependencies(t *testing.T) {
 	}
 	if dep != 2 {
 		t.Fatalf("DEPENDS_ON to code:package = %d, want 2", dep)
+	}
+}
+
+// answerBackend answers each file from a map the test edits between runs.
+type answerBackend struct {
+	mu      sync.Mutex
+	answers map[string]string
+	calls   map[string]int
+	// cancelAfter > 0: cancel() once that many answers were served.
+	cancelAfter int
+	cancel      context.CancelFunc
+	served      int
+}
+
+func (b *answerBackend) Name() string  { return "fake" }
+func (b *answerBackend) Model() string { return "fake" }
+func (b *answerBackend) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return llm.Response{}, err
+	}
+	first, _, _ := strings.Cut(req.User, "\n")
+	path := strings.TrimPrefix(first, "File: ")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.calls == nil {
+		b.calls = map[string]int{}
+	}
+	b.calls[path]++
+	text, ok := b.answers[path]
+	if !ok {
+		text = `{"status":"extracted","from_type":"provider","facts":[]}`
+	}
+	b.served++
+	if b.cancelAfter > 0 && b.served >= b.cancelAfter && b.cancel != nil {
+		b.cancel()
+	}
+	return llm.Response{Text: text, Model: "fake", Usage: llm.Usage{InputTokens: 10, OutputTokens: 10}}, nil
+}
+
+func ctrlAnswer(paths ...string) string {
+	var facts []string
+	for _, p := range paths {
+		facts = append(facts, `{"kind":"endpoint","method":"GET","target":"`+p+`","from_type":"controller"}`)
+	}
+	return `{"status":"extracted","from_type":"controller","facts":[` + strings.Join(facts, ",") + `]}`
+}
+
+func activeEndpoints(t *testing.T, e *scanEnv) (nodes, edges []string) {
+	t.Helper()
+	ns, err := e.s.ListNodes(store.NodeFilter{Domain: "d", NodeType: "endpoint", Status: "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range ns {
+		nodes = append(nodes, n.NodeKey)
+	}
+	es, err := e.s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ed := range es {
+		if ed.Active {
+			edges = append(edges, ed.EdgeKey)
+		}
+	}
+	return
+}
+
+func TestFullScan_RemovedEndpointIsRetired(t *testing.T) {
+	files := fiveFiles()
+	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	e := newScanRepoT(t, files, true)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	nodes, edges := activeEndpoints(t, e)
+	if len(nodes) != 2 || len(edges) != 2 {
+		t.Fatalf("setup: nodes %v edges %v", nodes, edges)
+	}
+	writeT(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	commitAllT(t, e.root, "drop b")
+	b.answers["src/ctrl.ts"] = ctrlAnswer("/a")
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, edges = activeEndpoints(t, e)
+	if len(nodes) != 1 || !strings.HasSuffix(nodes[0], "/a") || len(edges) != 1 || !strings.Contains(edges[0], "/a:") {
+		t.Fatalf("after re-read: nodes %v edges %v, want only /a", nodes, edges)
+	}
+	if rep.Domains[0].Retired < 1 {
+		t.Errorf("Retired = %d, want >= 1", rep.Domains[0].Retired)
+	}
+}
+
+func TestFullScan_DeletedFileRetiresItsFacts(t *testing.T) {
+	files := fiveFiles()
+	files["src/ctrl.ts"] = "// GET /a\n"
+	e := newScanRepoT(t, files, true)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a")}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 1 || len(edges) != 1 {
+		t.Fatalf("setup: nodes %v edges %v", nodes, edges)
+	}
+	gitT(t, e.root, "rm", "-q", "src/ctrl.ts")
+	gitT(t, e.root, "commit", "-q", "-m", "rm ctrl")
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, edges := activeEndpoints(t, e)
+	if len(nodes) != 0 || len(edges) != 0 {
+		t.Errorf("after delete: nodes %v edges %v, want none", nodes, edges)
+	}
+	provs, err := e.s.ListNodes(store.NodeFilter{Domain: "d", NodeType: "controller", Status: "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range provs {
+		if strings.Contains(n.NodeKey, "src/ctrl") {
+			t.Errorf("controller of the deleted file is still active: %s", n.NodeKey)
+		}
+	}
+	cov, err := e.s.ListCoverage("d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cov {
+		if c.FilePath == "src/ctrl.ts" {
+			t.Errorf("coverage row of the deleted file remains: %+v", c)
+		}
+	}
+	if rep.Domains[0].Retired < 1 {
+		t.Errorf("Retired = %d, want >= 1", rep.Domains[0].Retired)
+	}
+}
+
+func TestFullScan_ResumeSameHeadRetiresNothing(t *testing.T) {
+	files := fiveFiles()
+	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	e := newScanRepoT(t, files, true)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	n1, e1 := activeEndpoints(t, e)
+	allNodes, _ := e.s.ListNodes(store.NodeFilter{Domain: "d", Status: "active"})
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, e2 := activeEndpoints(t, e)
+	allNodes2, _ := e.s.ListNodes(store.NodeFilter{Domain: "d", Status: "active"})
+	if rep.Domains[0].Retired != 0 || !reflect.DeepEqual(n1, n2) || !reflect.DeepEqual(e1, e2) || len(allNodes) != len(allNodes2) {
+		t.Errorf("resume changed the graph: retired %d, nodes %v -> %v, edges %v -> %v, all %d -> %d",
+			rep.Domains[0].Retired, n1, n2, e1, e2, len(allNodes), len(allNodes2))
+	}
+}
+
+func graphSets(t *testing.T, e *scanEnv) (nodes, edges []string) {
+	t.Helper()
+	ns, err := e.s.ListNodes(store.NodeFilter{Domain: "d", Status: "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range ns {
+		nodes = append(nodes, n.NodeKey)
+	}
+	es, err := e.s.ListEdges(store.EdgeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ed := range es {
+		if ed.Active {
+			edges = append(edges, ed.EdgeKey)
+		}
+	}
+	sort.Strings(nodes)
+	sort.Strings(edges)
+	return
+}
+
+func TestFullScan_InterruptCommitResumeMatchesUninterrupted(t *testing.T) {
+	tree := func() map[string]string {
+		f := fiveFiles()
+		f["src/ctrl.ts"] = "// GET /a GET /b\n"
+		f["src/w1.ts"] = "// consumes \"jobs\"\n"
+		f["src/w2.ts"] = "// consumes \"jobs\"\n"
+		return f
+	}
+	answers := func() map[string]string {
+		cons := `{"status":"extracted","from_type":"provider","facts":[{"kind":"consumes","to":"jobs","from_type":"provider"}]}`
+		return map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b"), "src/w1.ts": cons, "src/w2.ts": cons}
+	}
+
+	// Interrupted: the run is cut after about half of the files; its rows are
+	// written, nothing is resolved. A commit touching one unrelated file follows.
+	ctx, cancel := context.WithCancel(context.Background())
+	e := newScanRepoT(t, tree(), true)
+	b := &answerBackend{answers: answers(), cancelAfter: 4, cancel: cancel}
+	if _, err := FullScan(ctx, e.g, fullOpts(e, b)); err == nil {
+		t.Fatal("the interrupted run must report the cancellation")
+	}
+	cancel()
+	if cov, _ := e.s.ListCoverage("d"); len(cov) == 0 {
+		t.Fatal("setup: the interrupted run wrote no readings")
+	}
+	writeT(t, e.root, "src/f1.ts", "export const f1 = 100;\n")
+	commitAllT(t, e.root, "touch f1")
+	b2 := &answerBackend{answers: answers()}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b2)); err != nil {
+		t.Fatal(err)
+	}
+	gotN, gotE := graphSets(t, e)
+
+	// Reference: the same final tree, scanned once without interruption.
+	final := tree()
+	final["src/f1.ts"] = "export const f1 = 100;\n"
+	ref := newScanRepoT(t, final, true)
+	if _, err := FullScan(context.Background(), ref.g, fullOpts(ref, &answerBackend{answers: answers()})); err != nil {
+		t.Fatal(err)
+	}
+	wantN, wantE := graphSets(t, ref)
+	if len(wantN) < 5 || len(wantE) < 4 {
+		t.Fatalf("setup: reference graph is too small: %d nodes, %d edges", len(wantN), len(wantE))
+	}
+	if !reflect.DeepEqual(gotN, wantN) {
+		t.Errorf("active nodes differ:\n got  %v\n want %v", gotN, wantN)
+	}
+	if !reflect.DeepEqual(gotE, wantE) {
+		t.Errorf("active edges differ:\n got  %v\n want %v", gotE, wantE)
 	}
 }

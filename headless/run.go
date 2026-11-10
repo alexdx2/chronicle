@@ -105,18 +105,24 @@ type FileUsage struct {
 
 // RunResult summarizes a headless run.
 type RunResult struct {
-	RevisionID  int64                           `json:"revision_id"`
-	Model       string                          `json:"model"`
-	Files       []FileUsage                     `json:"files"`
-	Totals      llm.Usage                       `json:"totals"`
-	CostUSD     float64                         `json:"cost_usd"`
-	CostKnown   bool                            `json:"cost_known"`
-	Extracted   int                             `json:"extracted"`
-	Failed      int                             `json:"failed"`
-	Commit      *mcpserver.OutboxCommitResult   `json:"commit"`
-	Resolve     *graph.ResolveExtractionsResult `json:"resolve"`
-	Finalize    *graph.FinalizeResult           `json:"finalize"`
-	Limitations []string                        `json:"limitations"`
+	RevisionID int64                           `json:"revision_id"`
+	Model      string                          `json:"model"`
+	Files      []FileUsage                     `json:"files"`
+	Totals     llm.Usage                       `json:"totals"`
+	CostUSD    float64                         `json:"cost_usd"`
+	CostKnown  bool                            `json:"cost_known"`
+	Extracted  int                             `json:"extracted"`
+	Failed     int                             `json:"failed"`
+	Commit     *mcpserver.OutboxCommitResult   `json:"commit"`
+	Resolve    *graph.ResolveExtractionsResult `json:"resolve"`
+	// Retired counts what the files read in this run no longer state: edges
+	// and nodes taken out of the graph because no live evidence backs them.
+	Retired struct {
+		Edges int64 `json:"edges"`
+		Nodes int64 `json:"nodes"`
+	} `json:"retired"`
+	Finalize    *graph.FinalizeResult `json:"finalize"`
+	Limitations []string              `json:"limitations"`
 }
 
 var validArtifactStatus = map[string]bool{
@@ -342,8 +348,27 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if cfg, ok := in.Manifest.ScanConfigFor(in.Domain); ok && cfg != nil {
 		includeDev = cfg.IncludeDevDeps
 	}
+	// A file read again states its facts afresh: what its earlier readings
+	// vouched for is marked stale before resolve writes the new answer, and
+	// whatever the new answer no longer states and nothing else backs is
+	// retired after it (the same two steps the snapshot build takes).
+	var commitErrs []string
+	if res.Commit != nil {
+		commitErrs = res.Commit.ErrorMsgs
+	}
+	reread := rereadFiles(res.Files, commitErrs)
+	if _, _, _, err := st.MarkEvidenceStaleByFiles(reread); err != nil {
+		return nil, fmt.Errorf("headless: mark previous evidence stale: %w", err)
+	}
 	if res.Resolve, err = g.ResolveExtractionsWithOptions(in.Domain, rev, graph.ResolveOptions{AllowDegraded: true, IncludeDevDeps: includeDev}); err != nil {
 		return nil, fmt.Errorf("headless: resolve: %w", err)
+	}
+	if len(reread) > 0 {
+		e, n, err := st.RetireUnbackedByFiles(in.Domain, reread, rev)
+		if err != nil {
+			return nil, fmt.Errorf("headless: retire vanished facts: %w", err)
+		}
+		res.Retired.Edges, res.Retired.Nodes = e, n
 	}
 	if err := st.CompleteScanRun(runID); err != nil {
 		return nil, fmt.Errorf("headless: complete scan run: %w", err)
@@ -357,6 +382,24 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		res.Limitations = append(res.Limitations, "nothing to extract: all files already satisfied for this head")
 	}
 	return res, nil
+}
+
+// rereadFiles lists the files this run read to the end: a failed, cancelled or
+// skipped file (or one whose answer did not commit) stated nothing, so what it said before stays.
+func rereadFiles(files []FileUsage, commitErrs []string) []string {
+	var out []string
+	for _, f := range files {
+		switch f.Status {
+		case "failed", "provider_error", "cancelled", "skipped":
+			continue
+		}
+		if commitFailed(commitErrs, f.Path) {
+			continue
+		}
+		out = append(out, f.Path)
+	}
+	sort.Strings(out)
+	return dedupe(out)
 }
 
 // summarize fills the derived fields of res (order, counts, totals, cost).
