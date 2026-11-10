@@ -136,7 +136,12 @@ func NormalizeQualifiedName(qualifiedName string) string {
 	for i, seg := range segments {
 		segments[i] = NormalizeName(seg)
 	}
-	return strings.Join(segments, "/")
+	// A segment made only of separators ("." and ".." of a relative specifier)
+	// normalizes to nothing. At either end it would leave a slash that the next
+	// pass trims — "./lib/x.ts" → "/lib/x-ts" → "lib/x-ts" — so one pass would
+	// not be a fixed point, and a node stored through a second pass would go by
+	// another key than the edge that names it.
+	return strings.Trim(strings.Join(segments, "/"), "/")
 }
 
 // NormalizeNodeKey enforces format: layer:type:domain:qualified_name.
@@ -212,6 +217,9 @@ func NormalizeNodeKey(key string) (string, error) {
 	// ArenaController, arena.controller, arenaController all map to the same key.
 	// Preserve path separators (/) for file-path-based and scoped-package keys.
 	qualifiedName = NormalizeQualifiedName(qualifiedName)
+	if qualifiedName == "" {
+		return "", fmt.Errorf("node_key %q has empty component", key)
+	}
 
 	return layer + ":" + nodeType + ":" + domain + ":" + qualifiedName, nil
 }

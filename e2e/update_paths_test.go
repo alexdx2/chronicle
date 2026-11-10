@@ -541,3 +541,80 @@ func TestJournalVerify_ServiceDeclaredAfterItsCaller(t *testing.T) {
 	mustChange(t, back, s.active(), nil, nil, nil, nil)
 	verifyJournal(t, s.g)
 }
+
+// A model that states an `injects` whose target is a relative import specifier
+// ("./lib/helper.ts") rather than a class name: the stem node the resolver
+// mints for it and the edge that points at it must go by one key. The key of a
+// specifier that starts with "./" used to normalize in two steps ("/lib/helper-ts",
+// then "lib/helper-ts"): the node was stored under the second spelling, the
+// edge event named the first, and the replay found no such node.
+func TestJournalVerify_InjectsTargetIsRelativePathSpecifier(t *testing.T) {
+	s := newUpdateStand(t)
+	s.setAnswer(tomClientFile, map[string]any{"status": "extracted", "from_type": "provider", "facts": []any{
+		map[string]any{"kind": "injects", "to": "./lib/helper.ts"},
+		map[string]any{"kind": "injects", "to": "../shared/clock.ts"},
+	}})
+	s.fullScan()
+
+	on := true
+	edges, err := s.st.ListEdges(store.EdgeFilter{Active: &on, EdgeType: "INJECTS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, e := range edges {
+		if !strings.HasPrefix(e.EdgeKey, tomClientKey+"->") {
+			continue
+		}
+		if !strings.Contains(e.EdgeKey, "helper-ts") && !strings.Contains(e.EdgeKey, "clock-ts") {
+			continue
+		}
+		found++
+		to, err := s.st.GetNodeByID(e.ToNodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := tomClientKey + "->" + to.NodeKey + ":INJECTS"; e.EdgeKey != want {
+			t.Errorf("edge %s points at node %s: the edge names another key", e.EdgeKey, to.NodeKey)
+		}
+	}
+	if found != 2 {
+		t.Fatalf("the scenario needs both injects edges, got %d", found)
+	}
+	verifyJournal(t, s.g)
+}
+
+// A package whose name is also the stem of a source file (the root manifest is
+// "tom-api", and some client file is tom-api.ts). The package the manifest
+// publishes is a package: it gets its own node, and the PUBLISHES edge stands
+// on it. Folding the package into the like-named file put the edge on the file
+// while its event named a package node that was never written.
+func TestJournalVerify_PackageNamedLikeASourceFile(t *testing.T) {
+	s := newUpdateStand(t)
+	const rel = "arena-api/src/arena/tom-api.ts"
+	if err := os.WriteFile(filepath.Join(s.root, rel), []byte("export const tomApiName = 'tom';\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.setAnswer(rel, map[string]any{"status": "extracted", "from_type": "provider", "facts": []any{
+		map[string]any{"kind": "import", "to": "./tom.client", "symbols": []any{"TomClient"}},
+	}})
+	gitIn(t, s.root, "add", rel)
+	s.commit("a source file named like the package")
+	s.fullScan()
+
+	const pkg = "code:package:tom-and-jerry:npm:tom-api"
+	const publishes = "service:service:tom-and-jerry:tom-api->" + pkg + ":PUBLISHES"
+	n, err := s.st.GetNodeByKey(pkg)
+	if err != nil || n.Status != "active" {
+		t.Fatalf("no active package node %s: %v", pkg, err)
+	}
+	e, err := s.st.GetEdgeByKey(publishes)
+	if err != nil {
+		t.Fatalf("no edge %s: %v", publishes, err)
+	}
+	if e.ToNodeID != n.NodeID {
+		to, _ := s.st.GetNodeByID(e.ToNodeID)
+		t.Errorf("the PUBLISHES edge stands on %v, want the package node", to.NodeKey)
+	}
+	verifyJournal(t, s.g)
+}

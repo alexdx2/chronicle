@@ -3092,7 +3092,9 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 	// key).
 	if filePath != "" && name != "" {
 		existing := g.findNodeByNameInDomain(domainKey, name)
-		if existing != nil && existing.Layer == "code" && existing.FilePath == "" {
+		// A package is file-less by nature, not a class waiting for its file:
+		// ws.ts is not the npm package "ws".
+		if existing != nil && existing.Layer == "code" && existing.FilePath == "" && existing.NodeType != "package" {
 			// Found a stem-based node — merge by re-keying it (node + edge keys)
 			// through the instrumented store method so the rewrite is journaled.
 			g.noteEvidenceErr(g.store.RekeyNode(existing.NodeID, existing.NodeKey, nodeKey, filePath, revisionID))
@@ -3109,7 +3111,13 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 	// node: minting a path-less twin beside it would split its edges between
 	// two cards for one class (the LLM scan of the fixture drew
 	// `odds-producer` twice — once from its file, once from main()).
-	if filePath == "" && name != "" && isCodeKey(nodeKey) {
+	//
+	// A package key is not such a reference. It names a package, and a source
+	// file that happens to share the name (the manifest is "voice-service",
+	// a helper is voice-service.ts) is another thing: handing the file's node
+	// back put the manifest's PUBLISHES edge on the file, under an edge key
+	// and a journal event that name a package node nobody wrote.
+	if filePath == "" && name != "" && isCodeKey(nodeKey) && extractNodeType(nodeKey) != "package" {
 		if existing := g.findNodeByNameInDomain(domainKey, name); existing != nil &&
 			existing.Layer == "code" && existing.FilePath != "" && existing.Status == "active" {
 			g.registerNodeAlias(existing.NodeID, name, "name")

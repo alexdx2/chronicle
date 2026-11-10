@@ -164,6 +164,12 @@ func TestNormalizeNodeKey_Idempotent(t *testing.T) {
 		"service:service:app:ScoreboardApi",
 		"service:external_system:app:hooks.example.com",
 		"a:b:c:d:e:f",
+		// relative import specifiers: "." and ".." normalize to empty segments
+		"code:provider:app:./lib/scenario.ts",
+		"code:provider:app:../shared/clock.ts",
+		"code:provider:app:../../x",
+		"code:provider:app:lib/./x",
+		"code:provider:app:lib/x/.",
 	}
 	for _, key := range raw {
 		once, err := NormalizeNodeKey(key)
@@ -293,6 +299,26 @@ func TestCanonicalRoutePath(t *testing.T) {
 	for in, want := range cases {
 		if got := CanonicalRoutePath(in); got != want {
 			t.Errorf("CanonicalRoutePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A relative specifier keys as the path it names, in one pass.
+func TestNormalizeNodeKey_RelativeSpecifierHasOneSpelling(t *testing.T) {
+	for in, want := range map[string]string{
+		"code:provider:app:./lib/scenario.ts":  "code:provider:app:lib/scenario-ts",
+		"code:provider:app:../shared/clock.ts": "code:provider:app:shared/clock-ts",
+		"code:provider:app:lib/scenario.ts":    "code:provider:app:lib/scenario-ts",
+	} {
+		got, err := NormalizeNodeKey(in)
+		if err != nil || got != want {
+			t.Errorf("NormalizeNodeKey(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	// Nothing but separators names no entity.
+	for _, in := range []string{"code:provider:app:.", "code:provider:app:./..", "code:provider:app:-"} {
+		if got, err := NormalizeNodeKey(in); err == nil {
+			t.Errorf("NormalizeNodeKey(%q) = %q, want an error", in, got)
 		}
 	}
 }
