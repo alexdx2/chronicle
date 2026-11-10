@@ -528,6 +528,14 @@ func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
 		// another and published by a third). Contradiction always wins.
 		if status == "removed" && g.nodeHasLiveEdge(nodeID) {
 			status = "active"
+		} else if status == "removed" && g.nodeIsRetired(nodeID) {
+			// Retired already (RetireUnbackedByFiles, journaled as stale): a
+			// node whose own row was superseded while an edge still vouched for
+			// it, and whose last edge then went. "No evidence left" adds
+			// nothing to that, and rewriting it as deleted here would make the
+			// status depend on whether a recalculation happened to run after
+			// the retire — the live db says stale, the replayed one deleted.
+			status = "stale"
 		} else {
 			status = "deleted"
 		}
@@ -540,6 +548,12 @@ func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
 		}
 	}
 	return g.store.UpdateNodeTrust(nodeID, confidence, freshness, trustScore, status)
+}
+
+// nodeIsRetired reports whether the node is stored as stale.
+func (g *Graph) nodeIsRetired(nodeID int64) bool {
+	n, err := g.store.GetNodeByID(nodeID)
+	return err == nil && n.Status == "stale"
 }
 
 // nodeHasLiveEdge reports whether an active, non-derived edge touching the
