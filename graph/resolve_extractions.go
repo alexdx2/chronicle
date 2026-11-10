@@ -5377,7 +5377,7 @@ func inferExternalSystemName(url string) string {
 	// "https://hooks.example.com/battles" → "hooks.example.com"
 	// "${TOM_API_URL}/tom/status" → "tom-api" (env template → identity)
 	u := cleanCallTarget(url)
-	for _, prefix := range []string{"https://", "http://", "grpc://", "grpcs://"} {
+	for _, prefix := range []string{"https://", "http://", "grpc://", "grpcs://", "wss://", "ws://"} {
 		u = strings.TrimPrefix(u, prefix)
 	}
 	// Take host part
