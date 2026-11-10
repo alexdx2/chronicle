@@ -160,6 +160,10 @@ func verifyRouteSegments(content string, lines []string, substring string) *Resu
 	}
 }
 
+// RouteSegments is routeSegments for callers outside the package: the concrete
+// segments of a route path, parameters and template tokens dropped.
+func RouteSegments(path string) []string { return routeSegments(path) }
+
 // routeSegments splits a path into concrete segments, dropping URL scheme,
 // route parameters and template tokens.
 func routeSegments(path string) []string {

@@ -838,3 +838,54 @@ func TestRun_RetiredTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
 		t.Errorf("revived then dropped: active=%v edges=%d", active, n)
 	}
 }
+
+// sleepBackend takes d per call (or until the context ends).
+type sleepBackend struct {
+	window int
+	d      time.Duration
+}
+
+func (*sleepBackend) Name() string         { return "sleep" }
+func (*sleepBackend) Model() string        { return "sleep" }
+func (s *sleepBackend) ContextWindow() int { return s.window }
+func (s *sleepBackend) Complete(ctx context.Context, _ llm.Request) (llm.Response, error) {
+	select {
+	case <-time.After(s.d):
+	case <-ctx.Done():
+		return llm.Response{}, ctx.Err()
+	}
+	return llm.Response{Text: `{"status":"extracted","facts":[]}`}, nil
+}
+
+func TestRun_TimeLimitScalesWithParts(t *testing.T) {
+	e := newRunEnv(t)
+	body := strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 400)
+	write(t, e.root, "src/long.ts", body)
+	commitAll(t, e.root, "long")
+	in := e.input(&sleepBackend{window: 8000, d: 60 * time.Millisecond}, "src/long.ts")
+	in.FileTimeout = 100 * time.Millisecond
+	res, err := Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Files[0]
+	if f.Parts < 3 || f.Status != "extracted" {
+		t.Fatalf("file = %+v; want extracted in 3+ parts (3 x 60 ms is over 100 ms)", f)
+	}
+}
+
+func TestRun_SinglePartStillTimesOut(t *testing.T) {
+	e := newRunEnv(t)
+	write(t, e.root, "src/one.ts", "export const one = 1;\n")
+	commitAll(t, e.root, "one")
+	in := e.input(&sleepBackend{d: 200 * time.Millisecond}, "src/one.ts")
+	in.FileTimeout = 100 * time.Millisecond
+	res, err := Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := res.Files[0]
+	if f.Status != "failed" || !strings.HasPrefix(f.Error, "timeout:") {
+		t.Fatalf("file = %+v", f)
+	}
+}

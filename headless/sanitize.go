@@ -10,6 +10,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 // manifestFile reports whether path is a package/build manifest, the only kind
@@ -240,6 +241,7 @@ func commentedOut(path string, content []byte, mask []bool, kind string, f map[s
 // anchorOnlyInComments is true when the anchor text occurs in the file and
 // every occurrence is inside a comment.
 func anchorOnlyInComments(content []byte, mask []bool, anchor string) bool {
+	full := anchor
 	// A route with parameters ("/orders/{id}") is written other ways in code;
 	// judge only the literal head of it.
 	if i := strings.IndexAny(anchor, "{:<["); i > 0 {
@@ -266,7 +268,38 @@ func anchorOnlyInComments(content []byte, mask []bool, anchor string) bool {
 		}
 		from = at + len(anchor)
 	}
-	return found && !live
+	if !found || live {
+		return false
+	}
+	// A route assembled from a prefix and a decorator never appears joined in
+	// code; the joined text in a comment must not drop it when every segment
+	// is also written in live code.
+	return !segmentsInLiveCode(content, mask, full)
+}
+
+// segmentsInLiveCode is true when the anchor is a path and each of its concrete
+// segments occurs (case-insensitive) in the content with comments blanked out,
+// the way verify matches a route declared piecewise.
+func segmentsInLiveCode(content []byte, mask []bool, anchor string) bool {
+	if !strings.Contains(anchor, "/") {
+		return false
+	}
+	segs := verify.RouteSegments(anchor)
+	if len(segs) == 0 {
+		return false
+	}
+	live := bytes.ToLower(content)
+	for i := range live {
+		if i < len(mask) && mask[i] && live[i] != '\n' {
+			live[i] = ' '
+		}
+	}
+	for _, s := range segs {
+		if !bytes.Contains(live, bytes.ToLower([]byte(s))) {
+			return false
+		}
+	}
+	return true
 }
 
 // lineInComment is true when every non-blank byte of the 1-based line is

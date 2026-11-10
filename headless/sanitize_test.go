@@ -147,3 +147,36 @@ func TestSanitizeFacts_CommentMentionKeepsFact(t *testing.T) {
 		t.Errorf("host-only call dropped (%d)", d)
 	}
 }
+
+func TestSanitize_EndpointInCodeAndCommentIsKept(t *testing.T) {
+	src := `from fastapi import APIRouter
+
+router = APIRouter(prefix="/orders")
+
+# GET /orders/items - the list of items
+@router.get("/items")
+def items():
+    return []
+`
+	facts := `[{"kind":"endpoint","method":"GET","target":"/orders/items"}]`
+	out, dropped := sanitizeFacts("orders.py", []byte(src), json.RawMessage(facts))
+	if dropped != 0 || !strings.Contains(string(out), "/orders/items") {
+		t.Fatalf("a route built from prefix + decorator was dropped (%d): %s", dropped, out)
+	}
+}
+
+func TestSanitize_EndpointOnlyInCommentIsDropped(t *testing.T) {
+	src := `from fastapi import APIRouter
+
+router = APIRouter(prefix="/orders")
+
+# GET /orders/items - not implemented yet
+def listing():
+    return []
+`
+	facts := `[{"kind":"endpoint","method":"GET","target":"/orders/items"}]`
+	out, dropped := sanitizeFacts("orders.py", []byte(src), json.RawMessage(facts))
+	if dropped != 1 {
+		t.Fatalf("a route that only a comment mentions was kept (%d): %s", dropped, out)
+	}
+}

@@ -348,3 +348,66 @@ func TestRun_TruncationAtTheSmallestPieceFails(t *testing.T) {
 		t.Fatalf("a %d-byte file is under the smallest piece and must not be split: %d requests", f.Bytes, len(tb.reqs))
 	}
 }
+
+func TestSplit_LaterPartsCarryHeader(t *testing.T) {
+	e := newRunEnv(t)
+	body := "import { Router } from 'router-marker-line-one';\n" +
+		strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 400)
+	write(t, e.root, "src/long.ts", body)
+	commitAll(t, e.root, "long")
+	wb := &windowBackend{window: 12000}
+	res, err := Run(context.Background(), e.input(wb, "src/long.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Files[0].Status != "extracted" || len(wb.reqs) < 3 {
+		t.Fatalf("file = %+v, requests %d; want 3 or more parts", res.Files[0], len(wb.reqs))
+	}
+	const marker = "(file header, for context only — do not extract from it)"
+	for i, r := range wb.reqs {
+		has := strings.Contains(r.User, marker)
+		if i == 0 && (has || strings.Contains(r.User, "(file header")) {
+			t.Errorf("part 1 must not carry the header")
+		}
+		if i > 0 && (!has || !strings.Contains(r.User, "router-marker-line-one")) {
+			t.Errorf("part %d lacks the header or line 1 of the file", i+1)
+		}
+		if !strings.HasPrefix(r.User, "File: src/long.ts\n") {
+			t.Errorf("part %d lost the File: first line", i+1)
+		}
+		if est := (len(r.System) + len(r.User)) / charsPerToken; est+outputReserve > wb.window {
+			t.Errorf("part %d is ~%d tokens, window %d", i+1, est, wb.window)
+		}
+	}
+}
+
+func TestPartHeader(t *testing.T) {
+	var sb strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&sb, "line %d\n", i)
+	}
+	h := partHeader([]byte(sb.String()))
+	if got := strings.Count(string(h), "\n"); got != partContextLines || !strings.HasPrefix(string(h), "line 1\n") {
+		t.Fatalf("header has %d lines: %q", got, h)
+	}
+	short := []byte("a\nb\n")
+	if string(partHeader(short)) != "a\nb\n" {
+		t.Fatalf("short file header = %q", partHeader(short))
+	}
+}
+
+func TestRun_FileSentWholeIsUnchanged(t *testing.T) {
+	e := newRunEnv(t)
+	write(t, e.root, "src/small.ts", "export const small = 1;\n")
+	commitAll(t, e.root, "small")
+	wb := &windowBackend{window: 100000}
+	if _, err := Run(context.Background(), e.input(wb, "src/small.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if len(wb.reqs) != 1 {
+		t.Fatalf("requests = %d", len(wb.reqs))
+	}
+	if strings.Contains(wb.reqs[0].User, "file header") || strings.Contains(wb.reqs[0].User, "(part ") {
+		t.Fatalf("whole file got part decoration: %q", wb.reqs[0].User)
+	}
+}

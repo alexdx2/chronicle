@@ -231,3 +231,49 @@ func mergeAnswers(parts []*parsedAnswer) *parsedAnswer {
 	merged.Facts, _ = json.Marshal(facts)
 	return merged
 }
+
+// partContextLines is how many leading lines of a long file ride along with
+// every part after the first, so a part sees the imports and the router prefix.
+const partContextLines = 40
+
+// partHeaderMarker opens the context block of a part after the first.
+const partHeaderMarker = "(file header, for context only — do not extract from it)\n"
+
+// partHeader returns the first partContextLines lines of the file as they are.
+func partHeader(content []byte) []byte {
+	n := 0
+	for i, c := range content {
+		if c == '\n' {
+			n++
+			if n == partContextLines {
+				return content[:i+1]
+			}
+		}
+	}
+	return content
+}
+
+// fitHeader cuts the header to whole lines that fit max bytes (possibly none).
+func fitHeader(header []byte, max int) []byte {
+	if len(header) <= max {
+		return header
+	}
+	if max <= 0 {
+		return nil
+	}
+	cut := bytes.LastIndexByte(header[:max], '\n') + 1
+	return header[:cut]
+}
+
+// partPrefix is the context block sent before the part label of a part that
+// starts at byte offset off of the file: the header, cut where the part begins
+// when the part starts inside it. Nothing for the first part.
+func partPrefix(header []byte, off int) string {
+	if off <= 0 || len(header) == 0 {
+		return ""
+	}
+	if len(header) > off {
+		header = header[:off]
+	}
+	return partHeaderMarker + string(header) + "\n"
+}

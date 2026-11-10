@@ -652,15 +652,37 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		// A backend with a hard window gets the file in pieces that fit it;
 		// otherwise the runtime would drop the start of the prompt (the schema).
 		chunks := [][]byte{content}
-		if budget := fileBudget(window, BuildPrompt(sys, item.FilePath, nil, cands)); budget > 0 {
-			chunks = splitLines(content, budget)
+		header := partHeader(content)
+		if fixed := BuildPrompt(sys, item.FilePath, nil, cands); window > 0 {
+			// Every part after the first carries the header: reserve room for it.
+			// In a tight window the header is cut to a quarter of the room the
+			// file has, and dropped when with it the window is down to the
+			// minimum chunk, so it never crowds the part out.
+			plain := fixed.User
+			header = fitHeader(header, fileBudget(window, fixed)/4)
+			fixed.User = plain + partHeaderMarker + string(header) + "\n"
+			if fileBudget(window, fixed) <= minChunkBytes {
+				header, fixed.User = nil, plain
+			}
+			if budget := fileBudget(window, fixed); budget > 0 {
+				chunks = splitLines(content, budget)
+			}
 		}
 		parts := len(chunks)
-		fctx, cancel := ctx, context.CancelFunc(func() {})
+		// The time limit is per part: it is set once the number of parts is
+		// known and grows when a part is halved.
+		fctx, cancelCtx := context.WithCancel(ctx)
+		var limit *time.Timer
 		if in.FileTimeout > 0 {
-			fctx, cancel = context.WithTimeout(ctx, in.FileTimeout)
+			limit = time.AfterFunc(in.FileTimeout*time.Duration(parts), cancelCtx)
 		}
-		defer cancel()
+		deadline := time.Now().Add(in.FileTimeout * time.Duration(parts))
+		defer func() {
+			if limit != nil {
+				limit.Stop()
+			}
+			cancelCtx()
+		}()
 		var answers []*parsedAnswer
 		queue := chunks
 		labelled := len(chunks) > 1
@@ -668,6 +690,9 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 			chunk := queue[0]
 			queue = queue[1:]
 			ci, total := len(answers), len(answers)+1+len(queue)
+			// Every piece is a subslice of content that keeps its capacity, so
+			// the capacity difference is where the piece starts in the file.
+			off := cap(content) - cap(chunk)
 			creq := req
 			if labelled {
 				chunkCands := cands
@@ -677,7 +702,8 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 				creq = BuildPrompt(sys, item.FilePath, chunk, chunkCands)
 				creq.MaxTokens = maxTokens
 				creq.User = strings.Replace(creq.User, "File: "+item.FilePath+"\n",
-					fmt.Sprintf("File: %s\n(part %d of %d of a long file: extract only what appears in this part)\n", item.FilePath, ci+1, total), 1)
+					fmt.Sprintf("File: %s\n%s(part %d of %d of a long file: extract only what appears in this part)\n",
+						item.FilePath, partPrefix(header, off), ci+1, total), 1)
 			}
 			a, failed, perr := askModel(fctx, in.Backend, creq, &fu)
 			if failed != "" {
@@ -688,6 +714,10 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 					if halves := splitLines(chunk, (len(chunk)+1)/2); len(halves) > 1 {
 						queue = append(append(make([][]byte, 0, len(halves)+len(queue)), halves...), queue...)
 						parts += len(halves) - 1
+						if limit != nil {
+							deadline = deadline.Add(in.FileTimeout * time.Duration(len(halves)-1))
+							limit.Reset(time.Until(deadline))
+						}
 						labelled = true
 						fu.Status = ""
 						continue
