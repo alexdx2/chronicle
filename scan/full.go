@@ -109,9 +109,11 @@ type FullReport struct {
 	// Complete: every planned file was processed without failure, the
 	// structural pass finished everywhere and the context was not cancelled.
 	// How much the model found does not enter into it, with one exception: a
-	// run of allEmptyIncomplete or more files in which it found nothing at all
-	// is not complete.
+	// first full reading of allEmptyIncomplete or more files in which the
+	// model found nothing at all is not complete.
 	Complete bool `json:"complete"`
+
+	firstRead bool // no file had model coverage before the run, and it is not incremental
 }
 
 // allEmptyIncomplete is the number of files sent from which an answer of no
@@ -131,7 +133,7 @@ type ModelCoverage struct {
 
 // qualityWarnings are the limitations about answer quality.
 func qualityWarnings(c ModelCoverage) []string {
-	var out []string
+	out := []string{}
 	if c.EmptyWithCandidates > 0 {
 		out = append(out, fmt.Sprintf("%d files: the model found nothing where the deterministic pass found facts", c.EmptyWithCandidates))
 	}
@@ -141,11 +143,27 @@ func qualityWarnings(c ModelCoverage) []string {
 	return out
 }
 
-// allEmpty: enough files were sent for it to be a defect that the model found
-// nothing in any of them.
+// noteModelCoverage records whether the domain had been read by the model
+// before this run.
+func (r *fullRun) noteModelCoverage(domain string) {
+	cov, err := r.g.Store().ListCoverage(domain)
+	if err != nil {
+		r.hadModelCoverage = true // unknown: do not refuse
+		return
+	}
+	for _, c := range cov {
+		if c.ExtractorID == scanExtractorID {
+			r.hadModelCoverage = true
+		}
+	}
+}
+
+// allEmpty: enough files were sent, in a first full reading of the domain, for
+// it to be a defect that the model found nothing in any of them. (Later runs
+// and incremental builds only warn: a change set may be fact-free.)
 func (rep *FullReport) allEmpty() bool {
 	c := rep.ModelCoverage
-	return c.Sent >= allEmptyIncomplete && c.WithFacts == 0 && c.Empty > 0
+	return rep.firstRead && c.Sent >= allEmptyIncomplete && c.WithFacts == 0 && c.Empty > 0
 }
 
 // finish fills the report's closing fields from what the run accumulated.
@@ -153,6 +171,7 @@ func (r *fullRun) finish(ctx context.Context, runErr error) {
 	rep := r.rep
 	cov := r.coverage
 	rep.ModelCoverage = cov
+	rep.firstRead = !r.hadModelCoverage && !r.incremental
 	rep.QualityWarnings = qualityWarnings(cov)
 	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
 	allEmpty := rep.allEmpty()
@@ -265,15 +284,17 @@ func selectDomains(m *manifest.Manifest, boot BootstrapResult, want string) ([]m
 
 // fullRun carries what the domains of one FullScan share and accumulate.
 type fullRun struct {
-	g         *graph.Graph
-	o         FullOptions
-	m         *manifest.Manifest
-	prevM     *manifest.Manifest // the base build's manifest (incremental only)
-	extracted []string           // paths extracted by the latest extract call
-	env       Env
-	head      string
-	rep       *FullReport
-	coverage  ModelCoverage
+	g                *graph.Graph
+	o                FullOptions
+	m                *manifest.Manifest
+	prevM            *manifest.Manifest // the base build's manifest (incremental only)
+	extracted        []string           // paths extracted by the latest extract call
+	env              Env
+	head             string
+	rep              *FullReport
+	coverage         ModelCoverage
+	hadModelCoverage bool // some file of some domain had model coverage before the run
+	incremental      bool // the run builds on a base graph
 	// emptyFiles are the files whose answer held no fact, by domain.
 	emptyFiles map[string][]string
 
@@ -331,6 +352,7 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	}
 	dr := DomainReport{Domain: d.Key}
 	defer func() { r.rep.Domains = append(r.rep.Domains, dr) }()
+	r.noteModelCoverage(d.Key)
 
 	// Structural pass: no model, no previous scan needed. A failure here is not
 	// fatal — extraction does not depend on it — but the scan is then incomplete.

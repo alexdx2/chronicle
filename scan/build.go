@@ -98,7 +98,8 @@ type BuildResult struct {
 	Metrics     []FileMetric
 	// Profile is what profile.json holds; never nil.
 	Profile *ProfileFile
-	// Partial: files failed extraction, so the snapshot has known gaps.
+	// Partial: files failed extraction, or a first full reading of 10 or more
+	// files got no fact from the model at all; the snapshot has known gaps.
 	Partial bool
 	// ModelCoverage and QualityWarnings are the extraction report's.
 	ModelCoverage   ModelCoverage `json:"model_coverage"`
@@ -478,7 +479,7 @@ func incrementalScan(ctx context.Context, g *graph.Graph, o FullOptions, baseSha
 	if err != nil {
 		return rep, err
 	}
-	run := &fullRun{g: g, o: o, m: m, env: Env{RepoDir: o.RepoRoot, ManifestPath: manPath}, head: head, rep: rep}
+	run := &fullRun{g: g, o: o, m: m, env: Env{RepoDir: o.RepoRoot, ManifestPath: manPath}, head: head, rep: rep, incremental: true}
 	if len(baseManifest) > 0 {
 		if bm, berr := manifest.Load(baseManifest); berr == nil {
 			run.prevM = bm

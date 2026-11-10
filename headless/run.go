@@ -347,7 +347,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 				for i := range list {
 					// Facts is what the model's answer held after the commit's
 					// cleaner, not before it.
-					if n, ok := cr.ModelFacts[list[i].Path]; ok && list[i].Status == "extracted" {
+					if n, ok := cr.ModelFacts[list[i].Path]; ok {
 						list[i].Facts = n
 					}
 					for _, p := range cr.ModelEmpty {

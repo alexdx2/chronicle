@@ -246,4 +246,8 @@ func TestScanCmd_OutReportCarriesModelCoverage(t *testing.T) {
 			t.Errorf("--out report lacks %s: %s", k, buf.String())
 		}
 	}
+	var warnings []string
+	if err := json.Unmarshal(rep["quality_warnings"], &warnings); err != nil || warnings == nil {
+		t.Errorf("quality_warnings = %s, want a list (err %v)", rep["quality_warnings"], err)
+	}
 }

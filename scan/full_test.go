@@ -1135,3 +1135,44 @@ func TestFullScan_ImportOnlyMergeIsPlainEmpty(t *testing.T) {
 		t.Fatalf("model_coverage = %+v", rep.ModelCoverage)
 	}
 }
+
+func TestFullScan_DroppedFactsWithOtherStatusCountAsEmpty(t *testing.T) {
+	files := fiveFiles()
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/f1.ts"] = `{"status":"no_runtime_architecture","facts":[{"kind":"banana","to":"x"}]}`
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (ModelCoverage{Sent: 5, WithFacts: 4, Empty: 1}); rep.ModelCoverage != want {
+		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+}
+
+func TestFullScan_AllTypeOnlyWithDroppedFactsIsIncomplete(t *testing.T) {
+	files := manyFiles(12)
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, `{"status":"type_only","facts":[{"kind":"banana","to":"x"}]}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Complete || rep.ModelCoverage.WithFacts != 0 || !containsStr(rep.QualityWarnings, "the model returned no facts for any of 12 files") {
+		t.Fatalf("complete=%v coverage=%+v warnings=%v", rep.Complete, rep.ModelCoverage, rep.QualityWarnings)
+	}
+}
+
+func TestFullScan_DroppedFactAndCandidatesIsEmptyWithCandidates(t *testing.T) {
+	files := fiveFiles()
+	files["src/tom.controller.ts"] = astRouteSource
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/tom.controller.ts"] = `{"status":"type_only","facts":[{"kind":"banana","to":"x"}]}`
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (ModelCoverage{Sent: 6, WithFacts: 5, Empty: 1, EmptyWithCandidates: 1}); rep.ModelCoverage != want {
+		t.Fatalf("model_coverage = %+v, want %+v", rep.ModelCoverage, want)
+	}
+}

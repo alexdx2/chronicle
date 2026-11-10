@@ -578,3 +578,25 @@ func TestBuildSnapshot_AllEmptyAnswersIsPartial(t *testing.T) {
 		t.Fatalf("partial=%v coverage=%+v warnings=%v", res.Partial, res.ModelCoverage, res.QualityWarnings)
 	}
 }
+
+func TestBuildSnapshot_IncrementalAllEmptyWarnsButIsNotPartial(t *testing.T) {
+	files := manyFiles(12)
+	repo, c1 := newCodeRepoT(t, files)
+	first, err := BuildSnapshot(context.Background(), buildIn(repo, c1, t.TempDir(), &countingBackend{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p := range files {
+		writeT(t, repo, p, "export const changed = 1;\n")
+	}
+	c2 := commitAllT(t, repo, "c2")
+	in := buildIn(repo, c2, t.TempDir(), allAnswers(files, emptyAnswer))
+	in.Base = &Base{CodeSha: c1, Files: first.Files}
+	res, err := BuildSnapshot(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Incremental || res.Partial || !containsStr(res.QualityWarnings, "the model returned no facts for any of 12 files") {
+		t.Fatalf("incremental=%v partial=%v warnings=%v coverage=%+v", res.Incremental, res.Partial, res.QualityWarnings, res.ModelCoverage)
+	}
+}
