@@ -691,13 +691,44 @@ func addEdgeEvidenceAt(t *testing.T, s *Store, edgeID, revID int64, line int) {
 	}
 }
 
+// assertReplaysClean flushes s's journal, replays it into a fresh store and
+// fails unless the replayed graph equals the live one.
+func assertReplaysClean(t *testing.T, s *Store, when string) {
+	t.Helper()
+	if _, err := s.FlushJournal(); err != nil {
+		t.Fatal(err)
+	}
+	dst := openJournalTestStore(t)
+	if _, err := dst.ReplayJournal(filepath.Join(s.Dir(), "events")); err != nil {
+		t.Fatalf("%s: the journal does not replay: %v", when, err)
+	}
+	diff, err := DiffGraphStores(s, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diff.Clean() {
+		t.Fatalf("%s: replay differs from live:\n%s", when, diff)
+	}
+}
+
+func activeEdgeCount(t *testing.T, s *Store) (rows, active int) {
+	t.Helper()
+	if err := s.QueryRowScan(`SELECT COUNT(*), COALESCE(SUM(active),0) FROM graph_edges`, &rows, &active); err != nil {
+		t.Fatal(err)
+	}
+	return rows, active
+}
+
 // A node is re-keyed and one of its edges would take a key another edge
-// already goes by (that edge was written for the same two nodes under the key
-// the node is about to get). edge_key is unique: before, the rewrite failed
-// with "UNIQUE constraint failed: graph_edges.edge_key" and took the resolve
-// down. Now the edge that has to move is folded into the one that holds the
-// key: its evidence is restated there, it is retired and stays behind under
-// its old key. Re-keying the node back folds the other way.
+// already goes by. edge_key is unique: the rewrite used to fail with "UNIQUE
+// constraint failed: graph_edges.edge_key" and took the resolve down. The edge
+// that cannot move is folded into the one that holds the key: its evidence is
+// restated there, it is retired and stays behind under its old key. Re-keying
+// the node back folds the other way, onto the row left behind.
+//
+// The seed is honest (every edge names the key its node has when it is
+// written; only the second edge's own key is spelled the other way), so the
+// journal replays, and it must replay to the live graph after each re-key.
 func TestRekeyNodeOntoExistingEdgeFoldsIt(t *testing.T) {
 	const (
 		oldA    = "code:module:dom:a"
@@ -713,26 +744,28 @@ func TestRekeyNodeOntoExistingEdgeFoldsIt(t *testing.T) {
 	// The same relationship, already written under the key a is about to get.
 	twinID, err := s.UpsertEdge(EdgeRow{
 		EdgeKey: newEdge, FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
-		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: newA, ToNodeKey: b,
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: oldA, ToNodeKey: b,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if twinID == edgeID {
+		t.Fatal("seed: the second edge was merged into the first")
+	}
 	addEdgeEvidenceAt(t, s, twinID, revID, 9)
+	assertReplaysClean(t, s, "seed")
 
 	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
 		t.Fatalf("RekeyNode onto an existing edge key: %v", err)
 	}
-	one := func(keeper, retired string) {
+	one := func(keeper, retired, nodeKey string) {
 		t.Helper()
-		var rows, active int
-		s.QueryRowScan(`SELECT COUNT(*), COALESCE(SUM(active),0) FROM graph_edges`, &rows, &active)
-		if rows != 2 || active != 1 {
+		if rows, active := activeEdgeCount(t, s); rows != 2 || active != 1 {
 			t.Fatalf("edges = %d (%d active), want 2 rows, 1 active", rows, active)
 		}
 		k, err := s.GetEdgeByKey(keeper)
-		if err != nil || !k.Active || k.FromNodeID != aID || k.ToNodeID != bID {
-			t.Fatalf("keeper %s = %+v, %v; want active on a -> b", keeper, k, err)
+		if err != nil || !k.Active || k.FromNodeID != aID || k.ToNodeID != bID || k.FromNodeKey != nodeKey {
+			t.Fatalf("keeper %s = %+v, %v; want active on a -> b, from %s", keeper, k, err, nodeKey)
 		}
 		if got := liveEdgeEvidenceLines(t, s, keeper); len(got) != 2 || got[0] != 3 || got[1] != 9 {
 			t.Errorf("live evidence on %s at lines %v, want [3 9]: both edges' evidence ends on one edge", keeper, got)
@@ -745,7 +778,7 @@ func TestRekeyNodeOntoExistingEdgeFoldsIt(t *testing.T) {
 			t.Errorf("retired edge %s still holds live evidence at lines %v", retired, got)
 		}
 	}
-	one(newEdge, oldEdge)
+	one(newEdge, oldEdge, newA)
 	kinds := outboxKinds(t, s)
 	if kinds[EvNodeRekey] != 1 {
 		t.Errorf("node_rekey = %d, want 1", kinds[EvNodeRekey])
@@ -755,18 +788,81 @@ func TestRekeyNodeOntoExistingEdgeFoldsIt(t *testing.T) {
 	if !strings.Contains(reason, `"active":false`) || !strings.Contains(reason, "merged into "+newA) {
 		t.Errorf("the fold is not journaled as a retirement of %s: %s", oldEdge, reason)
 	}
+	assertReplaysClean(t, s, "after the re-key")
 
-	// And back: the edge under the new key now meets the retired row.
+	// And back: the edge under the new key now meets the retired row, which
+	// still names the key the node is returning to.
 	if err := s.RekeyNode(aID, newA, oldA, "", revID); err != nil {
 		t.Fatalf("RekeyNode back: %v", err)
 	}
-	one(oldEdge, newEdge)
+	one(oldEdge, newEdge, oldA)
+	assertReplaysClean(t, s, "after re-keying back")
+
+	// And there again.
+	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+		t.Fatalf("RekeyNode a third time: %v", err)
+	}
+	one(newEdge, oldEdge, newA)
+	assertReplaysClean(t, s, "after the third re-key")
+}
+
+// An active edge with no evidence rows (the local-call INJECTS upsert writes
+// none) meets a retired twin under the node's new key. One of the two stays
+// active: the fold used to switch the twin on only when there was evidence to
+// move, and retired the edge regardless, so the relationship disappeared.
+func TestRekeyNodeFoldKeepsAnEvidenceLessEdgeActive(t *testing.T) {
+	const (
+		oldA    = "code:module:dom:a"
+		newA    = "code:module:dom:src/a"
+		b       = "code:module:dom:b"
+		newEdge = newA + "->" + b + ":IMPORTS"
+	)
+	for _, tc := range []struct {
+		name           string
+		edgeOn, twinOn bool
+		wantActive     int
+	}{
+		{"active edge, retired twin", true, false, 1},
+		{"retired edge, active twin", false, true, 1},
+		{"both active", true, true, 1},
+		{"both retired", false, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openJournalTestStore(t)
+			revID, _ := s.CreateRevision("dom", "", "abc", "manual", "full", "{}")
+			aID, bID, edgeID := seedNodesAndEdge(t, s, revID) // a -> b, active, no evidence
+			if !tc.edgeOn {
+				if err := s.DeactivateEdge(edgeID, "seed"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.UpsertEdge(EdgeRow{
+				EdgeKey: newEdge, FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
+				Active: tc.twinOn, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: oldA, ToNodeKey: b,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			assertReplaysClean(t, s, "seed")
+			if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+				t.Fatalf("RekeyNode: %v", err)
+			}
+			if rows, active := activeEdgeCount(t, s); rows != 2 || active != tc.wantActive {
+				t.Fatalf("edges = %d (%d active), want 2 rows, %d active", rows, active, tc.wantActive)
+			}
+			if tc.wantActive == 1 {
+				if k, err := s.GetEdgeByKey(newEdge); err != nil || !k.Active {
+					t.Errorf("the edge under the node's new key = %+v, %v; want it active", k, err)
+				}
+			}
+			assertReplaysClean(t, s, "after the re-key")
+		})
+	}
 }
 
 // Two edges of the node that come to ONE key under the node's new key (both
-// are a -> b; one was written under another spelling of a). The first in rekey
-// order — active, then by key — keeps the key; the order does not depend on
-// row ids, so a replayed database picks the same one.
+// are a -> b; one goes by another spelling). The first in rekey order —
+// active, then by key — takes the key; the order does not depend on row ids,
+// so a replayed database picks the same one.
 func TestRekeyNodeFoldsItsOwnEdgesThatMeet(t *testing.T) {
 	const (
 		oldA = "code:module:dom:a"
@@ -780,12 +876,13 @@ func TestRekeyNodeFoldsItsOwnEdgesThatMeet(t *testing.T) {
 	const other = "code:module:dom:zz-a->" + b + ":IMPORTS"
 	otherID, err := s.UpsertEdge(EdgeRow{
 		EdgeKey: other, FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
-		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: "code:module:dom:zz-a", ToNodeKey: b,
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: oldA, ToNodeKey: b,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	addEdgeEvidenceAt(t, s, otherID, revID, 9)
+	assertReplaysClean(t, s, "seed")
 
 	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
 		t.Fatalf("RekeyNode: %v", err)
@@ -802,4 +899,122 @@ func TestRekeyNodeFoldsItsOwnEdgesThatMeet(t *testing.T) {
 	if err != nil || r.Active || len(liveEdgeEvidenceLines(t, s, other)) != 0 {
 		t.Errorf("the edge that met it = %+v, %v; want retired under its old key with no live evidence", r, err)
 	}
+	if rows, active := activeEdgeCount(t, s); rows != 2 || active != 1 {
+		t.Errorf("edges = %d (%d active), want 2 rows, 1 active", rows, active)
+	}
+	assertReplaysClean(t, s, "after the re-key")
+}
+
+// A caller that resolved a node by id and still holds the key the node had
+// before a re-key. The ids are authoritative: the stored edge, its journal
+// event and the replayed graph carry the node's current key, and the edge is
+// the one that already states the relationship, not a second row beside it.
+func TestUpsertEdgeCorrectsAStaleNodeKey(t *testing.T) {
+	const (
+		oldA    = "code:module:dom:a"
+		newA    = "code:module:dom:src/a"
+		b       = "code:module:dom:b"
+		c       = "code:module:dom:c"
+		newEdge = newA + "->" + b + ":IMPORTS"
+	)
+	s := openJournalTestStore(t)
+	revID, _ := s.CreateRevision("dom", "", "abc", "manual", "full", "{}")
+	aID, bID, edgeID := seedNodesAndEdge(t, s, revID)
+	cID, err := s.UpsertNode(NodeRow{NodeKey: c, Layer: "code", NodeType: "module", DomainKey: "dom",
+		Name: "c", Status: "active", LastSeenRevisionID: revID, Metadata: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The relationship that exists, restated under the stale spelling.
+	id, err := s.UpsertEdge(EdgeRow{
+		EdgeKey: oldA + "->" + b + ":IMPORTS", FromNodeID: aID, ToNodeID: bID, EdgeType: "IMPORTS", DerivationKind: "hard",
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: oldA, ToNodeKey: b,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != edgeID {
+		t.Errorf("the restated edge is row %d, want the existing row %d", id, edgeID)
+	}
+	// A new relationship, stale on the "to" side.
+	if _, err := s.UpsertEdge(EdgeRow{
+		EdgeKey: c + "->" + oldA + ":IMPORTS", FromNodeID: cID, ToNodeID: aID, EdgeType: "IMPORTS", DerivationKind: "hard",
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: c, ToNodeKey: oldA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]bool{newEdge: true, c + "->" + newA + ":IMPORTS": true}
+	edges, err := s.ListEdges(EdgeFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != len(want) {
+		t.Errorf("%d edges, want %d", len(edges), len(want))
+	}
+	for _, e := range edges {
+		if !want[e.EdgeKey] || e.EdgeKey != e.FromNodeKey+"->"+e.ToNodeKey+":"+e.EdgeType {
+			t.Errorf("stored edge %s (from %s, to %s): want the node's current key throughout", e.EdgeKey, e.FromNodeKey, e.ToNodeKey)
+		}
+	}
+	var stale int
+	s.QueryRowScan(`SELECT COUNT(*) FROM journal_outbox WHERE kind='edge_upsert'
+		AND lamport > (SELECT lamport FROM journal_outbox WHERE kind='node_rekey')
+		AND (subject_key LIKE '%`+oldA+`-%' OR subject_key LIKE '%`+oldA+`:%' OR fields LIKE '%"`+oldA+`"%')`, &stale)
+	if stale != 0 {
+		t.Errorf("%d edge_upsert events written after the re-key still name %s", stale, oldA)
+	}
+	var after int
+	s.QueryRowScan(`SELECT COUNT(*) FROM journal_outbox WHERE kind='edge_upsert'
+		AND lamport > (SELECT lamport FROM journal_outbox WHERE kind='node_rekey') AND fields LIKE '%"`+newA+`"%'`, &after)
+	if after != 2 {
+		t.Errorf("%d edge_upsert events after the re-key name %s, want 2", after, newA)
+	}
+	assertReplaysClean(t, s, "after the stale upserts")
+}
+
+// RepointEdge is given a stale key for the node it moves an edge onto: the row
+// and the edge_rekey event carry the key that node has.
+func TestRepointEdgeCorrectsAStaleNodeKey(t *testing.T) {
+	const (
+		oldA = "code:module:dom:a"
+		newA = "code:module:dom:src/a"
+		b    = "code:module:dom:b"
+		c    = "code:module:dom:c"
+	)
+	s := openJournalTestStore(t)
+	revID, _ := s.CreateRevision("dom", "", "abc", "manual", "full", "{}")
+	aID, bID, _ := seedNodesAndEdge(t, s, revID)
+	cID, err := s.UpsertNode(NodeRow{NodeKey: c, Layer: "code", NodeType: "module", DomainKey: "dom",
+		Name: "c", Status: "active", LastSeenRevisionID: revID, Metadata: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := s.UpsertEdge(EdgeRow{
+		EdgeKey: c + "->" + b + ":CALLS", FromNodeID: cID, ToNodeID: bID, EdgeType: "CALLS", DerivationKind: "hard",
+		Active: true, LastSeenRevisionID: revID, Metadata: "{}", FromNodeKey: c, ToNodeKey: b,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RekeyNode(aID, oldA, newA, "src/a.ts", revID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RepointEdge(cb, EdgeRepoint{NewToNodeID: aID, NewToNodeKey: oldA}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.GetEdgeByKey(c + "->" + newA + ":CALLS")
+	if err != nil || e.ToNodeID != aID || e.ToNodeKey != newA {
+		t.Fatalf("repointed edge = %+v, %v; want it on a under %s", e, err, newA)
+	}
+	var fields string
+	s.QueryRowScan(`SELECT fields FROM journal_outbox WHERE kind='edge_rekey'`, &fields)
+	if strings.Contains(fields, `"`+oldA+`"`) || !strings.Contains(fields, `"to":"`+newA+`"`) {
+		t.Errorf("edge_rekey fields = %s, want the node's current key", fields)
+	}
+	assertReplaysClean(t, s, "after the repoint")
 }

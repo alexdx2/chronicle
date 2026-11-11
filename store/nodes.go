@@ -462,13 +462,17 @@ func (s *Store) DeleteNode(key string) error {
 //
 // An edge whose key under the new node key is already another edge's key (or
 // two edges of the node that come to the same key) states a relationship the
-// graph already holds. It is folded into that edge first (FoldEdgeInto: its
-// live evidence is restated there, it is retired), and the retired row then
-// stays behind under its old key — see rekeyNodeEdges.
+// graph already holds. rekeyNodeEdges leaves such an edge behind under its old
+// key, and it is then folded into the edge that holds the key (FoldEdgeInto:
+// its live evidence is restated there, it is retired).
+//
+// The fold comes AFTER the node_rekey event, in the journal as in the
+// database. Its own events (edge_upsert, evidence_add, edge_status) name the
+// keeper by the node's new key, and when the keeper is a row an earlier fold
+// left behind, that key is one the node only has once the re-key is applied:
+// journaled before it, the edge_upsert named a node that did not exist yet and
+// the journal stopped replaying.
 func (s *Store) RekeyNode(nodeID int64, oldKey, newKey, filePath string, revisionID int64) error {
-	if err := s.foldEdgesMeetingOnRekey(nodeID, newKey); err != nil {
-		return fmt.Errorf("RekeyNode: %w", err)
-	}
 	// layer and node_type come WITH the key, because they are part of it:
 	// a node keyed code:controller:d:src/x whose node_type still says provider
 	// contradicts itself, and every reader that filters by type — impact,
@@ -483,16 +487,42 @@ func (s *Store) RekeyNode(nodeID int64, oldKey, newKey, filePath string, revisio
 		newKey, nullableStr(filePath), revisionID, layer, nodeType, nodeID); err != nil {
 		return fmt.Errorf("RekeyNode node update: %w", err)
 	}
-	if err := s.rekeyNodeEdges(nodeID, newKey); err != nil {
+	left, err := s.rekeyNodeEdges(nodeID, newKey)
+	if err != nil {
 		return fmt.Errorf("RekeyNode: %w", err)
 	}
-	return s.appendEvent(journalEvent{
+	if err := s.appendEvent(journalEvent{
 		DomainKey:  DomainFromNodeKey(oldKey),
 		RevisionID: revisionID,
 		Kind:       EvNodeRekey,
 		Key:        oldKey,
 		Fields:     map[string]any{"new_key": newKey, "file_path": filePath},
-	})
+	}); err != nil {
+		return err
+	}
+	for _, e := range left {
+		_, _, held := rekeyedEdgeKeys(e, nodeID, newKey)
+		if err := s.FoldEdgeInto(e, held); err != nil {
+			return fmt.Errorf("RekeyNode: fold %q into %q: %w", e.EdgeKey, held, err)
+		}
+	}
+	return nil
+}
+
+// currentNodeKey is the node_key the row nodeID carries now. ok is false when
+// there is no such row (or no id to look up).
+func (s *Store) currentNodeKey(nodeID int64) (key string, ok bool, err error) {
+	if nodeID <= 0 {
+		return "", false, nil
+	}
+	err = s.db.QueryRow(`SELECT node_key FROM graph_nodes WHERE node_id = ?`, nodeID).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return key, true, nil
 }
 
 // edgesTouchingNode lists every edge row on nodeID in the order a rekey
@@ -545,93 +575,96 @@ func rekeyedEdgeKeys(e EdgeRow, nodeID int64, newKey string) (from, to, edgeKey 
 	return from, to, from + "->" + to + ":" + e.EdgeType
 }
 
-// foldEdgesMeetingOnRekey runs before nodeID takes newKey. Every edge of the
-// node whose key would then be another edge's key is folded into that edge.
-//
-// Who keeps the key: an edge that already goes by it (it does not move), else
-// the first of the node's edges in rekey order. After this, of the edges that
-// meet on one key at most the keeper is active.
-func (s *Store) foldEdgesMeetingOnRekey(nodeID int64, newKey string) error {
-	edges, err := s.edgesTouchingNode(nodeID)
-	if err != nil {
-		return fmt.Errorf("edges of node: %w", err)
-	}
-	keeper := map[string]string{} // key after the rekey -> current key of the edge that keeps it
-	var movers []EdgeRow
-	for _, e := range edges {
-		if _, _, k := rekeyedEdgeKeys(e, nodeID, newKey); k == e.EdgeKey {
-			keeper[k] = e.EdgeKey
-		} else {
-			movers = append(movers, e)
+// edgeKeysInUse returns which of keys some edge row goes by, in one query per
+// 400 keys.
+func (s *Store) edgeKeysInUse(keys []string) (map[string]bool, error) {
+	used := map[string]bool{}
+	for len(keys) > 0 {
+		n := min(len(keys), 400)
+		args := make([]any, n)
+		for i, k := range keys[:n] {
+			args[i] = k
 		}
-	}
-	mine := make(map[int64]bool, len(edges))
-	for _, e := range edges {
-		mine[e.EdgeID] = true
-	}
-	for _, e := range movers {
-		_, _, k := rekeyedEdgeKeys(e, nodeID, newKey)
-		if _, ok := keeper[k]; !ok {
-			// An edge that is not on this node at all may hold the key.
-			var holder int64
-			err := s.db.QueryRow(`SELECT edge_id FROM graph_edges WHERE edge_key = ?`, k).Scan(&holder)
-			switch {
-			case errors.Is(err, sql.ErrNoRows) || (err == nil && mine[holder]):
-				// Free, or held by an edge of this node that moves off it.
-				keeper[k] = e.EdgeKey
-				continue
-			case err != nil:
-				return fmt.Errorf("edge key check: %w", err)
+		keys = keys[n:]
+		rows, err := s.db.Query(`SELECT edge_key FROM graph_edges WHERE edge_key IN (?`+strings.Repeat(",?", n-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
 			}
-			keeper[k] = k
+			used[k] = true
 		}
-		if err := s.FoldEdgeInto(e, keeper[k]); err != nil {
-			return fmt.Errorf("fold %q into %q: %w", e.EdgeKey, keeper[k], err)
+		if err := rows.Close(); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return used, nil
 }
 
 // rekeyNodeEdges rewrites the denormalized from/to node keys and the derived
-// edge_key on every edge touching nodeID. Shared by RekeyNode and its replay.
+// edge_key on every edge touching nodeID, and returns the edges it had to
+// leave behind. Shared by RekeyNode and its replay.
 //
 // edge_key is unique. An edge whose new key another edge holds is left as it
-// is, under its old key: RekeyNode folded it into that edge and retired it, so
-// it is a retired row naming a node key that no longer exists, which the
-// snapshot export leaves out. Edges are taken in rekey order and an edge that
-// was blocked only by one that has since moved is tried again, so the outcome
-// does not depend on row ids and replay lands on the same rows.
-func (s *Store) rekeyNodeEdges(nodeID int64, newKey string) error {
+// is, under its old key and still naming the key the node had: who takes a
+// contested key is the edge that already goes by it, else the first in rekey
+// order (active, then by key). An edge blocked only by one that has since
+// moved is tried again. None of this depends on row ids, so replay lands on
+// the same rows. RekeyNode then folds each edge left behind into the holder of
+// its key and retires it; replay does the same from the fold's own events and
+// ignores the returned list.
+//
+// What becomes of a retired row left behind: it stays in the database, and the
+// snapshot export (snapshot.FromStore) leaves it out because an inactive edge
+// naming a node key no exported node has is dropped silently there. That holds
+// while the key is unused; if another node later takes the key, or this node
+// returns to it, the row is a retired edge between two existing nodes and is
+// exported as one (active:false) — and a re-key back folds onto it.
+func (s *Store) rekeyNodeEdges(nodeID int64, newKey string) ([]EdgeRow, error) {
 	edges, err := s.edgesTouchingNode(nodeID)
 	if err != nil {
-		return fmt.Errorf("edges of node: %w", err)
+		return nil, fmt.Errorf("edges of node: %w", err)
+	}
+	// Keys in use: by this node's edges (tracked here as they move) and, for
+	// the keys they want, by any edge at all — one lookup for the node.
+	var wanted []string
+	for _, e := range edges {
+		if _, _, k := rekeyedEdgeKeys(e, nodeID, newKey); k != e.EdgeKey {
+			wanted = append(wanted, k)
+		}
+	}
+	held, err := s.edgeKeysInUse(wanted)
+	if err != nil {
+		return nil, fmt.Errorf("edge key check: %w", err)
 	}
 	for len(edges) > 0 {
 		var blocked []EdgeRow
 		for _, e := range edges {
 			from, to, k := rekeyedEdgeKeys(e, nodeID, newKey)
 			if k != e.EdgeKey {
-				var taken int
-				if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges WHERE edge_key = ? AND edge_id != ?`, k, e.EdgeID).Scan(&taken); err != nil {
-					return fmt.Errorf("edge key check: %w", err)
-				}
-				if taken > 0 {
+				if held[k] {
 					blocked = append(blocked, e)
 					continue
 				}
+				delete(held, e.EdgeKey)
+				held[k] = true
 			}
 			if _, err := s.db.Exec(
 				`UPDATE graph_edges SET from_node_key = ?, to_node_key = ?, edge_key = ? WHERE edge_id = ?`,
 				from, to, k, e.EdgeID); err != nil {
-				return fmt.Errorf("edge_key recompute: %w", err)
+				return nil, fmt.Errorf("edge_key recompute: %w", err)
 			}
 		}
 		if len(blocked) == len(edges) {
-			break // nothing moved this round: these stay behind
+			return blocked, nil // nothing moved this round: these stay behind
 		}
 		edges = blocked
 	}
-	return nil
+	return nil, nil
 }
 
 // SetNodeStatus sets a node's status by id and journals the transition as a

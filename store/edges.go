@@ -52,22 +52,32 @@ type EdgeFilter struct {
 // If ValidFromRevisionID == 0, legacy mode: update in place.
 func (s *Store) UpsertEdge(e EdgeRow) (int64, error) {
 	// The journal (and cross-db diffing) identifies edge endpoints by node key,
-	// not row id — ids differ across replays. Callers that resolved nodes by id
-	// may leave the keys empty; backfill them so both the persisted row and the
-	// emitted journal event are replayable.
-	if e.FromNodeKey == "" && e.FromNodeID > 0 {
-		n, err := s.GetNodeByID(e.FromNodeID)
-		if err != nil {
-			return 0, fmt.Errorf("UpsertEdge resolve from_node_key: %w", err)
-		}
-		e.FromNodeKey = n.NodeKey
+	// not row id — ids differ across replays. The ids are what the caller
+	// resolved, so they are authoritative: each key is read from the node's
+	// row. A caller that left a key empty gets it filled in; a caller that
+	// still holds the key a node had before a re-key gets the current one,
+	// because an edge_upsert event naming a key no node has cannot be
+	// replayed, and a row under it is a second edge for a relationship the
+	// graph may already hold. When the edge key was spelled from the stale
+	// keys it follows them, so the write lands on the edge that exists.
+	statedFrom, statedTo := e.FromNodeKey, e.ToNodeKey
+	if k, ok, err := s.currentNodeKey(e.FromNodeID); err != nil {
+		return 0, fmt.Errorf("UpsertEdge resolve from_node_key: %w", err)
+	} else if ok {
+		e.FromNodeKey = k
+	} else if e.FromNodeKey == "" && e.FromNodeID > 0 {
+		return 0, fmt.Errorf("UpsertEdge resolve from_node_key: node %d: %w", e.FromNodeID, ErrNotFound)
 	}
-	if e.ToNodeKey == "" && e.ToNodeID > 0 {
-		n, err := s.GetNodeByID(e.ToNodeID)
-		if err != nil {
-			return 0, fmt.Errorf("UpsertEdge resolve to_node_key: %w", err)
-		}
-		e.ToNodeKey = n.NodeKey
+	if k, ok, err := s.currentNodeKey(e.ToNodeID); err != nil {
+		return 0, fmt.Errorf("UpsertEdge resolve to_node_key: %w", err)
+	} else if ok {
+		e.ToNodeKey = k
+	} else if e.ToNodeKey == "" && e.ToNodeID > 0 {
+		return 0, fmt.Errorf("UpsertEdge resolve to_node_key: node %d: %w", e.ToNodeID, ErrNotFound)
+	}
+	if (e.FromNodeKey != statedFrom || e.ToNodeKey != statedTo) && statedFrom != "" && statedTo != "" &&
+		e.EdgeKey == statedFrom+"->"+statedTo+":"+e.EdgeType {
+		e.EdgeKey = e.FromNodeKey + "->" + e.ToNodeKey + ":" + e.EdgeType
 	}
 	const selQ = `SELECT edge_id, COALESCE(dependency_source,'') FROM graph_edges WHERE edge_key = ? AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0) ORDER BY edge_id DESC LIMIT 1`
 	var existingID int64
@@ -367,21 +377,40 @@ func (s *Store) RepointEdge(edgeID int64, r EdgeRepoint) error {
 		return fmt.Errorf("RepointEdge: %w", err)
 	}
 
+	// Each side ends on a node id: the one the caller names, else the one the
+	// edge has. The key written for it is the key that node's row carries (the
+	// ids are authoritative, as in UpsertEdge) — also for a side the caller
+	// did not touch, when the row still names a key its node has left.
 	fromKey, toKey, edgeType := cur.FromNodeKey, cur.ToNodeKey, cur.EdgeType
 	fields := map[string]any{}
 	sets := []string{"edge_key = ?"}
 	var args []any
+	fromID, toID := cur.FromNodeID, cur.ToNodeID
 	if r.NewFromNodeKey != "" {
-		fromKey = r.NewFromNodeKey
-		sets = append(sets, "from_node_key = ?", "from_node_id = ?")
-		args = append(args, r.NewFromNodeKey, r.NewFromNodeID)
-		fields["from"] = r.NewFromNodeKey
+		fromKey, fromID = r.NewFromNodeKey, r.NewFromNodeID
 	}
 	if r.NewToNodeKey != "" {
-		toKey = r.NewToNodeKey
+		toKey, toID = r.NewToNodeKey, r.NewToNodeID
+	}
+	if k, ok, err := s.currentNodeKey(fromID); err != nil {
+		return fmt.Errorf("RepointEdge from key: %w", err)
+	} else if ok {
+		fromKey = k
+	}
+	if k, ok, err := s.currentNodeKey(toID); err != nil {
+		return fmt.Errorf("RepointEdge to key: %w", err)
+	} else if ok {
+		toKey = k
+	}
+	if r.NewFromNodeKey != "" || fromKey != cur.FromNodeKey {
+		sets = append(sets, "from_node_key = ?", "from_node_id = ?")
+		args = append(args, fromKey, fromID)
+		fields["from"] = fromKey
+	}
+	if r.NewToNodeKey != "" || toKey != cur.ToNodeKey {
 		sets = append(sets, "to_node_key = ?", "to_node_id = ?")
-		args = append(args, r.NewToNodeKey, r.NewToNodeID)
-		fields["to"] = r.NewToNodeKey
+		args = append(args, toKey, toID)
+		fields["to"] = toKey
 	}
 	if r.NewEdgeType != "" {
 		edgeType = r.NewEdgeType
@@ -417,11 +446,14 @@ func (s *Store) RepointEdge(edgeID int64, r EdgeRepoint) error {
 }
 
 // FoldEdgeInto merges dup into the current edge under twinKey, which states the
-// same relationship: dup's live positive evidence is restated on the twin (which
-// is switched on again if it was retired) and dup is deactivated, which
-// invalidates the rows left on it. The evidence of the two edges ends on one
-// edge. Every step is an ordinary journaled write (evidence_add, edge_upsert,
-// edge_status), so replay repeats the fold without knowing it was one.
+// same relationship: dup's live positive evidence is restated on the twin and
+// dup is deactivated, which invalidates the rows left on it. The evidence of
+// the two edges ends on one edge. A retired twin is switched on again when dup
+// is active or has live evidence to hand over, so the relationship stays in
+// the graph when either edge stated it — an active edge needs no evidence row
+// to be one. Every step is an ordinary journaled write (edge_upsert,
+// evidence_add, edge_status), so replay repeats the fold without knowing it
+// was one; the twin must therefore go by the keys its nodes have now.
 func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 	evidence, err := s.ListEvidenceByEdge(dup.EdgeID)
 	if err != nil {
@@ -433,26 +465,29 @@ func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 			live = append(live, ev)
 		}
 	}
-	if len(live) > 0 {
-		twin, err := s.GetEdgeByKey(twinKey)
-		if err != nil {
+	twin, err := s.GetEdgeByKey(twinKey)
+	if errors.Is(err, ErrNotFound) && len(live) == 0 {
+		// The key is held by a closed row only: nothing to hand over to.
+		return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
+	}
+	if err != nil {
+		return err
+	}
+	twinID := twin.EdgeID
+	if !twin.Active && (dup.Active || len(live) > 0) {
+		row := dup
+		row.EdgeID, row.EdgeKey = 0, twinKey
+		row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = twin.FromNodeID, twin.FromNodeKey, twin.ToNodeID, twin.ToNodeKey
+		row.Active, row.ValidFromRevisionID = true, 0
+		if twinID, err = s.UpsertEdge(row); err != nil {
 			return err
 		}
-		if !twin.Active {
-			row := dup
-			row.EdgeID, row.EdgeKey = 0, twinKey
-			row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = twin.FromNodeID, twin.FromNodeKey, twin.ToNodeID, twin.ToNodeKey
-			row.Active, row.ValidFromRevisionID = true, 0
-			if _, err := s.UpsertEdge(row); err != nil {
-				return err
-			}
-		}
-		for _, ev := range live {
-			ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twin.EdgeID
-			ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
-			if _, err := s.AddEvidence(ev); err != nil {
-				return err
-			}
+	}
+	for _, ev := range live {
+		ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twinID
+		ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
+		if _, err := s.AddEvidence(ev); err != nil {
+			return err
 		}
 	}
 	return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)

@@ -203,7 +203,9 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			newKey, nullableStr(str("file_path")), layer, nodeType, nodeID); err != nil {
 			return fmt.Errorf("node_rekey %s: %w", ev.Key, err)
 		}
-		return s.rekeyNodeEdges(nodeID, newKey)
+		// Edges left behind are folded by the events that follow this one.
+		_, err = s.rekeyNodeEdges(nodeID, newKey)
+		return err
 
 	case EvEdgeRekey:
 		// ev.Key is the OLD edge key; from/to/edge_type fields are present only
