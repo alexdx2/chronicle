@@ -300,3 +300,26 @@ func TestArrowLabel_FallsBackWhenLabelUnset(t *testing.T) {
 		t.Errorf("RenderMermaid should compute a fallback label for an edge Label never set:\n%s", RenderMermaid(v))
 	}
 }
+
+// A collapsed card's signal goes through mermaidText like marks do: a quote
+// or angle bracket in it must not break the quoted label.
+func TestRenderMermaid_GroupSignalIsEscaped(t *testing.T) {
+	sig := `confidence 30% · "no" <evidence>`
+	v := &View{
+		Spec:   ViewSpec{Layout: LayoutSpec{Preset: "c2"}},
+		Groups: []VGroup{{Key: "g1", Name: "alone", Kind: "service", Signal: sig}},
+	}
+	got := RenderMermaid(v)
+	if strings.Contains(got, `"no"`) || strings.Contains(got, "<evidence>") {
+		t.Errorf("group signal reaches the label unescaped:\n%s", got)
+	}
+	if !strings.Contains(got, "#quot;no#quot; #lt;evidence#gt;") {
+		t.Errorf("escaped signal missing:\n%s", got)
+	}
+	// framed group: the title carries it after " · ", escaped too
+	v.Nodes = []VNode{{Key: "n1", Name: "n1", Type: "provider", Layer: "code", Group: "g1"}}
+	got = RenderMermaid(v)
+	if strings.Contains(got, `"no"`) || !strings.Contains(got, "#quot;no#quot;") {
+		t.Errorf("framed group signal:\n%s", got)
+	}
+}
