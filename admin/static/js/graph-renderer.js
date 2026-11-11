@@ -221,6 +221,79 @@ export function edgeSignalLine(e, esc) {
   return parts.join(' · ');
 }
 
+// planGroups: which group frames a render draws (groups with >= 2 members,
+// shared infra floating outside). Marks dissolved single-member groups on
+// the nodes (idempotent). Shared by render and buildLayoutSpec so the layout
+// spec a worker gets describes exactly the graph render draws.
+export function planGroups(nodes, groups, groupMeta = {}) {
+  const groupField = groups && groups.field;
+  const groupMap = {};
+  if (groupField) {
+    nodes.forEach(n => {
+      // Infra nodes are shared resources — never inside domain groups
+      // Shared resources always float outside domain groups
+      // …unless the VIEW placed the node in a frame explicitly (_group):
+      // a topic inside its broker frame is the view engine's decision.
+      const sharedTypes = new Set(['broker', 'database', 'cache', 'queue', 'infrastructure', 'external_system', 'topic', 'async_channel']);
+      if (!n._group && (n.layer === 'infra' || sharedTypes.has(n.node_type))) return;
+      const gk = n._group || n[groupField];
+      if (gk) {
+        if (!groupMap[gk]) groupMap[gk] = [];
+        groupMap[gk].push(n);
+      }
+    });
+  }
+  // Groups with 1 node: the node IS the group, no box needed
+  const groupKeys = Object.keys(groupMap).filter(gk => groupMap[gk].length >= 2).sort();
+  const activeGroups = new Set(groupKeys);
+  for (const [gk, members] of Object.entries(groupMap)) {
+    if (!activeGroups.has(gk)) {
+      // The frame is dissolved, the membership is not: the card keeps its
+      // group as a tag ("topic · orders") so it never reads as unaffiliated.
+      members.forEach(n => { n._group = null; n._dissolvedGroup = (groupMeta[gk] && groupMeta[gk].label) || gk; });
+    }
+  }
+  const useCompound = groupKeys.length > 0;
+  return { groupField, groupKeys, useCompound };
+}
+
+// buildLayoutSpec: the plain, serialisable graph spec the dagre layout runs
+// on (layout-worker.js layoutSpec). No functions, no DOM.
+export function buildLayoutSpec(nodes, edges, plan, rankDir) {
+  const { groupField, groupKeys, useCompound } = plan;
+  const keySet = new Set(groupKeys);
+  const spec = {
+    compound: useCompound,
+    graph: {
+      rankdir: rankDir || LAYOUT.rankDir, ranksep: LAYOUT.rankSep,
+      nodesep: LAYOUT.nodeSep, edgesep: LAYOUT.edgeSep,
+      marginx: LAYOUT.marginX, marginy: LAYOUT.marginY,
+    },
+    groups: [], nodes: [], edges: [],
+  };
+  if (useCompound) {
+    for (const gk of groupKeys) {
+      spec.groups.push({
+        id: 'group_' + gk, label: gk,
+        paddingTop: LAYOUT.groupPadding.top, paddingBottom: LAYOUT.groupPadding.bottom,
+        paddingLeft: LAYOUT.groupPadding.left, paddingRight: LAYOUT.groupPadding.right,
+      });
+    }
+  }
+  const ids = new Set();
+  for (const n of nodes) {
+    const sn = { id: n.node_id, width: LAYOUT.nodeWidth, height: LAYOUT.nodeHeight, label: n.name || n.node_id };
+    if (useCompound) {
+      const gk = n[groupField] || n._group;
+      if (gk && keySet.has(gk)) sn.parent = 'group_' + gk;
+    }
+    spec.nodes.push(sn);
+    ids.add(n.node_id);
+  }
+  for (const e of edges) if (ids.has(e.from_node_id) && ids.has(e.to_node_id)) spec.edges.push({ v: e.from_node_id, w: e.to_node_id });
+  return spec;
+}
+
 export class GraphRenderer {
   static get MIN_TITLE_PX() { return MIN_TITLE_PX; }
 
@@ -257,6 +330,9 @@ export class GraphRenderer {
     // 500px floor; the SVG fits its content to the container box.
     compact = false,
     fitMode = 'readable',
+    // layoutResult: a finished layout (layout-worker.js result) for exactly
+    // these nodes/edges — render then runs no dagre of its own.
+    layoutResult = null,
   }) {
     if (!this._container) return;
     // The legend and the fit line are NOT children of this container (they
@@ -276,34 +352,7 @@ export class GraphRenderer {
     const width = Math.max(900, this._container.clientWidth || 900);
     const height = Math.max(600, this._container.clientHeight || 600);
 
-    const groupField = groups && groups.field;
-    const groupMap = {};
-    if (groupField) {
-      nodes.forEach(n => {
-        // Infra nodes are shared resources — never inside domain groups
-        // Shared resources always float outside domain groups
-        // …unless the VIEW placed the node in a frame explicitly (_group):
-        // a topic inside its broker frame is the view engine's decision.
-        const sharedTypes = new Set(['broker', 'database', 'cache', 'queue', 'infrastructure', 'external_system', 'topic', 'async_channel']);
-        if (!n._group && (n.layer === 'infra' || sharedTypes.has(n.node_type))) return;
-        const gk = n._group || n[groupField];
-        if (gk) {
-          if (!groupMap[gk]) groupMap[gk] = [];
-          groupMap[gk].push(n);
-        }
-      });
-    }
-    // Groups with 1 node: the node IS the group, no box needed
-    const groupKeys = Object.keys(groupMap).filter(gk => groupMap[gk].length >= 2).sort();
-    const activeGroups = new Set(groupKeys);
-    for (const [gk, members] of Object.entries(groupMap)) {
-      if (!activeGroups.has(gk)) {
-        // The frame is dissolved, the membership is not: the card keeps its
-        // group as a tag ("topic · orders") so it never reads as unaffiliated.
-        members.forEach(n => { n._group = null; n._dissolvedGroup = (groupMeta[gk] && groupMeta[gk].label) || gk; });
-      }
-    }
-    const useCompound = groupKeys.length > 0;
+    const { groupField, groupKeys, useCompound } = planGroups(nodes, groups, groupMeta);
 
     let simNodes = [], simNodeMap = {}, simEdges = [];
     const dagreEdgePoints = {};
@@ -312,7 +361,17 @@ export class GraphRenderer {
     const useColumns = nodes.some(n => n._column);
     let colLayout = null;
 
-    if (typeof dagre !== 'undefined') {
+    const pre = layoutResult;
+    if (pre) {
+      nodes.forEach(n => {
+        const pos = pre.nodes[n.node_id];
+        if (!pos) return;
+        const sn = { ...n, id: n.node_id, x: pos.x, y: pos.y };
+        simNodes.push(sn);
+        simNodeMap[sn.id] = sn;
+      });
+      Object.assign(dagreEdgePoints, pre.edges);
+    } else if (typeof dagre !== 'undefined') {
       gDag = new dagre.graphlib.Graph({ compound: useCompound });
       gDag.setGraph({
         rankdir: rankDir || LAYOUT.rankDir, ranksep: LAYOUT.rankSep,
@@ -443,10 +502,10 @@ export class GraphRenderer {
       svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
     }
 
-    if (useCompound && gDag) {
+    if (useCompound && (gDag || pre)) {
       const boxGroup = g.append('g').attr('class', 'domain-boxes');
       groupKeys.forEach(gk => {
-        let gNode = gDag.node('group_' + gk);
+        let gNode = pre ? pre.groups['group_' + gk] : gDag.node('group_' + gk);
         if (colLayout) {
           // Column layout never ran dagre on the compound graph: frame rect
           // from the placed members' extents + the ordinary frame padding.

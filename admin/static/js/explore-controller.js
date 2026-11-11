@@ -4,7 +4,8 @@
 // view bar (All·C1·C2·C3·Data·API·Services·Flows), which renders through
 // the server view engine instead of this controller.
 
-import { filterGraph, estimateLayoutCost } from './graph-filter.js';
+import { filterGraph } from './graph-filter.js';
+import { planGroups, buildLayoutSpec } from './graph-renderer.js';
 
 export class ExploreController {
   constructor({ store, renderer, selection, onStateChange }) {
@@ -71,17 +72,14 @@ export class ExploreController {
   // Nodes the current filters would draw (no layout).
   visibleNodeCount() { return this._getViewData().nodes.length; }
 
-  // What dagre would have to lay out for the current filters (no layout).
-  layoutCost() {
-    const { nodes, edges } = this._getViewData();
-    return estimateLayoutCost(nodes, edges);
-  }
-
   // --- Rendering ---
 
-  render() {
-    if (!this._renderer) return;
-
+  // prepare(): everything a render needs, computed once (the filter runs
+  // once per render): the renderer arguments and the plain layout spec a
+  // worker can run. Everything is "Fit all": the whole graph in the box,
+  // the way the old overview was; the readable/part-line pair belongs to
+  // the view bar.
+  prepare() {
     const { nodes: filteredNodes, edges } = this._getViewData();
     const groupField = this._sidebarFilters.groupBy || null;
 
@@ -90,12 +88,13 @@ export class ExploreController {
       ...n,
       _group: (groupField && n.layer !== 'infra') ? (n[groupField] || null) : null,
     }));
+    const groups = groupField ? { field: '_group' } : null;
 
     const self = this;
-    this._renderer.render({
+    const args = {
       nodes,
       edges,
-      groups: groupField ? { field: '_group' } : null,
+      groups,
       layout: 'dagre',
       marks: {},
       callbacks: {
@@ -111,7 +110,19 @@ export class ExploreController {
       },
       edgeCategoryLookup: this._edgeCategoryLookup || {},
       showEdgeLabels: true,
-    });
+      fitMode: 'all',
+    };
+    const spec = buildLayoutSpec(nodes, edges, planGroups(nodes, groups, {}), undefined);
+    return { args, spec, groupField };
+  }
+
+  // render(prepared?, layoutResult?): draws. Without a layoutResult the
+  // renderer lays out on this thread (small graphs, tests).
+  render(prepared, layoutResult) {
+    if (!this._renderer) return;
+    const { args, groupField } = prepared || this.prepare();
+    const { nodes, edges } = args;
+    this._renderer.render(layoutResult ? { ...args, layoutResult } : args);
 
     // Validation hook: machine-readable snapshot of the rendered All-mode set.
     window.__chronicleViewState = {

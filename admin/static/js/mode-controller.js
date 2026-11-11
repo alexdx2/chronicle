@@ -7,18 +7,17 @@ import { GraphStore } from './graph-store.js';
 import { GraphRenderer } from './graph-renderer.js';
 import { SelectionState } from './selection-state.js';
 import { ExploreController } from './explore-controller.js';
+import { runLayout, LAYOUT_TIMEOUT_MS } from './layout-client.js';
 
 export class ModeController {
   // Everything (the unfiltered explore render) lays the whole graph out with
-  // dagre in the browser, synchronously. Two guards, both before any layout:
-  // a hard upper bound on visible nodes, and a limit on the measured cost
-  // driver — nodes plus the dummy nodes dagre adds for every rank an edge
-  // crosses (estimateLayoutCost). Measured: 1229 shallow nodes cost less than
-  // 485 nodes with deep chains, so node count alone admits graphs that block
-  // the page for a minute. At 3000 dagre takes about 3 s in node, 1.5 s in
-  // the browser; 4300 already takes 10 s.
+  // dagre in a Web Worker (layout-worker.js), so the page never blocks, with
+  // a time limit; the layout time depends on crossings, not just size, so no
+  // size estimate is trustworthy (a 200-node/500-edge two-rank graph took
+  // 8 s, a 600/1200 layered one 16 s). The one pre-check left is a hard node
+  // bound for the obviously huge.
   static EVERYTHING_LAYOUT_LIMIT = 1500;
-  static EVERYTHING_LAYOUT_COST_LIMIT = 3000;
+  static EVERYTHING_LAYOUT_TIMEOUT_MS = LAYOUT_TIMEOUT_MS;
 
   constructor({ onStateChange } = {}) {
     this.store = new GraphStore();
@@ -27,6 +26,10 @@ export class ModeController {
     this.explore = null;
     this._onStateChange = onStateChange || (() => {});
     this._edgeCategoryLookup = {};
+    this._layoutJob = null;   // the running worker layout, if any
+    this._layoutSeq = 0;
+    // Seams for tests: how a layout is started, and the timeout.
+    this._runLayout = runLayout;
   }
 
   async init(containerEl) {
@@ -76,28 +79,58 @@ export class ModeController {
     this.render();
   }
 
+  // render(): Everything. Returns a promise that settles when the draw (or
+  // the message) is on the page; the page itself is never blocked meanwhile.
   render() {
-    if (!this.explore) return;
+    if (!this.explore) return Promise.resolve();
+    this._cancelLayout();
+    const seq = ++this._layoutSeq;
     const n = this.explore.visibleNodeCount();
-    let tooLarge = null;
     if (n > ModeController.EVERYTHING_LAYOUT_LIMIT) {
-      tooLarge = n + ' nodes';
-    } else if (this.explore.layoutCost) {
-      const c = this.explore.layoutCost();
-      if (c.cost > ModeController.EVERYTHING_LAYOUT_COST_LIMIT) {
-        tooLarge = c.nodes + ' nodes, ' + c.edges + ' edges (layout size ' + c.cost +
-          ', limit ' + ModeController.EVERYTHING_LAYOUT_COST_LIMIT + ')';
-      }
+      return this._showMessage('<div class="empty-state">Too large to lay out: ' + n +
+        ' nodes. Use System, Services or Components, or filter.</div>');
     }
-    if (tooLarge) {
-      if (this.renderer) this.renderer.destroy();
-      if (this.container) {
-        this.container.innerHTML = '<div class="empty-state">Too large to lay out: ' + tooLarge +
-          '. Use System, Services or Components, or filter.</div>';
-      }
-      return;
+    const prepared = this.explore.prepare();
+    let job;
+    try {
+      job = this._runLayout(prepared.spec, { timeoutMs: ModeController.EVERYTHING_LAYOUT_TIMEOUT_MS });
+    } catch {
+      this.explore.render(prepared);       // no worker support: lay out here
+      return Promise.resolve();
     }
-    this.explore.render();
+    this._layoutJob = job;
+    this._showMessage('<div class="empty-state" data-testid="layout-progress">Laying out ' +
+      prepared.args.nodes.length + ' nodes…</div>');
+    return job.promise.then(
+      (result) => {
+        if (seq !== this._layoutSeq) return;
+        this._layoutJob = null;
+        this.explore.render(prepared, result);
+      },
+      (err) => {
+        if (seq !== this._layoutSeq) return;
+        this._layoutJob = null;
+        const secs = Math.round(ModeController.EVERYTHING_LAYOUT_TIMEOUT_MS / 1000);
+        const why = err && err.timeout
+          ? n + ' nodes took longer than ' + secs + ' s'
+          : n + ' nodes (' + ((err && err.error) || 'layout failed') + ')';
+        this._showMessage('<div class="empty-state">Too large to lay out: ' + why +
+          '. Use System, Services or Components, or filter.</div>');
+      });
+  }
+
+  _cancelLayout() {
+    if (this._layoutJob) { this._layoutJob.cancel(); this._layoutJob = null; }
+  }
+
+  // A message instead of a drawing: the renderer is torn down and the
+  // validation snapshot of the previous draw is dropped, so nothing reports
+  // a graph that is not on the screen.
+  _showMessage(html) {
+    if (this.renderer) this.renderer.destroy();
+    if (this.container) this.container.innerHTML = html;
+    window.__chronicleViewState = null;
+    return Promise.resolve();
   }
 
   exportText() {
