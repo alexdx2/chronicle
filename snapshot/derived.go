@@ -1,5 +1,7 @@
 package snapshot
 
+import "github.com/alexdx2/chronicle-core/store"
+
 // derivedSourceKinds is the closed set of evidence source_kinds a later,
 // deterministic pass over a checkout regenerates from scratch (complexity,
 // git churn/co-change, test-link, near-duplicate detection — see
@@ -8,15 +10,15 @@ package snapshot
 // is recomputed lazily on load (Task 4), so keeping it in the committed
 // snapshot would only be redundant bytes that can also go stale relative to
 // the checkout they were measured against.
-var derivedSourceKinds = map[string]bool{
-	"complexity-ast":     true,
-	"complexity-smells":  true,
-	"complexity-graph":   true,
-	"churn-git":          true,
-	"coupling-git":       true,
-	"test-link":          true,
-	"similarity-minhash": true,
-}
+//
+// The names are the signal pipeline's, kept in one list: store.SignalExtractorIDs.
+var derivedSourceKinds = func() map[string]bool {
+	m := make(map[string]bool, len(store.SignalExtractorIDs))
+	for _, id := range store.SignalExtractorIDs {
+		m[id] = true
+	}
+	return m
+}()
 
 // derivedFlowExtractor is DeriveFlows' extractor id. Flow evidence isn't
 // distinguished by an unusual source_kind — it is distinguished by having

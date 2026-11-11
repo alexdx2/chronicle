@@ -771,6 +771,10 @@ const ConfigValueRule = "config_value"
 // without an active edge goes with them, a boundary node (status external)
 // included. A node that an active edge with
 // evidence still reaches stays, as do entities still asserted by an importer.
+// A signal row (SignalExtractorIDs: complexity, churn, test link, similarity,
+// coupling) describes a node or an edge and is never the evidence that keeps
+// it: a node whose only live rows are signals is retired, and its signal rows
+// go stale with it.
 // Each transition is journaled like MarkStaleEdges and MarkStaleNodes. Returns
 // the number of edges and nodes retired.
 func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revisionID int64) (edges, nodes int64, err error) {
@@ -788,7 +792,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence le WHERE le.%[1]s = %[2]s.%[1]s
 		      AND le.evidence_polarity = 'positive' AND le.evidence_status IN ('valid','revalidated')
 		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`'
-		      AND ` + notRefutedSQL("le") + `)`
+		      AND ` + notSignalSQL("le") + ` AND ` + notRefutedSQL("le") + `)`
 
 	// A call derived from a configuration value is as live as that value: when
 	// the config row went stale and no config row is live, the unchanged code
@@ -916,7 +920,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		done[id] = true
 		var key, status, dom string
 		var evN int
-		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic' AND `+notRefutedSQL("graph_evidence")+`)
+		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic' AND `+notSignalSQL("graph_evidence")+` AND `+notRefutedSQL("graph_evidence")+`)
 			FROM graph_nodes WHERE node_id=?`, id).Scan(&key, &status, &dom, &evN); err != nil {
 			continue
 		}
@@ -928,7 +932,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		}
 		var backed int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges e WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?)
-			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || backed > 0 {
+			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || backed > 0 {
 			continue
 		}
 		derived, err := collect(`SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e

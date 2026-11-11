@@ -534,6 +534,23 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	}
 	active := activeEdges(allEdges)
 
+	// A stale node that no active edge touches is a retired one: its file was
+	// read again and no longer states it, and nothing else refers to it
+	// (store.RetireUnbackedByFiles). There is nothing to await: it is not
+	// drawn, in a service frame by its path or anywhere else.
+	referenced := make(map[int64]bool, len(active)*2)
+	for _, e := range active {
+		referenced[e.FromNodeID], referenced[e.ToNodeID] = true, true
+	}
+	kept := nodes[:0]
+	for _, n := range nodes {
+		if n.Status == "stale" && !referenced[n.NodeID] {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	nodes = kept
+
 	// Provenance digest (one query): evidence counts + best ref per target.
 	nodeSum, edgeSum, err := st.EvidenceSummaries()
 	if err != nil {

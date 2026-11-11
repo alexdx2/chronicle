@@ -288,9 +288,7 @@ func TestSnapshotBuild_TouchKeepsServiceContainsEdge(t *testing.T) {
 // model still reads as code. When the re-read says the file holds no runtime
 // architecture, no active edge names the file's node any more, on both paths.
 //
-// The node itself is not asserted: a signal row with no file (complexity-graph)
-// still counts as its live evidence, so the retire step leaves it active with
-// no edges. That is a separate gap, the same on both paths.
+// The node itself goes too: TestUpdatePaths_FileThatStatesNothingIsRetiredAndNotDrawn.
 func TestUpdatePaths_FileThatStatesNothingLosesItsContainsEdge(t *testing.T) {
 	r := containsRepos()[0]
 	const node = "code:controller:tom-and-jerry:controllers/orders-controller"
