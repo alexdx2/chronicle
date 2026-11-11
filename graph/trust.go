@@ -626,3 +626,12 @@ func AsserterClass(e store.EvidenceRow) string {
 	}
 	return "model"
 }
+
+// IsModelAsserter reports whether the row was written by an agent or a model:
+// an MCP tool call (mcp:*) or an LLM scan pass (chronicle-scan,
+// chronicle-auto). Such a row is an assertion whatever its source_kind says;
+// only a verification can promote it. AsserterClass (the confidence caps) is
+// unchanged and still lets a manual or runtime source_kind lift the cap.
+func IsModelAsserter(e store.EvidenceRow) bool {
+	return strings.HasPrefix(e.ExtractorID, "mcp:") || llmExtractors[e.ExtractorID]
+}

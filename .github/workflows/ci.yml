@@ -20,13 +20,14 @@ jobs:
       - run: CGO_ENABLED=1 go test ./... -count=1 -v
       - name: Diagram smoke
         # The committed tom-and-jerry graph is model-made. These are its
-        # measured unconfirmed shares per preset (2026-11-11, rounded up): the
-        # step fails if the fixture gets WORSE. api and services are fully
-        # unconfirmed today (1.00) and need a rebuilt fixture before their
-        # limits can come down; the default for real projects is 0.20.
+        # measured unconfirmed shares per preset (2026-11-11, rounded up; the gate
+        # counts every covered edge with an end in scope, so services now
+        # measures 11 of 15 = 0.73): the step fails if the fixture gets WORSE.
+        # api is fully unconfirmed today (1.00) and needs a rebuilt fixture
+        # before its limit can come down; the default for real projects is 0.20.
         run: |
           CGO_ENABLED=1 go build -o /tmp/chronicle ./cmd/chronicle
-          CHRONICLE=/tmp/chronicle bash scripts/diagram-smoke.sh --max-unconfirmed c1=0.74,c2=0.74,c3=0.74,api=1.00,services=1.00 fixtures/tom-and-jerry
+          CHRONICLE=/tmp/chronicle bash scripts/diagram-smoke.sh --max-unconfirmed c1=0.74,c2=0.74,c3=0.74,api=1.00,services=0.74 fixtures/tom-and-jerry
 
   build-linux:
     runs-on: ubuntu-latest

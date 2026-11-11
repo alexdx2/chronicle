@@ -498,6 +498,20 @@ func transportMatches(wanted []string, transport string) bool {
 	return false
 }
 
+// topicEnd is the topic node of a pub/sub edge, nil for any other edge.
+func topicEnd(e *store.EdgeRow, nodeByID map[int64]*store.NodeRow) *store.NodeRow {
+	if e.EdgeType != "PUBLISHES_TOPIC" && e.EdgeType != "CONSUMES_TOPIC" {
+		return nil
+	}
+	if tn := nodeByID[e.ToNodeID]; tn != nil && tn.NodeType == "topic" {
+		return tn
+	}
+	if fn := nodeByID[e.FromNodeID]; fn != nil && fn.NodeType == "topic" {
+		return fn
+	}
+	return nil
+}
+
 // edgeTransport derives the transport of an edge: explicit metadata wins,
 // then the edge type implies it (topic edges use topicTransport of the topic
 // node — same fallback chain as the legacy C2 builder).
@@ -520,7 +534,7 @@ func edgeTransport(e *store.EdgeRow, nodeByID map[int64]*store.NodeRow) string {
 		if fn := nodeByID[e.FromNodeID]; fn != nil && fn.NodeType == "topic" {
 			return topicTransport(*fn)
 		}
-		return "broker"
+		return "" // a pub/sub edge with no topic node states no transport
 	case "INJECTS", "USES_MODEL", "REFERENCES_MODEL", "CONTAINS", "EXPOSES_ENDPOINT":
 		return "local"
 	}
@@ -1212,6 +1226,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	if f != nil {
 		edgeKindAllow = expandEdgeKinds(f.EdgeKinds)
 	}
+	unstatedTopics := map[int64]bool{}
 	edgePasses := func(e *store.EdgeRow) bool {
 		if f == nil {
 			return true
@@ -1219,8 +1234,20 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		if edgeKindAllow != nil && !edgeKindAllow[e.EdgeType] {
 			return false
 		}
-		if len(f.Transports) > 0 && !transportMatches(f.Transports, edgeTransport(e, nodeByID)) {
-			return false
+		if len(f.Transports) > 0 {
+			tr := edgeTransport(e, nodeByID)
+			if tr == "" {
+				// A topic that states no transport is kept under any transport
+				// filter (dropping it would be a silent empty view); the view
+				// says so in a note.
+				if tn := topicEnd(e, nodeByID); tn != nil {
+					unstatedTopics[tn.NodeID] = true
+					return true
+				}
+			}
+			if !transportMatches(f.Transports, tr) {
+				return false
+			}
 		}
 		return true
 	}
@@ -2424,6 +2451,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		return nil, fmt.Errorf("fact quality: %w", err)
 	}
 	view.Quality = q
+	if len(unstatedTopics) > 0 {
+		view.Notes = append(view.Notes, fmt.Sprintf("%d topics with no stated transport kept", len(unstatedTopics)))
+	}
 
 	salPol := saliencePolicyFor(st)
 	salLevel := spec.Layout.Preset
@@ -3527,23 +3557,20 @@ func pathPos2bool(pos map[int64]int) map[int64]bool {
 	return out
 }
 
-// proofsOfEdges decides, for every edge that has evidence rows, how it is
-// known. Edges without a row are absent from the map and read as derived.
+// proofsOfEdges decides, for every edge, how it is known (edgeProofOf): from
+// its evidence rows, or from its derivation kind when it has none.
 func proofsOfEdges(st *store.Store, edges []store.EdgeRow, edgeSum map[int64]store.EvidenceSummary) (map[int64]EdgeProof, error) {
-	var ids []int64
+	ids := make([]int64, 0, len(edges))
 	for i := range edges {
-		s := edgeSum[edges[i].EdgeID]
-		if s.Count > 0 || s.Rejected > 0 {
-			ids = append(ids, edges[i].EdgeID)
-		}
+		ids = append(ids, edges[i].EdgeID)
 	}
 	ev, err := st.ListEvidenceByEdgeIDs(ids)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[int64]EdgeProof, len(ids))
-	for _, id := range ids {
-		out[id] = ProofOf(ev[id])
+	for i := range edges {
+		out[edges[i].EdgeID] = edgeProofOf(&edges[i], ev[edges[i].EdgeID])
 	}
 	return out, nil
 }

@@ -282,7 +282,9 @@ func TestFoldedArrow_CoveredTwinFoldsIntoItsCall(t *testing.T) {
 	if call.Confirmed+call.Unconfirmed+call.Derived != call.Parts {
 		t.Errorf("counts %d+%d+%d do not sum to %d", call.Confirmed, call.Unconfirmed, call.Derived, call.Parts)
 	}
-	if call.Confirmed != 1 || call.Derived != 1 || call.Unconfirmed != 0 {
-		t.Errorf("confirmed %d unconfirmed %d derived %d, want 1/0/1 (the structural twin confirms the call it covers)", call.Confirmed, call.Unconfirmed, call.Derived)
+	// The other endpoint call has no row at all and is a hard fact: since the
+	// final fix an evidence-less hard edge is unconfirmed, not derived.
+	if call.Confirmed != 1 || call.Derived != 0 || call.Unconfirmed != 1 {
+		t.Errorf("confirmed %d unconfirmed %d derived %d, want 1/1/0 (the structural twin confirms the call it covers; the row-less call is unconfirmed)", call.Confirmed, call.Unconfirmed, call.Derived)
 	}
 }

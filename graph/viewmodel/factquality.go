@@ -34,11 +34,15 @@ func ProofOf(evidence []store.EvidenceRow) EdgeProof {
 			continue
 		}
 		class := graph.AsserterClass(e)
+		if graph.IsModelAsserter(e) {
+			class = "model" // an agent or scan label is a claim, not a deterministic extractor
+		}
 		verified := e.VerificationStatus == "verified"
 		switch {
 		case !fresh:
-			// Awaiting re-verification: a model's claim still unconfirmed.
-			if class == "model" {
+			// Awaiting re-verification: a stale row proves nothing until it is
+			// seen again, so whoever wrote it, the edge is unconfirmed.
+			if class != "derived" {
 				asserted = true
 			}
 		case class == "structural", verified && e.AssertionKind != "text_contains":
@@ -115,11 +119,36 @@ var qualityEdgeKinds = map[string]bool{
 	"CALLS_SERVICE": true, "CALLS_ENDPOINT": true, "PUBLISHES_TOPIC": true, "CONSUMES_TOPIC": true,
 }
 
-// measureFactQuality counts the relationship edges (kinds above) between in-scope nodes, looking at the graph edges themselves: folding, hiding and
-// the card budget cannot change the count.
+// graphDerivations are the derivation kinds of an edge the graph itself
+// derived (registry derivation_kinds). An edge of any other kind with no
+// evidence row has nothing behind it.
+var graphDerivations = map[string]bool{"inferred": true, "derived": true}
+
+// edgeProofOf is ProofOf for a graph edge. An edge of a covered type with no
+// row of its own is derived only when its derivation kind says the graph
+// derived it; an imported edge with no evidence is an unproven assertion.
+func edgeProofOf(e *store.EdgeRow, evidence []store.EvidenceRow) EdgeProof {
+	p := ProofOf(evidence)
+	if p != ProofDerived || !qualityEdgeKinds[e.EdgeType] || graphDerivations[e.DerivationKind] {
+		return p
+	}
+	for _, r := range evidence {
+		if !store.IsSignalExtractor(r.ExtractorID) {
+			return p // it has rows of its own (e.g. resolve-only): derived stays
+		}
+	}
+	return ProofAsserted
+}
+
+// measureFactQuality counts the relationship edges (kinds above) the view's
+// question may draw: every covered edge with at least one end in scope (the
+// other end may be outside the filter, in another domain, or a topic), looking
+// at the graph edges themselves: folding, hiding and the card budget cannot
+// change the count.
 func measureFactQuality(st *store.Store, edges []store.EdgeRow, nodeByID map[int64]*store.NodeRow, inView map[int64]bool, pass func(*store.EdgeRow) bool) (FactQuality, error) {
 	var q FactQuality
 	var picked []int64
+	byID := map[int64]*store.EdgeRow{}
 
 	for i := range edges {
 		e := &edges[i]
@@ -127,17 +156,18 @@ func measureFactQuality(st *store.Store, edges []store.EdgeRow, nodeByID map[int
 			continue
 		}
 		from, to := nodeByID[e.FromNodeID], nodeByID[e.ToNodeID]
-		if from == nil || to == nil || !inView[from.NodeID] || !inView[to.NodeID] {
+		if from == nil || to == nil || (!inView[from.NodeID] && !inView[to.NodeID]) {
 			continue
 		}
 		picked = append(picked, e.EdgeID)
+		byID[e.EdgeID] = e
 	}
 	ev, err := st.ListEvidenceByEdgeIDs(picked)
 	if err != nil {
 		return q, err
 	}
 	for _, id := range picked {
-		q.Add(ProofOf(ev[id]))
+		q.Add(edgeProofOf(byID[id], ev[id]))
 	}
 	return q, nil
 }
