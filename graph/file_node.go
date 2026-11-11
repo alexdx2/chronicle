@@ -348,8 +348,17 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 			continue
 		}
 		row, err := g.store.NewestScanExtractionAtBlob(domainKey, file, blob)
-		if err != nil || row == nil {
+		if err != nil {
 			continue
+		}
+		if row == nil {
+			// Only votes: the type most of them state.
+			votes, err := g.store.ScanVoteRowsAtBlob(domainKey, file, blob)
+			if err != nil || len(votes) == 0 {
+				continue
+			}
+			out = storedReading{file: file, typ: g.voteMajorityType(domainKey, file, votes)}
+			break
 		}
 		var facts []Fact
 		if row.FromType == "" && row.FactsJSON != "" {
@@ -360,6 +369,48 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 	}
 	g.fileTypes.stored[path] = out
 	return out.file, out.typ
+}
+
+// voteMajorityType is the type most vote rows state for a file; "" when none
+// states one. On a tie the type the file's node has wins if it is among the
+// tied; otherwise the smallest name, so the answer does not depend on order.
+func (g *Graph) voteMajorityType(domainKey, file string, votes []store.ExtractionRow) string {
+	counts := map[string]int{}
+	for _, v := range votes {
+		var facts []Fact
+		if v.FromType == "" && v.FactsJSON != "" {
+			_ = json.Unmarshal([]byte(normalizeFacts(v.FactsJSON)), &facts)
+		}
+		if t := g.fileStatedType(v.FromType, facts); t != "" {
+			counts[t]++
+		}
+	}
+	top := 0
+	for _, c := range counts {
+		if c > top {
+			top = c
+		}
+	}
+	var tied []string
+	for t, c := range counts {
+		if c == top && c > 0 {
+			tied = append(tied, t)
+		}
+	}
+	if len(tied) == 0 {
+		return ""
+	}
+	sort.Strings(tied)
+	if len(tied) > 1 {
+		if n := g.codeNodeOfFile(domainKey, file); n != nil && n.FilePath == file {
+			for _, t := range tied {
+				if t == n.NodeType {
+					return t
+				}
+			}
+		}
+	}
+	return tied[0]
 }
 
 // readingOfFile is step 1: the real file a path names and the type the model's

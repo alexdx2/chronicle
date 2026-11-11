@@ -428,7 +428,9 @@ func (s *Store) ListStandingExtractionsByRole(domainKey, role string) ([]Extract
 
 // NewestScanExtractionAtBlob returns the newest scan-owned reading of a file
 // that was made from the given blob, in any revision and whether or not it has
-// been resolved; nil when there is none. The structural phase's and the
+// been resolved; nil when there is none. A vote row (role llm_vote) is one of
+// several answers for the file and is never returned here; see
+// ScanVoteRowsAtBlob. The structural phase's and the
 // manifest pass's standing rows are another writer's account, a flow row is
 // phase 2's, a failed read states nothing, and a row with no blob is a reading
 // of unknown content: none of them is returned.
@@ -443,7 +445,7 @@ func (s *Store) NewestScanExtractionAtBlob(domainKey, filePath, blobSHA string) 
 	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
 	      FROM scan_extractions
 	      WHERE domain_key = ? AND file_path = ? AND blob_sha = ? AND status <> 'failed'
-	        AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`', 'flow')
+	        AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`', 'flow', 'llm_vote')
 	      ORDER BY extraction_id DESC LIMIT 1`, domainKey, filePath, blobSHA).Scan(
 		&r.ExtractionID, &r.RevisionID, &r.DomainKey,
 		&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
@@ -456,6 +458,50 @@ func (s *Store) NewestScanExtractionAtBlob(domainKey, filePath, blobSHA string) 
 		return nil, fmt.Errorf("NewestScanExtractionAtBlob: %w", err)
 	}
 	return &r, nil
+}
+
+// ScanVoteRowsAtBlob returns the vote rows (role llm_vote, not failed) of the
+// newest vote group stored for a file at the given blob, oldest first; nil when
+// there are none. A caller with no normal reading of the file tallies them.
+func (s *Store) ScanVoteRowsAtBlob(domainKey, filePath, blobSHA string) ([]ExtractionRow, error) {
+	if blobSHA == "" {
+		return nil, nil
+	}
+	var rev int64
+	var group string
+	err := s.db.QueryRow(`SELECT revision_id, COALESCE(vote_group,'') FROM scan_extractions
+	      WHERE domain_key = ? AND file_path = ? AND blob_sha = ? AND status <> 'failed' AND extraction_role = 'llm_vote'
+	      ORDER BY extraction_id DESC LIMIT 1`, domainKey, filePath, blobSHA).Scan(&rev, &group)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ScanVoteRowsAtBlob: %w", err)
+	}
+	rows, err := s.db.Query(`SELECT extraction_id, revision_id, domain_key, file_path, status,
+	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
+	             COALESCE(vote_group,''), COALESCE(vote_index,0),
+	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
+	      FROM scan_extractions
+	      WHERE domain_key = ? AND file_path = ? AND blob_sha = ? AND status <> 'failed' AND extraction_role = 'llm_vote'
+	        AND revision_id = ? AND COALESCE(vote_group,'') = ?
+	      ORDER BY extraction_id`, domainKey, filePath, blobSHA, rev, group)
+	if err != nil {
+		return nil, fmt.Errorf("ScanVoteRowsAtBlob: %w", err)
+	}
+	defer rows.Close()
+	var out []ExtractionRow
+	for rows.Next() {
+		var r ExtractionRow
+		if err := rows.Scan(&r.ExtractionID, &r.RevisionID, &r.DomainKey,
+			&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
+			&r.VoteGroup, &r.VoteIndex,
+			&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.BlobSHA, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // ListUnresolvedExtractions returns extractions with status='extracted' (not yet resolved into graph).

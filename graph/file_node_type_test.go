@@ -122,3 +122,71 @@ func TestFileNodeType(t *testing.T) {
 		}
 	}
 }
+
+// Three votes on one file — controller, controller, provider — and a later scan
+// that re-reads only an importer. The importer's scan finds the file's stored
+// reading at its blob; the newest row is the last vote, "provider", so the node
+// was renamed. A vote is not a reading of its own: the type most votes state
+// stands, and a tie keeps the type the node has.
+func TestFileNodeType_VoteRowsUseTheMajority(t *testing.T) {
+	e := newBlobEnv(t)
+	const orders, billing = "src/orders.controller.ts", "src/billing.service.ts"
+	ordersBlob := e.checkout(t, orders, "export class OrdersController {}\n")
+	billingBlob := e.checkout(t, billing, "import { OrdersController } from './orders.controller';\nexport class BillingService {}\n")
+	billingFacts := `[{"kind":"import","to":"./orders.controller","symbols":["OrdersController"]},{"kind":"injects","to":"OrdersController"}]`
+	ordersFacts := `[{"kind":"http_call","method":"GET","target":"https://stock.example.com/items"}]`
+	rekeys := func() int {
+		var n int
+		if err := e.s.QueryRowScan(`SELECT COUNT(*) FROM journal_outbox WHERE kind = 'node_rekey'`, &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	r1 := e.rev(t)
+	for i, typ := range []string{"controller", "controller", "provider"} {
+		if _, _, err := e.s.SaveExtractionAt(r1, "testapp", orders, ordersBlob, "extracted", typ, ordersFacts, "", "llm_vote", "g", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := e.s.SaveExtractionAt(r1, "testapp", billing, billingBlob, "extracted", "provider", billingFacts, "", "single", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	e.resolve(t, r1)
+	ofFile := func() []string {
+		nodes, err := e.s.ListNodes(store.NodeFilter{Domain: "testapp", Layer: "code", Status: "active"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, n := range nodes {
+			if n.FilePath == orders {
+				out = append(out, n.NodeKey)
+			}
+		}
+		return out
+	}
+	const want = "code:controller:testapp:src/orders-controller"
+	if got := ofFile(); len(got) != 1 || got[0] != want {
+		t.Fatalf("after the file's own scan: nodes of %s = %v, want only %s", orders, got, want)
+	}
+	base := rekeys()
+
+	r2 := e.rev(t)
+	if _, _, err := e.s.SaveExtractionAt(r2, "testapp", billing, billingBlob, "extracted", "provider", billingFacts, "", "single", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	e.resolve(t, r2)
+	if got := ofFile(); len(got) != 1 || got[0] != want {
+		t.Errorf("after the importer's rescan: nodes of %s = %v, want only %s", orders, got, want)
+	}
+	if n := rekeys() - base; n != 0 {
+		t.Errorf("the importer's rescan wrote %d node_rekey events, want 0", n)
+	}
+	res, err := e.g.VerifyJournal()
+	if err != nil {
+		t.Fatalf("journal verify: %v", err)
+	}
+	if res.NoJournal || !res.Diff.Clean() {
+		t.Errorf("replay differs from live (no journal: %v):\n%s", res.NoJournal, res.Diff)
+	}
+}
