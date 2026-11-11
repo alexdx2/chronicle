@@ -1429,3 +1429,30 @@ func TestFullScan_RefusedDomainClearsOnSameCommitWhenTheModelAnswers(t *testing.
 		}
 	}
 }
+
+// A fact the commit's cleaner drops (an unknown kind) is counted on the file's
+// metric, the way the sanitizer's drops are.
+func TestFullScan_CleanerDropsReachTheMetric(t *testing.T) {
+	files := fiveFiles()
+	e := newScanRepoT(t, files, true)
+	ab := allAnswers(files, ctrlAnswer("/a"))
+	ab.answers["src/f1.ts"] = `{"status":"extracted","facts":[{"kind":"banana","to":"x"}]}`
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, ab))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range rep.Metrics {
+		if m.Path == "src/f1.ts" {
+			found = true
+			if m.Dropped != 1 {
+				t.Errorf("dropped_facts of src/f1.ts = %d, want 1", m.Dropped)
+			}
+		} else if m.Dropped != 0 {
+			t.Errorf("%s dropped_facts = %d, want 0", m.Path, m.Dropped)
+		}
+	}
+	if !found {
+		t.Fatal("no metric for src/f1.ts")
+	}
+}

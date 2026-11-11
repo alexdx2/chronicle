@@ -354,6 +354,9 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 					if n, ok := cr.ModelFacts[list[i].Path]; ok {
 						list[i].Facts = n
 					}
+					// Dropped adds what the cleaner removed to what the
+					// sanitizer did.
+					list[i].Dropped += cr.DroppedByFile[list[i].Path]
 					for _, p := range cr.ModelEmpty {
 						if list[i].Path == p {
 							list[i].ModelEmpty = true

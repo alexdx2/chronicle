@@ -187,6 +187,9 @@ type OutboxCommitResult struct {
 	// ModelFacts is, per file, how many of the model's facts survived the
 	// cleaner (counted before the parser's facts are merged in).
 	ModelFacts map[string]int `json:"model_facts,omitempty"`
+	// DroppedByFile is, per file, how many of the model's facts the cleaner
+	// removed (the sum is DroppedFacts).
+	DroppedByFile map[string]int `json:"dropped_by_file,omitempty"`
 	// UnstatedFiles lists the files whose answer in this commit put no new
 	// reading of the file into the store: the row was deduplicated against a
 	// reading already there (which keeps its own status), or only a flow row was
@@ -219,6 +222,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	droppedFacts := 0
 	var modelEmpty []string
 	modelFactCounts := map[string]int{}
+	droppedByFile := map[string]int{}
 	stated := map[string]bool{}   // a non-flow row was written for the file
 	answered := map[string]bool{} // an answer for the file reached the store
 	errors := 0
@@ -264,6 +268,9 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 			ext.ErrorMessage, ext.Error = err.Error(), ""
 		}
 		droppedFacts += dropped
+		if dropped > 0 {
+			droppedByFile[ext.FilePath] += dropped
+		}
 
 		// Phase-2 flow artifacts are saved under role="flow" and skip the
 		// AST merge: prepended AST import facts used to flip the artifact's
@@ -383,6 +390,7 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		Dir:           outboxDir,
 		ErrorMsgs:     errMsgs,
 		DroppedFacts:  droppedFacts,
+		DroppedByFile: droppedByFile,
 		ModelEmpty:    modelEmpty,
 		ModelFacts:    modelFactCounts,
 	}, nil
