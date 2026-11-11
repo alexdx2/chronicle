@@ -1203,7 +1203,7 @@ button,input,select,textarea{font-family:inherit}
             <!-- Why hidden: the engine's summary, one line per (type, reason). -->
             <div data-testid="hidden-summary" x-show="_hiddenSummary.length" style="margin:4px 0 0 18px;font-size:9px;color:var(--text-muted);line-height:1.5">
               <template x-for="h in _hiddenSummary" :key="h.layer + h.type + h.reason">
-                <div><span x-text="h.count + ' ' + h.type"></span> <span style="opacity:.75" x-text="'— ' + hiddenReasonLabel(h.reason)"></span></div>
+                <div><span x-text="h.count + ' ' + h.type"></span> <span style="opacity:.75" x-text="'— ' + hiddenDetail(h)"></span></div>
               </template>
             </div>
           </div>
@@ -1443,8 +1443,8 @@ button,input,select,textarea{font-family:inherit}
           <template x-if="selectedEdge.derivation && selectedEdge.derivation !== 'synthesized' && selectedEdge.derivation !== 'view'">
             <span style="font-size:10px;color:var(--text-muted)">
               <span x-text="selectedEdge.derivation"></span> ·
-              confidence <strong x-text="Math.round((selectedEdge.trust ?? selectedEdge.confidence ?? 1)*100)+'%'"
-                :style="{color: (selectedEdge.trust ?? selectedEdge.confidence ?? 1)>=0.85?'#2d6a30':(selectedEdge.trust ?? selectedEdge.confidence ?? 1)>=0.65?'#b8963e':'#c25757'}"></strong> ·
+              <strong data-testid="edge-trust" x-text="edgeTrustLine().text"
+                :style="{color: edgeTrustLine().kind === 'counts' ? (edgeTrustLine().warn ? '#c25757' : 'inherit') : ({high:'#2d6a30',mid:'#b8963e',low:'#c25757'})[edgeTrustLine().level]}"></strong> ·
               <span x-text="selectedEdge.evidence_count ? selectedEdge.evidence_count + ' evidence' : 'no evidence'"></span>
             </span>
           </template>
@@ -3977,6 +3977,7 @@ function dashboard() {
         from: e._fromName || e.from_node_id, to: e._toName || e.to_node_id,
         kind: e._kind || e.edge_type, label: e._label || '', weight: e.weight || 1,
         derivation: e.derivation || '', confidence: e.confidence, trust: e.trust_score,
+        parts: e._parts || 0, confirmed: e._confirmed || 0, unconfirmed: e._unconfirmed || 0, derived: e._derived || 0,
         evidence_count: e._evidenceCount || 0, keys: e.collapsed_from || [],
       };
       this.edgeEvidence = null;
@@ -3988,6 +3989,11 @@ function dashboard() {
         if (r.ok) this.edgeEvidence = await r.json();
         else this.edgeEvidence = { edges: [], missing: this.selectedEdge.keys };
       } catch (err) { this.edgeEvidence = { edges: [], missing: this.selectedEdge.keys }; }
+    },
+
+    // What the edge panel prints in place of confidence (see ViewAdapter).
+    edgeTrustLine() {
+      return this.selectedEdge ? ViewAdapter.edgeTrustLine(this.selectedEdge) : { kind: 'number', text: '', warn: false, level: 'low' };
     },
 
     edgeShortKey(k) {
@@ -4198,8 +4204,9 @@ function dashboard() {
     },
 
     // Human wording for salience reasons (Decision.Reason tokens).
-    hiddenReasonLabel(reason) {
+    hiddenReasonLabel(reason, type) {
       if (!reason) return 'policy';
+      if (reason === 'noise:identifier' && type === 'external_system') return 'noise external';
       if (reason === 'isolated') return 'nothing touches it in this view';
       if (reason === 'no_policy') return 'type has no render policy';
       if (reason === 'user_override') return 'hidden by you';
@@ -4213,6 +4220,23 @@ function dashboard() {
       if (reason.indexOf('type:') === 0) return 'render policy for ' + reason.slice(5);
       if (reason.indexOf('role:') === 0) return 'role ' + reason.slice(5);
       return reason;
+    },
+
+    // One hidden-summary line's reason, with the names the engine gave (the
+    // text renderer's hiddenReasonText): the budget line lists up to 8
+    // demoted cards, "… +N", and how many carried a signal.
+    hiddenDetail(h) {
+      const names = h.names || [];
+      if (h.reason === 'budget') {
+        let r = 'budget';
+        if (h.signalled > 0) r += ' (' + h.signalled + ' with a signal)';
+        if (!names.length) return r;
+        r += ': ' + names.join(', ');
+        if (h.more > 0) r += ', … +' + h.more;
+        return r;
+      }
+      const label = this.hiddenReasonLabel(h.reason, h.type);
+      return names.length ? label + ': ' + names.join(', ') : label;
     },
 
     // Breadcrumb "grouped by …" label — derived from the ACTIVE spec.

@@ -387,11 +387,12 @@ function adaptView(view, baseLookup) {
       // Provenance of the arrow: weakest component's derivation/confidence/
       // trust, summed evidence. Synthesized arrows (uses_infra, via) say so.
       derivation: e.derivation || 'view',
-      // A folded arrow (parts > 1) carries counts instead of a number, so a
-      // missing confidence there means "see the counts", not zero. On a
-      // single arrow the field is omitted only when it is a real 0.
-      confidence: (e.confidence === undefined || e.confidence === null) ? (e.parts === 1 ? 0 : 1) : e.confidence,
-      trust_score: (e.trust === undefined || e.trust === null) ? (e.parts === 1 ? 0 : 1) : e.trust,
+      // A folded arrow (parts > 1) carries counts instead of a number: its
+      // trust is null (see the counts), never a number. On a single arrow, or
+      // one with no parts (Pro's federated arrows), the field is omitted
+      // (omitempty) only when it is a real 0.
+      confidence: (e.confidence === undefined || e.confidence === null) ? (e.parts > 1 ? null : 0) : e.confidence,
+      trust_score: (e.trust === undefined || e.trust === null) ? (e.parts > 1 ? null : 0) : e.trust,
       _parts: e.parts || 0,
       _confirmed: e.confirmed || 0,
       _unconfirmed: e.unconfirmed || 0,
@@ -427,5 +428,19 @@ function adaptView(view, baseLookup) {
   };
 }
 
-window.ViewAdapter = { b64urlEncode, b64urlDecode, presetSpec, specPath, specFlow, presetTitle, shortName, adaptView, statsLine, pillsLabel };
+/* What the edge panel prints in place of "confidence": a folded arrow
+   (parts > 1) has no trust number, so it prints how its parts are known;
+   warn when most are unconfirmed (same threshold as the dash and the text
+   renderer). A single arrow prints its number. */
+function edgeTrustLine(e) {
+  if (e.parts > 1) {
+    let text = (e.confirmed || 0) + ' confirmed, ' + (e.unconfirmed || 0) + ' unconfirmed';
+    if (e.derived) text += ', ' + e.derived + ' derived';
+    return { kind: 'counts', text, warn: (e.unconfirmed || 0) * 2 > e.parts, level: null };
+  }
+  const n = (e.trust !== undefined && e.trust !== null) ? e.trust : (e.confidence || 0);
+  return { kind: 'number', text: 'confidence ' + Math.round(n * 100) + '%', warn: n < 0.65, level: n >= 0.85 ? 'high' : (n >= 0.65 ? 'mid' : 'low') };
+}
+
+window.ViewAdapter = { edgeTrustLine, b64urlEncode, b64urlDecode, presetSpec, specPath, specFlow, presetTitle, shortName, adaptView, statsLine, pillsLabel };
 })();

@@ -212,7 +212,7 @@ test('adaptView c2: the Unassigned card with services is expandable, on c1 it is
 
 // ── B2: a folded arrow carries counts, not a trust number ──
 
-test('adaptView: a folded arrow keeps its counts and a missing trust is not zero', () => {
+test('adaptView: a folded arrow keeps its counts and has no trust number', () => {
   const view = baseView({
     nodes: [
       { key: 'svc:a', name: 'A', type: 'service', layer: 'service' },
@@ -227,7 +227,7 @@ test('adaptView: a folded arrow keeps its counts and a missing trust is not zero
   assert.equal(folded._parts, 10);
   assert.equal(folded._confirmed, 6);
   assert.equal(folded._unconfirmed, 4);
-  assert.equal(folded.trust_score, 1, 'no trust number on a folded arrow');
+  assert.equal(folded.trust_score, null, 'no trust number on a folded arrow');
   assert.equal(single.trust_score, 0, 'an omitted trust on a single arrow is a real 0');
 });
 
@@ -250,4 +250,46 @@ test('edgeSignalLine: no counts appended when the signal states them', () => {
   const f = { _signal: '', _parts: 10, _confirmed: 6, _unconfirmed: 4, _derived: 0 };
   assert.equal(edgeSignalLine(f, esc), '6 confirmed, 4 unconfirmed');
   assert.equal(edgeSignalLine({ _signal: 'derived', _parts: 4, _confirmed: 0, _unconfirmed: 0, _derived: 4 }, esc), 'derived');
+});
+
+// ── final fix F2: a folded arrow has no trust number; its counts stand in ──
+const { edgeTrustLine } = globalThis.ViewAdapter;
+
+test('adaptView: folded arrow without trust gets null, not 100%; single and parts-0 missing trust read 0', () => {
+  const view = baseView({
+    nodes: [
+      { key: 'svc:a', name: 'A', type: 'service', layer: 'service' },
+      { key: 'svc:b', name: 'B', type: 'service', layer: 'service' },
+    ],
+    edges: [
+      { from: 'svc:a', to: 'svc:b', kind: 'CALLS_SERVICE', weight: 10, parts: 10, confirmed: 0, unconfirmed: 10, derived: 0 },
+      { from: 'svc:b', to: 'svc:a', kind: 'CALLS_SERVICE', weight: 1, parts: 1, confirmed: 0, unconfirmed: 1, derived: 0 },
+      { from: 'svc:a', to: 'svc:a', kind: 'CALLS_SERVICE', weight: 1 }, // federated arrow: parts 0, real trust 0 omitted
+    ],
+  });
+  const [folded, single, federated] = adaptView(view, {}).edges;
+  assert.equal(folded.trust_score, null);
+  assert.equal(folded.confidence, null);
+  assert.equal(single.trust_score, 0);
+  assert.equal(single.confidence, 0);
+  assert.equal(federated.trust_score, 0);
+  assert.equal(federated.confidence, 0);
+});
+
+test('edgeTrustLine: folded arrow prints its counts, warning when most are unconfirmed', () => {
+  const warn = edgeTrustLine({ parts: 10, confirmed: 0, unconfirmed: 10, derived: 0, trust: null, confidence: null });
+  assert.equal(warn.text, '0 confirmed, 10 unconfirmed');
+  assert.equal(warn.warn, true);
+  const ok = edgeTrustLine({ parts: 10, confirmed: 6, unconfirmed: 4, derived: 0, trust: null, confidence: null });
+  assert.equal(ok.text, '6 confirmed, 4 unconfirmed');
+  assert.equal(ok.warn, false);
+  const half = edgeTrustLine({ parts: 4, confirmed: 1, unconfirmed: 2, derived: 1, trust: null, confidence: null });
+  assert.equal(half.text, '1 confirmed, 2 unconfirmed, 1 derived');
+  assert.equal(half.warn, false, '2*2 > 4 is false');
+});
+
+test('edgeTrustLine: a single arrow prints its number, 0 reads 0%', () => {
+  assert.equal(edgeTrustLine({ parts: 1, trust: 0, confidence: 0 }).text, 'confidence 0%');
+  assert.equal(edgeTrustLine({ parts: 1, trust: 0.9, confidence: 0.9 }).text, 'confidence 90%');
+  assert.equal(edgeTrustLine({ parts: 0, trust: 0, confidence: 0 }).text, 'confidence 0%');
 });

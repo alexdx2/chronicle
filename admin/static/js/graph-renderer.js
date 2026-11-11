@@ -102,6 +102,7 @@ export function edgeSignalLine(e, esc) {
     return [e._signal ? esc(e._signal) : '', stated ? '' : counts].filter(Boolean).join(' — ');
   }
   if (!e.derivation || e.derivation === 'view') return '';
+  if (e._parts > 1) return counts; // a folded arrow has no number, only counts
   const parts = [];
   if (e.derivation === 'synthesized') return 'synthesized (no graph edge)';
   if (e.derivation === 'inferred' || e.derivation === 'unknown') parts.push(esc(e.derivation));
