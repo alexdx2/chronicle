@@ -21,6 +21,7 @@ const (
 	reasonDependency = "dependency"
 	reasonDeclared   = "declared"
 	reasonLocalEvent = "local event"
+	reasonNoise      = "noise:identifier"
 )
 
 // PresetBudget is the number of cards (free nodes, framed members and
@@ -115,6 +116,25 @@ func applyLocalChannelRule(view *View, keep map[string]bool) {
 			continue
 		}
 		hideNode(n, reasonLocalEvent)
+		hidden[n.Key] = true
+	}
+	stripEdgesTouching(view, hidden)
+}
+
+// applyNoiseExternalRule hides, on container views (c2/services), an external
+// system the manifest rules classify as noise (a bare identifier, not a
+// system): C1 already folds it away, and the views must not disagree.
+func applyNoiseExternalRule(view *View, keep map[string]bool, ext manifestkind.ExternalOpts) {
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.Type != "external_system" || keep[n.Key] || n.RenderMode == string(salience.RenderHidden) {
+			continue
+		}
+		if manifestkind.ClassifyExternal(n.Name, ext) != manifestkind.ExternalNoise {
+			continue
+		}
+		hideNode(n, reasonNoise)
 		hidden[n.Key] = true
 	}
 	stripEdgesTouching(view, hidden)

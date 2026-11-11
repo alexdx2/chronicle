@@ -62,7 +62,7 @@ level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 21 hi
 - arena.service → BattleEvent: uses — inferred
 - battle.gateway → arena.service: injects
 - battle.queue → arena.service: injects
-- battle.queue → battle-queue: pub (queue)
+- battle.queue → battle-queue: pub
 - jerry.service → prisma.service: injects
 - jerry.service → Mouse: uses — inferred
 - jerry.service → Trap: uses — inferred
@@ -71,8 +71,8 @@ level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 21 hi
 - tom.service → prisma.service: injects
 - tom.service → Cat: uses — inferred
 - tom.service → CatWeapon: uses — inferred
-- battle-queue → battle.queue: sub (queue)
-- battle-results → battle-result.consumer: sub (kafka)
+- battle-queue → battle.queue: sub
+- battle-results → battle-result.consumer: sub
 - CatWeapon → Cat: refs
 - Trap → Mouse: refs
 

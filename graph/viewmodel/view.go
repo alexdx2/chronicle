@@ -2928,6 +2928,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	if spec.Layout.Preset == "c1" || spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
 		applyLocalChannelRule(view, keepKeys)
 	}
+	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
+		applyNoiseExternalRule(view, keepKeys, externalOptsFor(nodeByID, domain))
+	}
 	// Only a grouped view has frames to be missing from: a path, a flow or
 	// a hand-picked selection draws every card free by design.
 	if groupBy != "none" && !pathMode && !flowScoped {
@@ -2967,6 +2970,14 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	for _, e := range view.Edges {
 		touched[e.From] = true
 		touched[e.To] = true
+	}
+
+	// B6: the C1 box counts the services the C2 of this domain draws. The
+	// box's stats exist only now (groupStatsFor, above).
+	if spec.Layout.Preset == "c1" {
+		if err := alignC1ServiceCount(st, view, domain); err != nil {
+			return nil, err
+		}
 	}
 
 	// Empty services (rev3 task 3): on c2/services, a service that owns
@@ -3038,20 +3049,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// the reader asked for — pinned, focus and path nodes — is kept
 	// whatever the budget says. A list view has no cards to budget.
 	if spec.Layout.Preset != "flows" {
-		ext := manifestkind.ExternalOpts{LocalNames: map[string]bool{}}
-		var product *store.NodeRow
-		for _, n := range nodeByID {
-			if n.DomainKey != domain {
-				continue
-			}
-			if n.Layer == "code" {
-				ext.LocalNames[strings.ToLower(n.Name)] = true
-			}
-			if isProductNode(n) && (product == nil || n.NodeKey < product.NodeKey) {
-				product = n
-			}
-		}
-		ext.Vendors, ext.InternalSuffixes = productExternals(product)
+		ext := externalOptsFor(nodeByID, domain)
 		applyBudget(view, spec.Layout.Preset, keepKeys, ext, spec.Layout.Budget)
 	}
 
@@ -3551,4 +3549,74 @@ func finishFoldedArrow(e *VEdge) {
 	if e.Parts > 1 {
 		e.Trust, e.Confidence = 0, 0
 	}
+}
+
+// externalOptsFor builds the classifier options of a domain's external
+// systems: the product's declared externals and the names of the domain's own
+// code (an external named like a local component is noise).
+func externalOptsFor(nodeByID map[int64]*store.NodeRow, domain string) manifestkind.ExternalOpts {
+	ext := manifestkind.ExternalOpts{LocalNames: map[string]bool{}}
+	var product *store.NodeRow
+	for _, n := range nodeByID {
+		if n.DomainKey != domain {
+			continue
+		}
+		if n.Layer == "code" {
+			ext.LocalNames[strings.ToLower(n.Name)] = true
+		}
+		if isProductNode(n) && (product == nil || n.NodeKey < product.NodeKey) {
+			product = n
+		}
+	}
+	ext.Vendors, ext.InternalSuffixes = productExternals(product)
+	return ext
+}
+
+// alignC1ServiceCount makes the system box count the services the C2 of the
+// same domain draws. C2's post-rules (empty, unowned, ...) hide services the
+// raw member count still holds ("6 services" over 5 cards), so the C2 is
+// built and its drawn service groups are the truth; the box loses every
+// service of its own that C2 does not draw. A service already carved out of
+// the box (pinned, its own group on this view) was never in the count.
+func alignC1ServiceCount(st *store.Store, view *View, domain string) error {
+	var box *VGroup
+	carved := map[string]bool{}
+	for i := range view.Groups {
+		if view.Groups[i].Key == domain {
+			box = &view.Groups[i]
+		} else if view.Groups[i].Kind == "service" {
+			carved[view.Groups[i].Key] = true
+		}
+	}
+	if box == nil || box.Stats["services"] == 0 {
+		return nil
+	}
+	c2, err := BuildPreset(st, "c2", domain, "")
+	if err != nil {
+		return err
+	}
+	drawn := map[string]bool{}
+	for _, g := range c2.Groups {
+		if g.Kind == "service" {
+			drawn[g.Key] = true
+		}
+	}
+	nodes, err := st.ListNodes(store.NodeFilter{Domain: domain, Layer: "service", NodeType: "service"})
+	if err != nil {
+		return err
+	}
+	retired, err := st.RetiredNodeIDs(domain)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		if (n.Status != "active" && n.Status != "stale") || retired[n.NodeID] || carved[n.NodeKey] || drawn[n.NodeKey] {
+			continue
+		}
+		box.Stats["services"]--
+	}
+	if box.Stats["services"] <= 0 {
+		delete(box.Stats, "services")
+	}
+	return nil
 }

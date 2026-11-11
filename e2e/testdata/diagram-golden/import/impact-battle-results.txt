@@ -15,8 +15,8 @@ level: impact · domain: tomandjerry · 2 groups · 5 nodes · 4 arrows · 0 hid
 ## Arrows
 - ArenaController → ArenaService: injects
 - ArenaService → BattleResultProducer: injects
-- BattleResultConsumer → battle-results: sub (kafka)
-- BattleResultProducer → battle-results: pub (kafka)
+- BattleResultConsumer → battle-results: sub
+- BattleResultProducer → battle-results: pub
 
 ---- mermaid ----
 flowchart BT

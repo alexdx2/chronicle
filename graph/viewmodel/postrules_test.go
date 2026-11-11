@@ -665,3 +665,31 @@ func TestBudget_ClassOrderAroundPlainCards(t *testing.T) {
 		}
 	}
 }
+
+func TestC2_NoiseExternalHidden(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:controller:d:a/src/c", "code", "controller", "c", "a/src/c.ts")
+	f.node("service:external_system:d:NotifyClient", "service", "external_system", "NotifyClient", "")
+	f.node("service:external_system:d:api.stripe.com", "service", "external_system", "api.stripe.com", "")
+	f.edge("service:service:d:a", "service:external_system:d:NotifyClient", "CALLS_SERVICE")
+	f.edge("service:service:d:a", "service:external_system:d:api.stripe.com", "CALLS_SERVICE")
+	for _, preset := range []string{"c2", "services"} {
+		v, err := BuildPreset(f.st, preset, "d", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := nodeNamed(v, "NotifyClient")
+		if n == nil || (n.RenderMode != "hidden" || n.SalienceReason != "noise:identifier") {
+			t.Errorf("%s: noise external must be hidden as noise:identifier: %+v", preset, n)
+		}
+		if s := nodeNamed(v, "api.stripe.com"); s != nil && s.RenderMode == "hidden" {
+			t.Errorf("%s: a real vendor must stay drawn: %+v", preset, s)
+		}
+		for _, e := range v.Edges {
+			if strings.Contains(e.To, "NotifyClient") || strings.Contains(e.From, "NotifyClient") {
+				t.Errorf("%s: arrow into hidden noise: %+v", preset, e)
+			}
+		}
+	}
+}

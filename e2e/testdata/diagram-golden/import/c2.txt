@@ -13,8 +13,8 @@ level: c2 · domain: tomandjerry · 4 groups · 1 nodes · 6 arrows · 9 hidden
 - battle-results [topic]
 
 ## Arrows
-- battle-results → spectators-api: sub (kafka)
-- arena-api → battle-results: pub (kafka)
+- battle-results → spectators-api: sub
+- arena-api → battle-results: pub
 - arena-api → jerry-api: HTTP ×2 — 0 confirmed, 2 unconfirmed
 - arena-api → tom-api: HTTP
 - spectators-api → jerry-api: HTTP

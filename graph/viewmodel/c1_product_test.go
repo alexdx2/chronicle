@@ -225,3 +225,35 @@ func TestC1_ClassArrowLabelHasNoWeightSuffix(t *testing.T) {
 		t.Errorf("mermaid suffix:\n%s", mm)
 	}
 }
+
+func TestC1_ServiceCountMatchesC2(t *testing.T) {
+	f := newPRFixture(t)
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	for i := 0; i < 6; i++ {
+		f.node(fmt.Sprintf("service:service:d:s%d", i), "service", "service", fmt.Sprintf("s%d", i), fmt.Sprintf("s%d/package.json", i))
+	}
+	// s0..s4 own a component; s5 owns nothing and talks to nobody.
+	for i := 0; i < 5; i++ {
+		f.node(fmt.Sprintf("code:controller:d:s%d/src/c", i), "code", "controller", fmt.Sprintf("c%d", i), fmt.Sprintf("s%d/src/c.ts", i))
+	}
+	c2, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards := 0
+	for _, g := range c2.Groups {
+		if g.Kind == "service" {
+			cards++
+		}
+	}
+	if cards != 5 {
+		t.Fatalf("c2 draws %d service cards, want 5", cards)
+	}
+	c1, err := BuildPreset(f.st, "c1", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := c1Group(c1, "d"); g == nil || g.Stats["services"] != cards {
+		t.Fatalf("c1 box services: %+v want %d", g, cards)
+	}
+}

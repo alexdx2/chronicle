@@ -345,21 +345,13 @@ func topicChannelClasses(edges []store.EdgeRow, nodeByID map[int64]*store.NodeRo
 	return out
 }
 
-// topicTransport returns the transport string for a topic node.
-// Falls back to: metadata.transport → "queue" if name contains "queue" → "kafka".
+// topicTransport returns the transport a topic node STATES in its metadata,
+// and "" otherwise: no transport is guessed from the name or defaulted. A
+// label that names a transport nobody stated (the old "kafka" default) is
+// an invented fact.
 func topicTransport(n store.NodeRow) string {
-	if n.Metadata != "" && n.Metadata != "{}" {
-		var meta map[string]any
-		if json.Unmarshal([]byte(n.Metadata), &meta) == nil {
-			if t, ok := meta["transport"].(string); ok && t != "" {
-				return t
-			}
-		}
-	}
-	if strings.Contains(strings.ToLower(n.Name), "queue") {
-		return "queue"
-	}
-	return "kafka"
+	t, _ := declaredTransport(n)
+	return t
 }
 
 // ---------- sort helpers ----------

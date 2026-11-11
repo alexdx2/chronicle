@@ -1,7 +1,7 @@
 # C1 — tom-and-jerry
 level: c1 · domain: tom-and-jerry · 3 groups · 1 nodes · 3 arrows · 0 hidden
 
-## tom-and-jerry-arena (product) — 5 services · 13 endpoints
+## tom-and-jerry-arena (product) — 4 services · 13 endpoints
 
 ## Player (actor)
 
@@ -18,7 +18,7 @@ level: c1 · domain: tom-and-jerry · 3 groups · 1 nodes · 3 arrows · 0 hidde
 ---- mermaid ----
 flowchart TB
 %% C1 — tom-and-jerry
-tom_and_jerry_arena["tom-and-jerry-arena<br/>5 services · 13 endpoints"]
+tom_and_jerry_arena["tom-and-jerry-arena<br/>4 services · 13 endpoints"]
 player["Player"]
 spectator["Spectator"]
 kafka{{"kafka"}}

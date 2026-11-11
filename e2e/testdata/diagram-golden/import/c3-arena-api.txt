@@ -25,7 +25,7 @@ level: c3 · domain: tomandjerry · 2 groups · 11 nodes · 9 arrows · 0 hidden
 - ArenaService → PrismaService (arena): injects
 - ArenaService → TomClient: injects
 - ArenaService → BattleEvent: uses
-- BattleResultProducer → battle-results: pub (kafka)
+- BattleResultProducer → battle-results: pub
 - JerryClient → jerry-api: HTTP ×2 — 0 confirmed, 2 unconfirmed
 - TomClient → tom-api: HTTP
 

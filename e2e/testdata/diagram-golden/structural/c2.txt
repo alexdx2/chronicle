@@ -13,7 +13,7 @@ level: c2 · domain: tom-and-jerry · 5 groups · 1 nodes · 1 arrows · 28 hidd
 ## tom-api (service) — 3 endpoints · 5 components · 2 models
 
 ## Arrows
-- battle-results → spectators-api: sub (kafka)
+- battle-results → spectators-api: sub
 
 ## Hidden
 - 13 package — dependency

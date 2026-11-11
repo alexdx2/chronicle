@@ -8,7 +8,7 @@ level: impact · domain: tom-and-jerry · 1 groups · 2 nodes · 1 arrows · 0 h
 - battle-results [topic]
 
 ## Arrows
-- battle-result.consumer → battle-results: sub (kafka)
+- battle-result.consumer → battle-results: sub
 
 ---- mermaid ----
 flowchart BT

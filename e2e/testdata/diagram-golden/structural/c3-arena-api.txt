@@ -28,8 +28,8 @@ level: c3 · domain: tom-and-jerry · 2 groups · 11 nodes · 11 arrows · 0 hid
 - arena.service → BattleEvent: uses — inferred
 - battle.gateway → arena.service: injects
 - battle.queue → arena.service: injects
-- battle.queue → battle-queue: pub (queue)
-- battle-queue → battle.queue: sub (queue)
+- battle.queue → battle-queue: pub
+- battle-queue → battle.queue: sub
 
 ## Boundary
 - in: battle-queue (async)
