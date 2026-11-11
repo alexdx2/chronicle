@@ -230,3 +230,24 @@ test('adaptView: a folded arrow keeps its counts and a missing trust is not zero
   assert.equal(folded.trust_score, 1, 'no trust number on a folded arrow');
   assert.equal(single.trust_score, 0, 'an omitted trust on a single arrow is a real 0');
 });
+
+// ── fix round 1: a folded arrow is judged by its parts' proofs alone ──
+
+const { edgeDashOf, edgeSignalLine } = await import('../static/js/graph-renderer.js');
+
+test('edgeDashOf: 195 structural parts with one inferred are not dashed; mostly unconfirmed and all derived are', () => {
+  const base = { derivation: 'inferred', confidence: 0.9, _evidenceCount: 3 };
+  assert.equal(edgeDashOf({ ...base, _parts: 195, _confirmed: 195, _unconfirmed: 0, _derived: 0 }), null);
+  assert.equal(edgeDashOf({ ...base, _parts: 10, _confirmed: 3, _unconfirmed: 7, _derived: 0 }), '6,3');
+  assert.equal(edgeDashOf({ ...base, _parts: 4, _confirmed: 0, _unconfirmed: 0, _derived: 4 }), '6,3');
+  assert.equal(edgeDashOf({ derivation: 'inferred', _parts: 1, _evidenceCount: 1 }), '6,3', 'single arrows unchanged');
+});
+
+test('edgeSignalLine: no counts appended when the signal states them', () => {
+  const esc = x => x;
+  const e = { _signal: '7 of 10 unconfirmed', _parts: 10, _confirmed: 3, _unconfirmed: 7, _derived: 0 };
+  assert.equal(edgeSignalLine(e, esc), '7 of 10 unconfirmed');
+  const f = { _signal: '', _parts: 10, _confirmed: 6, _unconfirmed: 4, _derived: 0 };
+  assert.equal(edgeSignalLine(f, esc), '6 confirmed, 4 unconfirmed');
+  assert.equal(edgeSignalLine({ _signal: 'derived', _parts: 4, _confirmed: 0, _unconfirmed: 0, _derived: 4 }, esc), 'derived');
+});

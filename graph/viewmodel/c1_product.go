@@ -262,7 +262,7 @@ func applyC1Product(view *View, in c1Input) {
 			ca.kinds[kind] = map[int64]bool{}
 		}
 		ve.Weight++
-		addEdgeProvenance(ve, e, in.EdgeSum[e.EdgeID], in.EdgeProof[e.EdgeID])
+		addEdgeProvenance(ve, e, in.EdgeSum[e.EdgeID], in.EdgeProof[e.EdgeID], partKey{})
 		ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		ca.kinds[kind][to.NodeID] = true
 	}

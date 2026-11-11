@@ -141,7 +141,7 @@ func foldParts(proofs ...EdgeProof) VEdge {
 	ve := VEdge{From: "a", To: "b", Kind: "CALLS_SERVICE", Transport: "http"}
 	for _, p := range proofs {
 		ve.Weight++
-		addEdgeProvenance(&ve, &store.EdgeRow{Confidence: 0.65, TrustScore: 0.65, DerivationKind: "hard"}, store.EvidenceSummary{Count: 1}, p)
+		addEdgeProvenance(&ve, &store.EdgeRow{Confidence: 0.65, TrustScore: 0.65, DerivationKind: "hard"}, store.EvidenceSummary{Count: 1}, p, partKey{})
 	}
 	finishFoldedArrow(&ve)
 	ve.Signal = edgeProvenanceText(&ve)
@@ -217,5 +217,72 @@ func TestSingleArrow_HasParts1(t *testing.T) {
 		if !strings.Contains(string(b), k) {
 			t.Errorf("json lacks %s: %s", k, b)
 		}
+	}
+}
+
+// foldWithDerivation is foldParts whose weakest part is inferred.
+func foldWithDerivation(proofs []EdgeProof, deriv string) VEdge {
+	ve := VEdge{From: "a", To: "b", Kind: "CALLS_SERVICE", Transport: "http"}
+	for i, p := range proofs {
+		ve.Weight++
+		d := "hard"
+		if i == 0 {
+			d = deriv
+		}
+		addEdgeProvenance(&ve, &store.EdgeRow{Confidence: 0.9, TrustScore: 0.9, DerivationKind: d}, store.EvidenceSummary{Count: 1}, p, partKey{})
+	}
+	finishFoldedArrow(&ve)
+	ve.Signal = edgeProvenanceText(&ve)
+	return ve
+}
+
+func TestFoldedArrow_WeakestDerivationNeverSignals(t *testing.T) {
+	ve := foldWithDerivation(append(repeatProof(ProofStructural, 194), ProofStructural), "inferred")
+	if ve.Signal != "" || arrowWeak(&ve) {
+		t.Errorf("195 structural parts, one inferred: signal %q weak %v", ve.Signal, arrowWeak(&ve))
+	}
+}
+
+func TestFoldedArrow_AllDerivedIsSignalledAndDashed(t *testing.T) {
+	ve := foldParts(repeatProof(ProofDerived, 4)...)
+	if ve.Signal != "derived" || !arrowWeak(&ve) {
+		t.Errorf("signal %q weak %v", ve.Signal, arrowWeak(&ve))
+	}
+}
+
+// A covered CALLS_SERVICE twin is not a part of its own: two endpoint calls
+// plus their twin are two parts, and the structural twin confirms the part
+// it covers.
+func TestFoldedArrow_CoveredTwinFoldsIntoItsCall(t *testing.T) {
+	st, aCompKey, aSvcKey, bSvcKey, bEp1Key, _, _, _ := synthForeignStore(t)
+	ev := func(edgeKey, extractor string) {
+		e, err := st.GetEdgeByKey(edgeKey)
+		if err != nil || e == nil {
+			t.Fatalf("edge %s: %v", edgeKey, err)
+		}
+		if _, err := st.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: e.EdgeID, SourceKind: "file", FilePath: "a-svc/src/a-comp.ts", LineStart: 1,
+			ExtractorID: extractor, ExtractorVersion: "1", Confidence: 0.65, EvidenceStatus: "valid", EvidencePolarity: "positive",
+			VerificationStatus: "unverified", Metadata: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev(aCompKey+"->"+bSvcKey+":CALLS_SERVICE", "chronicle-ast")   // structural twin
+	ev(aCompKey+"->"+bEp1Key+":CALLS_ENDPOINT", "chronicle-scan") // asserted call
+	v, err := BuildPreset(st, "c2", "A", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := findEdge(v, aSvcKey, bSvcKey, "CALLS_SERVICE")
+	if call == nil {
+		t.Fatalf("no arrow; edges=%+v", v.Edges)
+	}
+	if call.Parts != call.Weight || call.Weight != 2 {
+		t.Errorf("parts %d weight %d, want 2 and 2", call.Parts, call.Weight)
+	}
+	if call.Confirmed+call.Unconfirmed+call.Derived != call.Parts {
+		t.Errorf("counts %d+%d+%d do not sum to %d", call.Confirmed, call.Unconfirmed, call.Derived, call.Parts)
+	}
+	if call.Confirmed != 1 || call.Derived != 1 || call.Unconfirmed != 0 {
+		t.Errorf("confirmed %d unconfirmed %d derived %d, want 1/0/1 (the structural twin confirms the call it covers)", call.Confirmed, call.Unconfirmed, call.Derived)
 	}
 }

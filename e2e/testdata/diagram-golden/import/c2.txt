@@ -15,8 +15,8 @@ level: c2 · domain: tomandjerry · 4 groups · 1 nodes · 6 arrows · 9 hidden
 ## Arrows
 - battle-results → spectators-api: sub (kafka)
 - arena-api → battle-results: pub (kafka)
-- arena-api → jerry-api: HTTP ×2 — 0 confirmed, 3 unconfirmed
-- arena-api → tom-api: HTTP — 0 confirmed, 2 unconfirmed
+- arena-api → jerry-api: HTTP ×2 — 0 confirmed, 2 unconfirmed
+- arena-api → tom-api: HTTP
 - spectators-api → jerry-api: HTTP
 - spectators-api → tom-api: HTTP
 
@@ -34,8 +34,8 @@ tom_api["tom-api<br/>3 endpoints · 3 components · 2 models"]
 battle_results(["battle-results"])
 battle_results -.->|"sub"| spectators_api
 arena_api -.->|"pub"| battle_results
-arena_api -.->|"HTTP ×2 — 0 confirmed, 3 unconfirmed"| jerry_api
-arena_api -.->|"HTTP — 0 confirmed, 2 unconfirmed"| tom_api
+arena_api -.->|"HTTP ×2 — 0 confirmed, 2 unconfirmed"| jerry_api
+arena_api -.->|"HTTP"| tom_api
 spectators_api -.->|"HTTP"| jerry_api
 spectators_api -.->|"HTTP"| tom_api
 %% hidden: 5 model (filter:layers), 4 enum (filter:layers)

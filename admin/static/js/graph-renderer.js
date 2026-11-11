@@ -74,6 +74,19 @@ function nodeSignalLine(d, esc) {
   if (!parts.length) return '';
   return '<div class="nht-type nht-signal">' + parts.join(' · ') + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
 }
+// Stroke dash of an arrow. A folded arrow (parts > 1) is judged by its parts'
+// proofs alone: dashed when most are unconfirmed or all are derived, never by
+// the weakest part's derivation. Same rule as render.go arrowWeak.
+export function edgeDashOf(e) {
+  if (e._parts > 1) {
+    return (e._unconfirmed * 2 > e._parts || e._derived === e._parts) ? '6,3' : null;
+  }
+  if (e.derivation === 'synthesized') return '2,3';
+  if (e.derivation === 'inferred' || e.derivation === 'unknown') return '6,3';
+  if (e.derivation !== 'view' && e._evidenceCount === 0) return '6,3';
+  if (typeof e.confidence === 'number' && e.confidence < 0.7) return '6,3';
+  return null;
+}
 // A folded arrow that has an unconfirmed part says how its parts are known:
 // "6 confirmed, 4 unconfirmed". Same words as the text and mermaid renderers.
 function edgeCountsLine(e) {
@@ -81,9 +94,13 @@ function edgeCountsLine(e) {
   return e._confirmed + ' confirmed, ' + e._unconfirmed + ' unconfirmed' +
     (e._derived ? ', ' + e._derived + ' derived' : '');
 }
-function edgeSignalLine(e, esc) {
+export function edgeSignalLine(e, esc) {
   const counts = edgeCountsLine(e);
-  if (typeof e._signal === 'string') return [e._signal ? esc(e._signal) : '', counts].filter(Boolean).join(' — ');
+  if (typeof e._signal === 'string') {
+    // "7 of 10 unconfirmed" already states the counts.
+    const stated = /^\d+ of \d+ unconfirmed/.test(e._signal);
+    return [e._signal ? esc(e._signal) : '', stated ? '' : counts].filter(Boolean).join(' — ');
+  }
   if (!e.derivation || e.derivation === 'view') return '';
   const parts = [];
   if (e.derivation === 'synthesized') return 'synthesized (no graph edge)';
@@ -395,18 +412,9 @@ export class GraphRenderer {
       }
       return `M${e.source.x},${e.source.y}L${e.target.x},${e.target.y}`;
     };
-    // Provenance on the stroke: an arrow the graph only inferred, or that
-    // no evidence row backs, is dashed; a synthesized arrow (uses_infra,
-    // "via") is dotted. Solid = hard, evidence-backed.
-    const edgeDash = e => {
-      if (e.derivation === 'synthesized') return '2,3';
-      if (e.derivation === 'inferred' || e.derivation === 'unknown') return '6,3';
-      if (e.derivation !== 'view' && e._evidenceCount === 0) return '6,3';
-      // Folded: dashed when more than half of the parts are unconfirmed.
-      if (e._parts > 1) return e._unconfirmed * 2 > e._parts ? '6,3' : null;
-      if (typeof e.confidence === 'number' && e.confidence < 0.7) return '6,3';
-      return null;
-    };
+    // Provenance on the stroke (edgeDashOf): inferred, unbacked or mostly
+    // unconfirmed arrows are dashed, a synthesized arrow is dotted.
+    const edgeDash = edgeDashOf;
 
     // Wide invisible hit area so an arrow is clickable/hoverable like a card.
     edgeG.append('path')

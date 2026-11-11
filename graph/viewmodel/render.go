@@ -49,14 +49,14 @@ func hiddenReasonText(h HiddenEntry) string {
 // synthesized, backed by no evidence, or below the confidence bar — the
 // same rule the dashboard uses to dash a stroke.
 func arrowWeak(e *VEdge) bool {
+	if e.Parts > 1 {
+		return mostlyUnconfirmed(e) || e.Derived == e.Parts
+	}
 	switch e.Derivation {
 	case "inferred", "unknown", "synthesized":
 		return true
 	case "":
 		return false
-	}
-	if e.Parts > 1 {
-		return mostlyUnconfirmed(e) || e.EvidenceCount == 0
 	}
 	if e.EvidenceCount == 0 {
 		return true
@@ -576,6 +576,17 @@ func nodeProvenanceText(n *VNode) string {
 // other facts — that is its evidence); "confidence N%" below evidenceBar;
 // "no evidence" only for a hard arrow with no row and nothing rejected.
 func edgeProvenanceText(e *VEdge) string {
+	if e.Parts > 1 {
+		// Only the parts' proofs speak for a folded arrow, never the weakest
+		// part's derivation or evidence count.
+		switch {
+		case mostlyUnconfirmed(e):
+			return fmt.Sprintf("%d of %d unconfirmed", e.Unconfirmed, e.Parts)
+		case e.Derived == e.Parts:
+			return "derived"
+		}
+		return ""
+	}
 	if e.Derivation == "synthesized" {
 		return "synthesized"
 	}

@@ -220,6 +220,95 @@ type VEdge struct {
 	EvidenceRejected int       `json:"evidence_rejected,omitempty"`
 	Signal           string    `json:"signal,omitempty"`
 	Marks            []MarkRef `json:"marks,omitempty"`
+
+	// parts is one record per call the arrow folds (see addPart); Parts and
+	// the three counts are recounted from it.
+	parts []partRec
+}
+
+// partRec is one call behind an arrow. A covered CALLS_SERVICE twin shares
+// the record of the CALLS_ENDPOINT call it covers (same key); twinOnly marks
+// a record so far made only of a twin.
+type partRec struct {
+	key      [2]int64
+	keyed    bool
+	twinOnly bool
+	proof    EdgeProof
+}
+
+// partKey identifies the call an edge belongs to: (caller node, callee
+// service) for a CALLS_ENDPOINT call and for the CALLS_SERVICE twin that
+// covers it.
+type partKey struct {
+	key     [2]int64
+	keyed   bool
+	covered bool // a covered CALLS_SERVICE twin
+}
+
+// proofRank orders proofs from strongest to weakest.
+func proofRank(p EdgeProof) int {
+	switch p {
+	case ProofStructural:
+		return 0
+	case ProofTokenMatch:
+		return 1
+	case ProofRejected:
+		return 2
+	case ProofAsserted:
+		return 3
+	}
+	return 4
+}
+
+func strongerProof(a, b EdgeProof) EdgeProof {
+	if proofRank(b) < proofRank(a) {
+		return b
+	}
+	return a
+}
+
+// addPart adds one call, or folds a twin into the call it covers (and the
+// call into a twin that arrived first): one part per call, with the stronger
+// of the two proofs.
+func (ve *VEdge) addPart(r partRec, covered bool) {
+	if r.keyed {
+		for i := range ve.parts {
+			p := &ve.parts[i]
+			if !p.keyed || p.key != r.key || !(covered || p.twinOnly) {
+				continue
+			}
+			p.proof = strongerProof(p.proof, r.proof)
+			if !covered {
+				p.twinOnly = false
+			}
+			ve.recount()
+			return
+		}
+		r.twinOnly = covered
+	}
+	ve.parts = append(ve.parts, r)
+	ve.recount()
+}
+
+// absorb folds another arrow's parts into this one.
+func (ve *VEdge) absorb(o *VEdge) {
+	for _, r := range o.parts {
+		ve.addPart(r, r.twinOnly)
+	}
+}
+
+func (ve *VEdge) recount() {
+	ve.Parts, ve.Confirmed, ve.Unconfirmed, ve.Derived = len(ve.parts), 0, 0, 0
+	for _, p := range ve.parts {
+		switch p.proof {
+		case ProofStructural:
+			ve.Confirmed++
+		case ProofTokenMatch, ProofAsserted, ProofRejected:
+			ve.Unconfirmed++
+		default:
+			ve.Derived++
+		}
+	}
 }
 
 // derivationRank orders derivation kinds from strongest to weakest.
@@ -237,19 +326,11 @@ func derivationRank(d string) int {
 
 // addEdgeProvenance folds one component edge into an arrow: weakest
 // confidence/trust/derivation, summed evidence. Call after Weight++.
-func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, sum store.EvidenceSummary, proof EdgeProof) {
-	ve.Parts++
-	switch proof {
-	case ProofStructural:
-		ve.Confirmed++
-	case ProofTokenMatch, ProofAsserted, ProofRejected:
-		ve.Unconfirmed++
-	default:
-		ve.Derived++
-	}
+func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, sum store.EvidenceSummary, proof EdgeProof, pk partKey) {
+	ve.addPart(partRec{key: pk.key, keyed: pk.keyed, proof: proof}, pk.covered)
 	evidence := sum.Count
 	ve.EvidenceRejected += sum.Rejected
-	if ve.Parts <= 1 || ve.Derivation == "" {
+	if ve.Derivation == "" {
 		ve.Confidence, ve.Trust, ve.Derivation = e.Confidence, e.TrustScore, e.DerivationKind
 		if ve.Derivation == "" {
 			ve.Derivation = "unknown"
@@ -1559,6 +1640,26 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		return e.EdgeType == "CALLS_SERVICE" && twinnedCall[[2]int64{e.FromNodeID, e.ToNodeID}]
 	}
 
+	// addProv folds one component edge into an arrow, one part per call: a
+	// covered CALLS_SERVICE twin joins the part of the CALLS_ENDPOINT call it
+	// covers instead of being a part of its own.
+	addProv := func(ve *VEdge, e *store.EdgeRow) {
+		pk := partKey{}
+		switch {
+		case callsServiceCovered(e):
+			pk = partKey{key: [2]int64{e.FromNodeID, e.ToNodeID}, keyed: true, covered: true}
+		case e.EdgeType == "CALLS_ENDPOINT":
+			if svc := owned[e.ToNodeID]; svc != nil {
+				pk = partKey{key: [2]int64{e.FromNodeID, svc.NodeID}, keyed: true}
+			} else if fn, ok := foreignByID[e.ToNodeID]; ok {
+				if svcID, ok := foreignTwinService(e.FromNodeID, fn.DomainKey); ok {
+					pk = partKey{key: [2]int64{e.FromNodeID, svcID}, keyed: true}
+				}
+			}
+		}
+		addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID], pk)
+	}
+
 	// isPrivateTopic (rev3 task 3, tightened by task 8a; shared by the
 	// boundary pass below — fix F2 — and the c2 node-hiding pass further
 	// down, which used to compute this inline just for itself): a topic
@@ -1782,7 +1883,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		if !callsServiceCovered(e) {
 			ve.Weight++
 		}
-		addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+		addProv(ve, e)
 		ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 	}
 
@@ -1905,7 +2006,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+			addProv(ve, e)
 			// Component edge keys ride along in every view (not only
 			// collapsed ones): an arrow is inspectable — "why does this
 			// exist" resolves to graph edges and their evidence.
@@ -2051,7 +2152,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			ve.Weight++
 		}
 		if e != nil {
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+			addProv(ve, e)
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		} else if ve.Derivation == "" {
 			ve.Derivation = "synthesized"
@@ -2225,7 +2326,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+			addProv(ve, e)
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2421,10 +2522,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 							target.Trust = ve.Trust
 						}
 						target.EvidenceCount += ve.EvidenceCount
-						target.Parts += ve.Parts
-						target.Confirmed += ve.Confirmed
-						target.Unconfirmed += ve.Unconfirmed
-						target.Derived += ve.Derived
+						target.absorb(ve)
 						continue
 					}
 				}
@@ -2531,7 +2629,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				a.callsVE.Weight++
 			}
-			addEdgeProvenance(a.callsVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+			addProv(a.callsVE, e)
 			a.callsVE.CollapsedFrom = append(a.callsVE.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2564,7 +2662,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.pubVE == nil {
 					a.pubVE = &VEdge{From: domain, To: fn.DomainKey, Kind: "PUBLISHES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.pubVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+				addProv(a.pubVE, e)
 				a.pubVE.CollapsedFrom = append(a.pubVE.CollapsedFrom, e.EdgeKey)
 				a.pubTopics[fn.NodeKey] = fn.Name
 			case "CONSUMES_TOPIC":
@@ -2575,7 +2673,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.subVE == nil {
 					a.subVE = &VEdge{From: fn.DomainKey, To: domain, Kind: "CONSUMES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.subVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
+				addProv(a.subVE, e)
 				a.subVE.CollapsedFrom = append(a.subVE.CollapsedFrom, e.EdgeKey)
 				a.subTopics[fn.NodeKey] = fn.Name
 			}
