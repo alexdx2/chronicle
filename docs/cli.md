@@ -118,8 +118,10 @@ level: c1 · domain: tom-and-jerry · 2 groups · 1 nodes · 2 arrows · 1 hidde
 
 `--domain` defaults to the domain with most active nodes. `scripts/diagram-smoke.sh
 <project-dir>...` runs the summary for c1/c2/c3/api/services on each project and exits
-1 when a view exceeds its readability budget or lights a provenance signal on more than
-20% of its cards.
+1 when a view exceeds its readability budget (cards, or arrows past twice the budget) or
+when more than 20% of the graph edges it covers are unconfirmed (`--max-unconfirmed R` sets
+the share). The count is taken before folding and the budget; the summary carries it as
+`quality`. `signals` and `arrow_signals` are display facts and gate nothing.
 
 ## Graph Queries
 

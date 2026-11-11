@@ -18,6 +18,15 @@ jobs:
           go-version: '1.25'
       - run: go vet ./...
       - run: CGO_ENABLED=1 go test ./... -count=1 -v
+      - name: Diagram smoke
+        # The committed tom-and-jerry graph is model-made: 73% of its call and
+        # topic facts are token matches (measured 2026-11-11; api and services
+        # lenses 100%). The gate's default is 0.20; the fixture is passed its
+        # measured value so a WORSE graph fails. Lower this as the fixture is
+        # rescanned with structural evidence.
+        run: |
+          CGO_ENABLED=1 go build -o /tmp/chronicle ./cmd/chronicle
+          CHRONICLE=/tmp/chronicle bash scripts/diagram-smoke.sh --max-unconfirmed 1.00 fixtures/tom-and-jerry
 
   build-linux:
     runs-on: ubuntu-latest

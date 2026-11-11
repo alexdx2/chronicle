@@ -56,30 +56,7 @@ func newViewCmd() *cobra.Command {
 					outputError(err)
 				}
 			case "summary":
-				drawn, free := 0, 0
-				for _, n := range v.Nodes {
-					if n.RenderMode != "hidden" {
-						drawn++
-						if n.Group == "" {
-							free++
-						}
-					}
-				}
-				hidden := 0
-				for _, h := range v.Hidden {
-					hidden += h.Count
-				}
-				signals := 0
-				for _, n := range v.Nodes {
-					if n.RenderMode != "hidden" && n.Signal != "" {
-						signals++
-					}
-				}
-				outputJSON(map[string]any{
-					"preset": preset, "domain": domain, "target": target,
-					"frames": len(v.Groups), "cards": drawn, "free": free, "arrows": len(v.Edges),
-					"hidden": hidden, "signals": signals, "notes": v.Notes, "budget": viewmodel.PresetBudget(preset),
-				})
+				outputJSON(viewSummary(v, preset, domain, target))
 			default:
 				outputError(fmt.Errorf("unknown format %q (want text|mermaid|json|summary)", format))
 			}
@@ -113,4 +90,46 @@ func largestDomainOf(st *store.Store) string {
 		}
 	}
 	return best
+}
+
+// viewSummary is the machine-readable digest the diagram gate reads. quality
+// is counted on the graph edges before folding and budget; arrows and
+// arrow_signals count only arrows drawn between two non-hidden endpoints, and
+// signals/arrow_signals are display facts that gate nothing.
+func viewSummary(v *viewmodel.View, preset, domain, target string) map[string]any {
+	drawn, free, signals := 0, 0, 0
+	hiddenKey := map[string]bool{}
+	for _, n := range v.Nodes {
+		if n.RenderMode == "hidden" {
+			hiddenKey[n.Key] = true
+			continue
+		}
+		drawn++
+		if n.Group == "" {
+			free++
+		}
+		if n.Signal != "" {
+			signals++
+		}
+	}
+	hidden := 0
+	for _, h := range v.Hidden {
+		hidden += h.Count
+	}
+	arrows, arrowSignals := 0, 0
+	for _, e := range v.Edges {
+		if hiddenKey[e.From] || hiddenKey[e.To] {
+			continue
+		}
+		arrows++
+		if e.Signal != "" {
+			arrowSignals++
+		}
+	}
+	return map[string]any{
+		"preset": preset, "domain": domain, "target": target,
+		"frames": len(v.Groups), "cards": drawn, "free": free, "arrows": arrows,
+		"hidden": hidden, "signals": signals, "arrow_signals": arrowSignals,
+		"quality": v.Quality, "notes": v.Notes, "budget": viewmodel.PresetBudget(preset),
+	}
 }

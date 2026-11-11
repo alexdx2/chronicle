@@ -611,3 +611,18 @@ func isPositiveLive(e store.EvidenceRow) bool {
 	}
 	return !store.VerificationRefutes(e.VerificationStatus)
 }
+
+// AsserterClass names who asserted an evidence row, before any verification
+// promotion: "structural" (a deterministic extractor, the operator, runtime
+// data), "derived" (system resolution or a synthetic row) or "model" (an LLM
+// or an unknown asserter). It reads the same tables as ConfidenceCap, so no
+// second list of extractors exists.
+func AsserterClass(e store.EvidenceRow) string {
+	switch t := unpromotedTier(e); {
+	case t >= tierStructural:
+		return "structural"
+	case t == tierDerived:
+		return "derived"
+	}
+	return "model"
+}

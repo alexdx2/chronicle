@@ -65,6 +65,11 @@ type View struct {
 	Table *VTable `json:"table,omitempty"`
 	// Unplaced lists marked keys the graph has but this view does not draw.
 	Unplaced []string `json:"unplaced,omitempty"`
+	// Quality counts the graph edges the view's question covers by how they
+	// are known, taken BEFORE folding, hiding and the card budget: what the
+	// diagram gate reads, so that dropping a doubtful fact cannot make a
+	// diagram look clean.
+	Quality FactQuality `json:"quality"`
 }
 
 // VTable is the tabular answer of a list view. Rows are sorted; Keys holds
@@ -1032,6 +1037,13 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			delete(inView, id)
 			filteredIDs[id] = "filter:" + filterReason(f, n)
 		}
+	}
+	// The scope of the fact-quality count: what the layer/type filters leave,
+	// before endpoints are absorbed into their exposer and before any hide
+	// rule, fold or budget.
+	qualityScope := make(map[int64]bool, len(inView))
+	for id := range inView {
+		qualityScope[id] = true
 	}
 
 	// Pinned keys (palette drops onto an existing view) join the view
@@ -2263,6 +2275,14 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		}
 		return sum
 	}
+
+	// Fact quality is measured on the graph edges, before the arrows are
+	// folded and before any hide rule or the budget runs.
+	q, err := measureFactQuality(st, domEdges, nodeByID, qualityScope, edgePasses)
+	if err != nil {
+		return nil, fmt.Errorf("fact quality: %w", err)
+	}
+	view.Quality = q
 
 	salPol := saliencePolicyFor(st)
 	salLevel := spec.Layout.Preset
