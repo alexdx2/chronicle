@@ -128,20 +128,15 @@ func TestOneNodePerFile_ImporterRescanAddsNoTwin(t *testing.T) {
 				if len(got) != 1 || got[0].NodeKey != first[0].NodeKey || got[0].FilePath != ordersFile {
 					t.Errorf("after the importer's rescan: nodes of %s = %v, want only %s", ordersFile, nodeKeys(got), first[0].NodeKey)
 				}
-				// Nothing is added. The one edge that may go is the DEPENDS_ON
-				// the structural pass of the first scan wrote while the node
-				// was still what the structural default made it (an import of
-				// a controller): the type of an import edge follows the types
-				// of its ends, and the importer's structural re-read states it
-				// as what it now is, the INJECTS that is already there.
-				ng, nl := setDiff(before.nodes, after.nodes)
-				eg, el := setDiff(before.edges, after.edges)
-				staleImport := "code:provider:" + tjDomain + ":src/billing-service->" + first[0].NodeKey + ":DEPENDS_ON"
-				if len(el) == 1 && el[0] == staleImport {
-					el = nil
-				}
-				if len(ng)+len(nl)+len(eg)+len(el) != 0 {
-					t.Errorf("the importer's rescan changed the graph: nodes +%v -%v, edges +%v -%v", ng, nl, eg, el)
+				// Nothing changes. The import edge the structural pass of the
+				// first scan wrote while the node was still keyed as the class
+				// name suggested (an import of a controller: DEPENDS_ON) moved
+				// with the node when the model's reading made it a provider:
+				// the type of an import edge follows the types of its ends, so
+				// the importer's structural re-read restates what is there.
+				mustChange(t, before, after, nil, nil, nil, nil)
+				if k := "code:provider:" + tjDomain + ":src/billing-service->" + first[0].NodeKey + ":DEPENDS_ON"; first[0].NodeType == "provider" && before.edges[k] {
+					t.Errorf("base scan: %s is active: an import of a provider by a provider is INJECTS", k)
 				}
 				if !after.edges["code:provider:"+tjDomain+":src/billing-service->"+first[0].NodeKey+":INJECTS"] {
 					t.Errorf("after the importer's rescan the importer no longer injects %s", first[0].NodeKey)

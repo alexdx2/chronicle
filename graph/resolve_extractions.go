@@ -3125,6 +3125,7 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 			}
 			g.noteEvidenceErr(g.store.RekeyNode(existing.NodeID, existing.NodeKey, nodeKey, filePath, revisionID))
 			g.detResetNameIndex()
+			g.retypeImportEdges(existing.NodeID, revisionID)
 			// The moved node needs its existence re-asserted under the new key
 			// in THIS run, like any other node the file still declares: the row
 			// that justified it was written for the old key and this run does
@@ -3153,6 +3154,7 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 			// deterministic name index cached about it now points at a key
 			// that no longer exists.
 			g.detResetNameIndex()
+			g.retypeImportEdges(existing.NodeID, revisionID)
 			return existing.NodeID
 		}
 	}
@@ -4737,6 +4739,98 @@ func inferImportEdgeType(fromKey, toKey string) string {
 		return "INJECTS"
 	}
 	return "DEPENDS_ON"
+}
+
+// retypeImportEdges restates the import edges of a node whose type has just
+// changed. The type of an import edge is derived from the types of its ends
+// (inferImportEdgeType), by whichever pass read the importing file at the
+// time: the structural pass writes `billing -> orders : DEPENDS_ON` while
+// orders is keyed as a controller, and the same import is INJECTS once a
+// reading makes orders a provider. The row that backs the edge
+// (assertion_kind import_specifier, anchored at the importing file) is only
+// stated again when the importer is read again — under the new type, so the
+// old edge was withdrawn by a rescan of a file whose imports had not changed.
+//
+// The edge moves with the node instead: each live import row is stated on the
+// edge the two types now give, and an edge left with nothing but its import
+// rows is deactivated. An edge something else also states (a constructor
+// injection, a model's own fact) keeps its type and its rows.
+func (g *Graph) retypeImportEdges(nodeID, revisionID int64) {
+	on := true
+	var edges []store.EdgeRow
+	for _, f := range []store.EdgeFilter{{FromNodeID: nodeID, Active: &on}, {ToNodeID: nodeID, Active: &on}} {
+		es, err := g.store.ListEdges(f)
+		if err != nil {
+			g.noteEvidenceErr(err)
+			return
+		}
+		edges = append(edges, es...)
+	}
+	for _, e := range edges {
+		switch e.EdgeType {
+		case "CONTAINS", "INJECTS", "DEPENDS_ON":
+		default:
+			continue
+		}
+		want := inferImportEdgeType(e.FromNodeKey, e.ToNodeKey)
+		if want == e.EdgeType || e.FromNodeID == e.ToNodeID {
+			continue
+		}
+		rows, err := g.store.ListEvidenceByEdge(e.EdgeID)
+		if err != nil {
+			g.noteEvidenceErr(err)
+			continue
+		}
+		var imports []store.EvidenceRow
+		others := 0
+		for _, r := range rows {
+			if r.EvidenceStatus != "valid" && r.EvidenceStatus != "revalidated" {
+				continue
+			}
+			switch {
+			case r.AssertionKind == "import_specifier":
+				imports = append(imports, r)
+			case !store.IsSignalExtractor(r.ExtractorID):
+				others++
+			}
+		}
+		if len(imports) == 0 {
+			continue
+		}
+		newKey := e.FromNodeKey + "->" + e.ToNodeKey + ":" + want
+		if cur, err := g.store.GetEdgeByKey(newKey); err != nil || !cur.Active {
+			if _, err := g.store.UpsertEdge(store.EdgeRow{
+				EdgeKey: newKey, FromNodeID: e.FromNodeID, ToNodeID: e.ToNodeID,
+				FromNodeKey: e.FromNodeKey, ToNodeKey: e.ToNodeKey,
+				EdgeType: want, DerivationKind: "hard", Active: true,
+				LastSeenRevisionID: revisionID, Confidence: 0.9, Freshness: 1.0, TrustScore: 0.9,
+				Metadata: "{}",
+			}); err != nil {
+				g.noteEvidenceErr(err)
+				continue
+			}
+		}
+		for _, r := range imports {
+			id, err := g.AddEdgeEvidence(newKey, validate.EvidenceInput{
+				TargetKind: "edge", SourceKind: r.SourceKind, RepoName: r.RepoName, FilePath: r.FilePath,
+				ExtractorID: r.ExtractorID, ExtractorVersion: r.ExtractorVersion, ASTRule: r.ASTRule,
+				Confidence: r.Confidence, RevisionID: revisionID, Metadata: r.Metadata,
+				Assertion: r.Assertion, AssertionKind: r.AssertionKind, AssertionVersion: r.AssertionVersion,
+			})
+			if err != nil {
+				g.noteEvidenceErr(err)
+				continue
+			}
+			// A structural run that already read the importing file keeps
+			// the row it stated; it is this one now.
+			if g.det != nil && id > 0 && r.FilePath != "" {
+				g.det.evidenceByFile[r.FilePath] = append(g.det.evidenceByFile[r.FilePath], id)
+			}
+		}
+		if others == 0 {
+			g.noteEvidenceErr(g.store.DeactivateEdge(e.EdgeID, "import restated as "+want+": an end changed type"))
+		}
+	}
 }
 
 func extractNodeType(nodeKey string) string {
