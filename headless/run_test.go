@@ -918,9 +918,12 @@ func TestRun_TimeLimitExtendsOnHalving(t *testing.T) {
 	e := newRunEnv(t)
 	write(t, e.root, "src/half.ts", strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 90)) // ~6 KB, no window: 1 part
 	commitAll(t, e.root, "half")
-	hb := &halvingBackend{d: 45 * time.Millisecond}
+	// 3 calls x 150 ms = 450 ms+ is over 1 x limit (a sleep never runs short, so
+	// that side needs no margin) and 350 ms short of 2 x limit, the room a
+	// loaded machine gets for its overshoot.
+	hb := &halvingBackend{d: 150 * time.Millisecond}
 	in := e.input(hb, "src/half.ts")
-	in.FileTimeout = 100 * time.Millisecond // 3 calls x 45 ms > 1 x limit, < 2 x limit
+	in.FileTimeout = 400 * time.Millisecond
 	res, err := Run(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)
