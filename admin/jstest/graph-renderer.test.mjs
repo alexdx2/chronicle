@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 globalThis.window = globalThis;
 const GR = await import('../static/js/graph-renderer.js');
 const { charBudget, GraphRenderer, fitTransform, viewShare, partialViewText, nodeHasDoubt, edgeDashOf,
-  DASH_CASES, DASH_LEGEND_TEXT, readFitMode, writeFitMode } = GR;
+  DASH_CASES, DASH_LEGEND_TEXT, readFitMode, writeFitMode, firstCardAnchor, ANCHOR_MARGIN } = GR;
 import { readFileSync } from 'node:fs';
 
 // Rev3 fix V1: card text (title, both subtitle lines, the node mark
@@ -60,6 +60,36 @@ test('readable fit never scales titles under 9px', () => {
   assert.equal(GraphRenderer.MIN_TITLE_PX, 9);
   assert.ok(f.tx === 0, 'anchored top-left');
   assert.ok(f.ty === 0);
+});
+
+test('readable anchors on the first card, not on an empty frame corner', () => {
+  // A frame fills the corner (0,0); the first card is at 2800,1600 (centre).
+  const big = { bx: 0, by: 0, bw: 6000, bh: 3000 };
+  const cards = [{ x: 4000, y: 1600 }, { x: 2800, y: 1600 }, { x: 2000, y: 2400 }];
+  const anchor = firstCardAnchor(cards, 120, 50);
+  assert.deepEqual(anchor, { x: 2740, y: 1575 }, 'smallest y, then smallest x; top-left corner of the card');
+  const f = fitTransform(big, BOX, 'readable', anchor);
+  // The card's top-left lands at the margin from the box's top-left...
+  assert.ok(Math.abs(anchor.x * f.scale + f.tx - ANCHOR_MARGIN) < 1e-9);
+  assert.ok(Math.abs(anchor.y * f.scale + f.ty - ANCHOR_MARGIN) < 1e-9);
+  assert.equal(ANCHOR_MARGIN, 24);
+  // ...so the whole card is inside the box, and the part-line still reports the share.
+  const right = (2800 + 60) * f.scale + f.tx, bottom = (1600 + 25) * f.scale + f.ty;
+  assert.ok(right < BOX.width && bottom < BOX.height);
+  assert.match(partialViewText(viewShare(big, { k: f.scale, x: f.tx, y: f.ty }, BOX)), /^Showing part of this view \(\d+ %\)/);
+});
+
+test('the anchor only applies when the view is bigger than the box', () => {
+  const small = { bx: 0, by: 0, bw: 800, bh: 500 };
+  const a = fitTransform(small, BOX, 'readable', { x: 300, y: 200 });
+  const b = fitTransform(small, BOX, 'readable');
+  assert.deepEqual(a, b);
+  assert.deepEqual(fitTransform(BIG, BOX, 'all', { x: 300, y: 200 }), fitTransform(BIG, BOX, 'all'));
+});
+
+test('firstCardAnchor: ties on y go to the smaller x; no cards, no anchor', () => {
+  assert.deepEqual(firstCardAnchor([{ x: 500, y: 100 }, { x: 300, y: 100 }], 120, 50), { x: 240, y: 75 });
+  assert.equal(firstCardAnchor([], 120, 50), null);
 });
 
 test('fit all shows the whole view', () => {

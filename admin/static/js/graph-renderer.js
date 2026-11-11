@@ -107,15 +107,33 @@ export function appendSignalMarks(nodeG, nw, nh) {
 
 // ---- Fit modes ------------------------------------------------------------
 // Readable (default): the title never shrinks under MIN_TITLE_PX on screen —
-// a view bigger than the box is anchored top-left and panned. Fit all: the
+// a view bigger than the box is anchored on its first card (top-left-most)
+// and panned. Fit all: the
 // whole view in the box, no lower limit.
 export const MIN_TITLE_PX = 9;
 export const TITLE_FONT_PX = 11;
 export const FIT_MODE_KEY = 'chronicle.fitMode';
 const MAX_FIT_SCALE = 1.5;
+export const ANCHOR_MARGIN = 24;
 
-// bounds = {bx, by, bw, bh} (padded content box); box = {width, height}.
-export function fitTransform(bounds, box, mode) {
+// The top-left-most CARD of a layout (smallest y, then smallest x), as the
+// point of its top-left corner. Cards only: frames and group headers are not
+// in `cards`, so a frame whose corner is empty never becomes the anchor.
+export function firstCardAnchor(cards, cardW, cardH) {
+  let best = null;
+  for (const c of cards) {
+    if (!isFinite(c.x) || !isFinite(c.y)) continue;
+    if (!best || c.y < best.y || (c.y === best.y && c.x < best.x)) best = c;
+  }
+  return best ? { x: best.x - cardW / 2, y: best.y - cardH / 2 } : null;
+}
+
+// bounds = {bx, by, bw, bh} (padded content box); box = {width, height};
+// anchor = {x, y} (optional) the layout point that Readable puts
+// ANCHOR_MARGIN px from the box's top-left when the view is bigger than the
+// box — without it the content box's own corner is used, which on a big view
+// is often an empty frame.
+export function fitTransform(bounds, box, mode, anchor) {
   const { bx, by, bw, bh } = bounds;
   const fitScale = Math.min(box.width / bw, box.height / bh);
   if (mode === 'all') {
@@ -127,6 +145,7 @@ export function fitTransform(bounds, box, mode) {
   if (fitScale >= floor) {
     return { scale, tx: box.width / 2 - (bx + bw / 2) * scale, ty: box.height / 2 - (by + bh / 2) * scale };
   }
+  if (anchor) return { scale, tx: ANCHOR_MARGIN - anchor.x * scale, ty: ANCHOR_MARGIN - anchor.y * scale };
   return { scale, tx: -bx * scale + 0, ty: -by * scale + 0 }; // anchored top-left
 }
 // viewShare: visible area / view area (0..1) for a zoom transform {k,x,y}.
@@ -418,7 +437,8 @@ export class GraphRenderer {
       // titles at MIN_TITLE_PX or more and anchors a bigger view top-left;
       // Fit all shows the whole view whatever it costs in size.
       fitBounds = { bx, by, bw, bh };
-      const fit = fitTransform(fitBounds, { width, height }, fitMode);
+      const fit = fitTransform(fitBounds, { width, height }, fitMode,
+        firstCardAnchor(simNodes, LAYOUT.nodeWidth, LAYOUT.nodeHeight));
       const scale = fit.scale, tx = fit.tx, ty = fit.ty;
       svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
     }
