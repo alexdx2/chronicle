@@ -56,6 +56,9 @@ type fileTypes struct {
 	own map[string]string
 	// ownKeys: file -> the key its own facts go by in this resolve.
 	ownKeys map[string]string
+	// stems: stem -> the smallest indexed file path that has it (built on
+	// first use; see typedFileKey).
+	stems map[string]string
 	// stored memoizes storedReading by the path asked for.
 	stored map[string]storedReading
 	// standing: file -> the type the structural phase's standing row states;
@@ -192,29 +195,127 @@ func (g *Graph) codeNodeOfFile(domainKey, path string) *store.NodeRow {
 		return nil
 	}
 	types := g.codeTypeCandidates()
-	keys := make([]string, 0, len(types))
+	keys := make([]string, 0, 2*len(types))
 	for _, t := range types {
 		k := typedNodeKeyFromFile(domainKey, path, t)
 		if qualifiedNameOf(k) == "" {
 			return nil
 		}
 		keys = append(keys, k)
+		if pathHasStemExt(path) {
+			keys = append(keys, extKeptNodeKey(domainKey, path, t))
+		}
 	}
 	nodes, _, err := g.store.GetNodesByKeys(keys)
 	if err != nil {
 		return nil
 	}
+	rank := func(n *store.NodeRow) int {
+		switch {
+		case n.FilePath == path:
+			return 2
+		case n.FilePath != "":
+			return 1
+		}
+		return 0
+	}
 	var best *store.NodeRow
 	for i := range nodes {
 		n := &nodes[i]
-		if n.Layer != "code" {
+		if n.Layer != "code" || !nodeBelongsToFile(n, path) {
 			continue
 		}
-		if best == nil || (best.FilePath == "" && n.FilePath != "") {
+		if best == nil || rank(n) > rank(best) {
 			best = n
 		}
 	}
 	return best
+}
+
+// pathHasStemExt reports whether the path ends in an extension the node key
+// drops (inferPathKey).
+func pathHasStemExt(path string) bool {
+	norm := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(path, "\\", "/"), "./"), "/")
+	return inferPathKey(path) != norm
+}
+
+// nodeBelongsToFile: a node found by the extension-less stem is the node of the
+// requested file only when its file_path is that file, or the request names no
+// extension (a specifier), or the node has no file path yet (a placeholder an
+// import left). A node of src/handler.js is not the node of src/handler.ts.
+func nodeBelongsToFile(n *store.NodeRow, path string) bool {
+	return n.FilePath == "" || n.FilePath == path || !pathHasStemExt(path) || n.FilePath == inferPathKey(path)
+}
+
+// extKeptNodeKey is the key of a file whose stem another file already holds:
+// the same key with the extension kept in the name.
+func extKeptNodeKey(domain, path, nodeType string) string {
+	norm := strings.TrimPrefix(strings.TrimPrefix(strings.ReplaceAll(path, "\\", "/"), "./"), "/")
+	return typedNodeKey(domain, norm, nodeType)
+}
+
+// typedFileKey is typedNodeKeyFromFile for a real file, plus the one case the
+// stem cannot tell apart: two files that differ only in their extension. The
+// file that has a node keeps the key that node has. A file with none takes the
+// plain key unless another file holds it — a node of that file stands there, or
+// that file is indexed by this resolve, has no node yet and sorts first — and
+// then keeps its extension in the key. A file with no such clash is keyed
+// exactly as before.
+func (g *Graph) typedFileKey(domain, path, nodeType string) string {
+	plain := typedNodeKeyFromFile(domain, path, nodeType)
+	if path == "" || !pathHasStemExt(path) {
+		return plain
+	}
+	ext := extKeptNodeKey(domain, path, nodeType)
+	if n := g.codeNodeOfFile(domain, path); n != nil && n.FilePath == path {
+		if qualifiedNameOf(n.NodeKey) == qualifiedNameOf(ext) {
+			return ext
+		}
+		return plain
+	}
+	if g.stemHeldByAnotherFile(domain, path) {
+		return ext
+	}
+	return plain
+}
+
+func (g *Graph) stemHeldByAnotherFile(domain, path string) bool {
+	types := g.codeTypeCandidates()
+	keys := make([]string, 0, len(types))
+	for _, t := range types {
+		keys = append(keys, typedNodeKeyFromFile(domain, path, t))
+	}
+	if nodes, _, err := g.store.GetNodesByKeys(keys); err == nil {
+		for i := range nodes {
+			n := &nodes[i]
+			if n.Layer == "code" && n.FilePath != "" && n.FilePath != path && pathHasStemExt(n.FilePath) &&
+				inferPathKey(n.FilePath) == inferPathKey(path) {
+				return true
+			}
+		}
+	}
+	ft := g.fileTypes
+	if ft == nil {
+		return false
+	}
+	if ft.stems == nil {
+		ft.stems = map[string]string{}
+		for f := range g.scanFileIndex.byPath {
+			if !pathHasStemExt(f) {
+				continue
+			}
+			st := inferPathKey(f)
+			if cur, ok := ft.stems[st]; !ok || f < cur {
+				ft.stems[st] = f
+			}
+		}
+	}
+	first := ft.stems[inferPathKey(path)]
+	if first == "" || first == path || first > path {
+		return false
+	}
+	// The smaller file takes the plain key unless it already has a node.
+	return g.codeNodeOfFile(domain, first) == nil
 }
 
 // hasModuleExt reports whether the path already names a file an import can
@@ -305,16 +406,16 @@ func (g *Graph) knownFile(domainKey, path string) string {
 func (g *Graph) fileKey(domainKey, path, suggested string) string {
 	if g.fileTypes != nil {
 		if _, t := g.readingOfFile(domainKey, path); t != "" {
-			return typedNodeKeyFromFile(domainKey, path, t)
+			return g.typedFileKey(domainKey, path, t)
 		}
 		if t := g.structuralTypeOf(domainKey, path); t != "" {
-			return typedNodeKeyFromFile(domainKey, path, t)
+			return g.typedFileKey(domainKey, path, t)
 		}
 	}
 	if n := g.codeNodeOfFile(domainKey, path); n != nil {
 		return n.NodeKey
 	}
-	return typedNodeKeyFromFile(domainKey, path, suggested)
+	return g.typedFileKey(domainKey, path, suggested)
 }
 
 // ownFileKey is the key the facts of the file being resolved go by: decided
@@ -326,7 +427,7 @@ func (g *Graph) ownFileKey(domainKey, filePath, factType string) string {
 			return k
 		}
 	}
-	return typedNodeKeyFromFile(domainKey, filePath, factType)
+	return g.typedFileKey(domainKey, filePath, factType)
 }
 
 // decideOwnFileKey fixes the key of a file's own facts for this resolve and

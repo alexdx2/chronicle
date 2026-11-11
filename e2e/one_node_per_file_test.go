@@ -273,3 +273,68 @@ func TestFileNodeType_NoReadingKeepsCurrentType(t *testing.T) {
 	}
 	verifyJournal(t, s.g)
 }
+
+// Two real files that differ only in their extension are two files and get two
+// nodes. They used to share one: found by the extension-less path, the node was
+// handed to whichever file was read last, which renamed it and flipped its type
+// and file_path on every scan.
+func TestOneNodePerFile_TwoFilesSharingAStemKeepTwoNodes(t *testing.T) {
+	cases := []struct {
+		name, a, b, srcA, srcB string
+	}{
+		{"ts+js", "src/handler.ts", "src/handler.js",
+			"export class Handler {\n  run() { return 1; }\n}\n", "class Handler {\n  run() { return 2; }\n}\nmodule.exports = Handler;\n"},
+		{"cs+ts", "src/Orders.cs", "src/Orders.ts",
+			"namespace Shop {\n  public class Orders {\n    public int Count() { return 1; }\n  }\n}\n", "export class Orders {\n  count() { return 1; }\n}\n"},
+	}
+	for _, c := range cases {
+		for _, path := range []string{"U", "F"} {
+			t.Run(c.name+"/"+path, func(t *testing.T) {
+				answer := func(typ string) map[string]any {
+					return map[string]any{"status": "extracted", "from_type": typ, "facts": []any{
+						map[string]any{"kind": "http_call", "method": "GET", "target": "https://stock.example.com/items"},
+					}}
+				}
+				s := newRepoStand(t, map[string]string{"package.json": shopPackage, c.a: c.srcA, c.b: c.srcB},
+					map[string]map[string]any{c.a: answer("provider"), c.b: answer("controller")})
+				scanAgain := func() {
+					t.Helper()
+					if path == "U" {
+						s.refreshExtract()
+					} else {
+						s.fullScan()
+					}
+				}
+				check := func(when string) {
+					t.Helper()
+					nodes, err := s.st.ListNodes(store.NodeFilter{Domain: tjDomain, Layer: "code", Status: "active"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := map[string][]string{}
+					for _, n := range nodes {
+						if n.FilePath == c.a || n.FilePath == c.b {
+							got[n.FilePath] = append(got[n.FilePath], n.NodeKey)
+						}
+					}
+					if len(got[c.a]) != 1 || len(got[c.b]) != 1 || got[c.a][0] == got[c.b][0] {
+						t.Errorf("%s: active nodes by file = %v, want one distinct node for each of %s and %s", when, got, c.a, c.b)
+					}
+					verifyJournal(t, s.g)
+				}
+				s.fullScan()
+				check("first scan")
+				base := rekeyEvents(t, s)
+				for i, f := range []string{c.a, c.b, c.a} {
+					s.edit(f, appendComment)
+					s.commit("touch " + f)
+					scanAgain()
+					check("scan " + string(rune('2'+i)))
+					if n := rekeyEvents(t, s) - base; n != 0 {
+						t.Errorf("scan %c: %d node_rekey events since the first scan, want 0", rune('2'+i), n)
+					}
+				}
+			})
+		}
+	}
+}

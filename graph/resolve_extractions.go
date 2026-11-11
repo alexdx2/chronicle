@@ -6107,7 +6107,7 @@ func (g *Graph) activeCodeNodeForFile(domainKey, nodeKey, filePath string) *stor
 	if filePath == "" {
 		return nil
 	}
-	if n := g.codeNodeOfFile(domainKey, filePath); n != nil {
+	if n := g.codeNodeOfFile(domainKey, filePath); n != nil && nodeBelongsToFile(n, filePath) {
 		if n.FilePath != "" || qualifiedNameOf(n.NodeKey) == qualifiedNameOf(nodeKey) {
 			return n
 		}
