@@ -85,12 +85,12 @@ export class ModeController {
     if (!this.explore) return Promise.resolve();
     this._cancelLayout();
     const seq = ++this._layoutSeq;
-    const n = this.explore.visibleNodeCount();
+    const prepared = this.explore.prepare();   // the one filter pass of this render
+    const n = prepared.args.nodes.length;
     if (n > ModeController.EVERYTHING_LAYOUT_LIMIT) {
       return this._showMessage('<div class="empty-state">Too large to lay out: ' + n +
         ' nodes. Use System, Services or Components, or filter.</div>');
     }
-    const prepared = this.explore.prepare();
     let job;
     try {
       job = this._runLayout(prepared.spec, { timeoutMs: ModeController.EVERYTHING_LAYOUT_TIMEOUT_MS });
@@ -100,7 +100,7 @@ export class ModeController {
     }
     this._layoutJob = job;
     this._showMessage('<div class="empty-state" data-testid="layout-progress">Laying out ' +
-      prepared.args.nodes.length + ' nodes…</div>');
+      n + ' nodes…</div>');
     return job.promise.then(
       (result) => {
         if (seq !== this._layoutSeq) return;

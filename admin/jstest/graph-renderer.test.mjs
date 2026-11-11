@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 globalThis.window = globalThis;
 const GR = await import('../static/js/graph-renderer.js');
 const { charBudget, GraphRenderer, fitTransform, viewShare, partialViewText, nodeHasDoubt, nodeSignalText, edgeDashOf,
-  DASH_CASES, DASH_LEGEND_TEXT, readFitMode, writeFitMode, firstCardAnchor, ANCHOR_MARGIN } = GR;
+  DASH_CASES, DOT_CASES, DASH_LEGEND_TEXT, DOT_LEGEND_TEXT, readFitMode, writeFitMode, firstCardAnchor, ANCHOR_MARGIN } = GR;
 import { readFileSync } from 'node:fs';
 
 // Rev3 fix V1: card text (title, both subtitle lines, the node mark
@@ -57,7 +57,7 @@ test('readable fit never scales titles under 9px', () => {
   const f = fitTransform(BIG, BOX, 'readable');
   assert.ok(f.scale >= 0.818, 'scale ' + f.scale);
   assert.ok(f.scale * 11 >= 9 - 1e-9);
-  assert.equal(GraphRenderer.MIN_TITLE_PX, 9);
+  assert.equal(GR.MIN_TITLE_PX, 9);
   assert.ok(f.tx === 0, 'anchored top-left');
   assert.ok(f.ty === 0);
 });
@@ -183,26 +183,34 @@ test('a collapsed service group with a doubt signal gets the mark', () => {
   assert.deepEqual(GR.appendSignalMarks(recSel([group]), 120, 50).data, [group]);
 });
 
-test('legend dashed text matches the rule edgeDashOf applies', () => {
-  for (const c of DASH_CASES) {
-    assert.ok(DASH_LEGEND_TEXT.includes(c.phrase), 'legend lacks: ' + c.phrase);
-    assert.equal(edgeDashOf(c.probe), '6,3', 'case no longer dashes: ' + c.phrase);
+test('legend rows match the rule edgeDashOf applies', () => {
+  for (const c of [...DASH_CASES, ...DOT_CASES]) {
+    const text = c.dash === '6,3' ? DASH_LEGEND_TEXT : DOT_LEGEND_TEXT;
+    assert.ok(text.includes(c.phrase), 'legend lacks: ' + c.phrase);
+    assert.equal(edgeDashOf(c.probe), c.dash, 'case no longer strokes: ' + c.phrase);
   }
-  // Strong arrows stay solid; every dashed outcome is one of the listed cases.
+  // Strong arrows stay solid.
   assert.equal(edgeDashOf({ derivation: 'direct', _evidenceCount: 2, confidence: 0.9 }), null);
   assert.equal(edgeDashOf({ _parts: 4, _unconfirmed: 1, _derived: 1 }), null);
+  // Sweep: every non-solid arrow is stroked by a case whose phrase the legend
+  // row for that stroke shows. The test does not restate the rule.
   const sweep = [];
-  for (const derivation of ['direct', 'inferred', 'unknown', 'view'])
+  for (const derivation of ['direct', 'inferred', 'unknown', 'view', 'synthesized'])
     for (const ev of [0, 3]) for (const confidence of [0.2, 0.95]) sweep.push({ derivation, _evidenceCount: ev, confidence });
+  for (const folded of [{ _parts: 4, _unconfirmed: 3, _derived: 0 }, { _parts: 2, _unconfirmed: 0, _derived: 2 }, { _parts: 5, _unconfirmed: 2, _derived: 1 }])
+    sweep.push(folded);
+  let dotted = 0;
   for (const e of sweep) {
-    if (edgeDashOf(e) !== '6,3') continue;
-    const covered = DASH_CASES.some(c => edgeDashOf(c.probe) === '6,3' && (
-      (c.phrase === 'inferred' && (e.derivation === 'inferred' || e.derivation === 'unknown')) ||
-      (c.phrase === 'no evidence' && e._evidenceCount === 0) ||
-      (c.phrase.startsWith('confidence') && e.confidence < 0.7)));
-    assert.ok(covered, 'dashed arrow not described by the legend: ' + JSON.stringify(e));
+    const dash = edgeDashOf(e);
+    if (!dash) continue;
+    const text = dash === '6,3' ? DASH_LEGEND_TEXT : DOT_LEGEND_TEXT;
+    const c = GR.edgeStrokeCase(e);
+    assert.ok(c && text.includes(c.phrase), 'stroked arrow not described by its legend row: ' + JSON.stringify(e));
+    if (dash === '2,3') dotted++;
   }
+  assert.ok(dotted > 0, 'the sweep reaches the dotted stroke');
   assert.match(DASH_LEGEND_TEXT, /70 %/);
+  assert.match(DOT_LEGEND_TEXT, /synthesized/);
 });
 
 test('card with signal gets has-signal; declared is a label, not doubt', () => {

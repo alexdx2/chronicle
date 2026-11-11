@@ -12,7 +12,6 @@ function setup(nodeCount) {
   mc.container = { innerHTML: '' };
   mc.explore = {
     setEdgeCategoryLookup() {},
-    visibleNodeCount: () => nodeCount,
     prepare: () => ({ args: { nodes: new Array(nodeCount) }, spec: { nodes: [] } }),
     render(prepared, result) { calls.renders.push(result || 'sync'); },
   };

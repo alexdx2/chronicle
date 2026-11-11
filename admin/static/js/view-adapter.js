@@ -448,14 +448,22 @@ function edgeTrustLine(e) {
 
 /* pickDomain: the domain key the page asks for. /api/info lists the keys the
    database has (domain_keys); the manifest name is only a display label. A
-   remembered/declared domain that is not among the keys falls back to the
-   first key. Without domain_keys (an older or Pro server) the remembered
-   value, then info.domain, stand as before. */
-function pickDomain(info, remembered) {
+   remembered domain that is not among the keys falls back to info.domain
+   when that is a key, else to the LARGEST domain (what ensureViewDomain
+   picks from /api/graph/domains): `sizes` is {key: node count} when the
+   caller has it; without it the first key stands in. Without domain_keys (an
+   older or Pro server) the remembered value, then info.domain, stand as
+   before. */
+function pickDomain(info, remembered, sizes) {
   const keys = (info && Array.isArray(info.domain_keys)) ? info.domain_keys.filter(Boolean) : [];
   if (!keys.length) return remembered || (info && info.domain) || '';
   if (remembered && keys.includes(remembered)) return remembered;
   if (info && info.domain && keys.includes(info.domain)) return info.domain;
+  if (sizes) {
+    let best = keys[0];
+    for (const k of keys) if ((sizes[k] || 0) > (sizes[best] || 0)) best = k;
+    return best;
+  }
   return keys[0];
 }
 

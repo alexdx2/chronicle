@@ -336,4 +336,12 @@ test('pickDomain: manifest name is a label; the first graph request uses domain_
   // no domain_keys (older/Pro server): behaviour unchanged
   assert.equal(pickDomain({ domain: 'x' }, ''), 'x');
   assert.equal(pickDomain({ domain_keys: [] }, 'r'), 'r');
+  // G5: manifest name is not a key → the largest domain, not the first key
+  const multi = { domain: 'Label', domain_keys: ['aaa', 'big', 'mid'] };
+  assert.equal(pickDomain(multi, 'gone', { aaa: 3, big: 900, mid: 40 }), 'big');
+  assert.equal(pickDomain(multi, '', { aaa: 3, big: 900, mid: 40 }), 'big');
+  // info.domain wins over size when it is a key
+  assert.equal(pickDomain({ domain: 'mid', domain_keys: ['aaa', 'big', 'mid'] }, 'gone', { aaa: 3, big: 900, mid: 40 }), 'mid');
+  // remembered key wins over everything
+  assert.equal(pickDomain(multi, 'aaa', { aaa: 3, big: 900 }), 'aaa');
 });

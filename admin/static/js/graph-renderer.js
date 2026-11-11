@@ -126,6 +126,7 @@ export const MIN_TITLE_PX = 9;
 export const TITLE_FONT_PX = 11;
 export const FIT_MODE_KEY = 'chronicle.fitMode';
 const MAX_FIT_SCALE = 1.5;
+const ZOOM_MIN = 0.1;
 export const ANCHOR_MARGIN = 24;
 
 // The top-left-most CARD of a layout (smallest y, then smallest x), as the
@@ -158,7 +159,7 @@ export function fitTransform(bounds, box, mode, anchor) {
     return { scale, tx: box.width / 2 - (bx + bw / 2) * scale, ty: box.height / 2 - (by + bh / 2) * scale };
   }
   if (anchor) return { scale, tx: ANCHOR_MARGIN - anchor.x * scale, ty: ANCHOR_MARGIN - anchor.y * scale };
-  return { scale, tx: -bx * scale + 0, ty: -by * scale + 0 }; // anchored top-left
+  return { scale, tx: -bx * scale, ty: -by * scale }; // anchored top-left
 }
 // viewShare: visible area / view area (0..1) for a zoom transform {k,x,y}.
 export function viewShare(bounds, t, box) {
@@ -181,30 +182,40 @@ export function writeFitMode(mode) {
   try { localStorage.setItem(FIT_MODE_KEY, mode === 'all' ? 'all' : 'readable'); } catch (_) { /* storage blocked: the choice lasts for this page only */ }
 }
 
-// Stroke dash of an arrow. A folded arrow (parts > 1) is judged by its parts'
-// proofs alone: dashed when most are unconfirmed or all are derived, never by
-// the weakest part's derivation. Same rule as render.go arrowWeak.
-export function edgeDashOf(e) {
-  if (e._parts > 1) {
-    return (e._unconfirmed * 2 > e._parts || e._derived === e._parts) ? '6,3' : null;
-  }
-  if (e.derivation === 'synthesized') return '2,3';
-  if (e.derivation === 'inferred' || e.derivation === 'unknown') return '6,3';
-  if (e.derivation !== 'view' && e._evidenceCount === 0) return '6,3';
-  if (typeof e.confidence === 'number' && e.confidence < 0.7) return '6,3';
-  return null;
-}
-// The legend's dashed row, derived from the cases edgeDashOf handles. Each
-// case carries a probe arrow that edgeDashOf must dash; a jstest fails when
-// a case stops dashing or the legend text loses a phrase.
-export const DASH_CASES = [
-  { phrase: 'most parts unconfirmed', probe: { _parts: 4, _unconfirmed: 3, _derived: 0 } },
-  { phrase: 'all derived', probe: { _parts: 3, _unconfirmed: 0, _derived: 3 } },
-  { phrase: 'confidence below 70 %', probe: { derivation: 'direct', _evidenceCount: 2, confidence: 0.5 } },
-  { phrase: 'inferred', probe: { derivation: 'inferred', _evidenceCount: 2, confidence: 0.9 } },
-  { phrase: 'no evidence', probe: { derivation: 'direct', _evidenceCount: 0, confidence: 0.9 } },
+// Stroke of an arrow: ONE table drives both edgeDashOf (what the renderer
+// draws) and the legend rows (what the page says), so a case cannot be added
+// to the one and forgotten in the other. A folded arrow (parts > 1) is judged
+// by its parts' proofs alone: dashed when most are unconfirmed or all are
+// derived, never by the weakest part's derivation. Same rule as render.go
+// arrowWeak. `probe` is an arrow the case must stroke (jstest).
+const STROKE_CASES = [
+  { folded: true, dash: '6,3', phrase: 'most parts unconfirmed', applies: e => e._unconfirmed * 2 > e._parts,
+    probe: { _parts: 4, _unconfirmed: 3, _derived: 0 } },
+  { folded: true, dash: '6,3', phrase: 'all derived', applies: e => e._derived === e._parts,
+    probe: { _parts: 3, _unconfirmed: 0, _derived: 3 } },
+  { dash: '2,3', phrase: 'synthesized, no graph edge', applies: e => e.derivation === 'synthesized',
+    probe: { derivation: 'synthesized' } },
+  { dash: '6,3', phrase: 'inferred', applies: e => e.derivation === 'inferred' || e.derivation === 'unknown',
+    probe: { derivation: 'inferred', _evidenceCount: 2, confidence: 0.9 } },
+  { dash: '6,3', phrase: 'no evidence', applies: e => e.derivation !== 'view' && e._evidenceCount === 0,
+    probe: { derivation: 'direct', _evidenceCount: 0, confidence: 0.9 } },
+  { dash: '6,3', phrase: 'confidence below 70 %', applies: e => typeof e.confidence === 'number' && e.confidence < 0.7,
+    probe: { derivation: 'direct', _evidenceCount: 2, confidence: 0.5 } },
 ];
+// The case that strokes this arrow, or null for a solid one.
+export function edgeStrokeCase(e) {
+  const folded = e._parts > 1;
+  return STROKE_CASES.find(c => !!c.folded === folded && c.applies(e)) || null;
+}
+export function edgeDashOf(e) {
+  const c = edgeStrokeCase(e);
+  return c ? c.dash : null;
+}
+// The legend rows: dashed = weak evidence, dotted = synthesized.
+export const DASH_CASES = STROKE_CASES.filter(c => c.dash === '6,3');
+export const DOT_CASES = STROKE_CASES.filter(c => c.dash === '2,3');
 export const DASH_LEGEND_TEXT = 'dashed = weak evidence: ' + DASH_CASES.map(c => c.phrase).join(', ');
+export const DOT_LEGEND_TEXT = 'dotted = ' + DOT_CASES.map(c => c.phrase).join(', ');
 // A folded arrow that has an unconfirmed part says how its parts are known:
 // "6 confirmed, 4 unconfirmed". Same words as the text and mermaid renderers.
 function edgeCountsLine(e) {
@@ -307,7 +318,6 @@ export function buildLayoutSpec(nodes, edges, plan, rankDir) {
 }
 
 export class GraphRenderer {
-  static get MIN_TITLE_PX() { return MIN_TITLE_PX; }
 
   constructor(container) {
     this._container = container;
@@ -482,7 +492,7 @@ export class GraphRenderer {
     const g = svg.append('g');
 
     let fitBounds = null; // padded content box, set below for the full-size render
-    const zoom = d3.zoom().scaleExtent([0.1, 4]).on('zoom', (event) => {
+    const zoom = d3.zoom().scaleExtent([ZOOM_MIN, 4]).on('zoom', (event) => {
       g.attr('transform', event.transform);
       // Readable fit: tell the page how much of the view is in the box.
       if (fitBounds && fitMode !== 'all' && callbacks.onFit) {
@@ -511,6 +521,9 @@ export class GraphRenderer {
       const fit = fitTransform(fitBounds, { width, height }, fitMode,
         firstCardAnchor(simNodes, LAYOUT.nodeWidth, LAYOUT.nodeHeight));
       const scale = fit.scale, tx = fit.tx, ty = fit.ty;
+      // Fit all may need a scale under the default floor: the zoom floor goes
+      // down to it, so the first wheel step does not jump back up to 0.1.
+      zoom.scaleExtent([Math.min(ZOOM_MIN, scale), 4]);
       svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
     }
 

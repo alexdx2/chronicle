@@ -1168,6 +1168,7 @@ button,input,select,textarea{font-family:inherit}
             <div class="legend-row"><span class="legend-color" style="width:18px;height:2px;background:#7db87d"></span><span>sync arrow</span></div>
             <div class="legend-row"><span class="legend-color" style="width:18px;height:2px;background:#d4915e"></span><span>async arrow</span></div>
             <div class="legend-row"><span style="display:inline-block;width:18px;height:0;border-top:2px dashed #888;flex-shrink:0"></span><span x-text="dashLegendText"></span></div>
+            <div class="legend-row"><span style="display:inline-block;width:18px;height:0;border-top:2px dotted #888;flex-shrink:0"></span><span x-text="dotLegendText"></span></div>
             <div class="legend-row"><span class="legend-color" style="width:6px;height:6px;border-radius:50%;background:#c25757"></span><span>doubt about this card (hover for the line)</span></div>
           </div>
         </template>
@@ -2022,6 +2023,7 @@ function dashboard() {
     fitMode: 'readable',    // 'readable' | 'all' — remembered per browser (graph-renderer.js readFitMode)
     viewDrawn: false,       // the view put cards on the canvas (legend shows only then)
     fitLine: '',            // "Showing part of this view (P %)…" or ''
+    dotLegendText: '',      // legend's dotted row (synthesized arrows)
     dashLegendText: '',     // legend's dashed row, derived from edgeDashOf's cases
     viewActive: false,      // true → Graph tab renders POST /api/view results through GraphRenderer
     viewLevel: 'all',       // 'all' | 'c1' | 'c2' | 'c3' | '' (custom spec via deep link / pivot)
@@ -2295,7 +2297,22 @@ function dashboard() {
         const info = await (await fetch('/api/info')).json();
         this.version = info.version || '';
         this.domainKeys = Array.isArray(info.domain_keys) ? info.domain_keys : [];
-        if (this.domainKeys.length) this.domain = window.ViewAdapter.pickDomain(info, this.domain);
+        if (this.domainKeys.length) {
+          // Neither the remembered domain nor the manifest's is a key: the
+          // largest domain is the default (the same one ensureViewDomain
+          // picks), not the alphabetically first.
+          let sizes = null;
+          if (!this.domainKeys.includes(this.domain) && !this.domainKeys.includes(info.domain)) {
+            try {
+              const r = await fetch('/api/graph/domains');
+              if (r.ok) {
+                sizes = {};
+                for (const d of ((await r.json()).domains || [])) sizes[d.domain_key] = d.node_count || 0;
+              }
+            } catch (e) {}
+          }
+          this.domain = window.ViewAdapter.pickDomain(info, this.domain, sizes);
+        }
       } catch(e) {}
     },
 
@@ -3901,6 +3918,7 @@ function dashboard() {
         const R = await import('/js/graph-renderer.js');
         if (!this._fitLoaded) { this._fitLoaded = true; this.fitMode = R.readFitMode(); }
         this.dashLegendText = R.DASH_LEGEND_TEXT;
+        this.dotLegendText = R.DOT_LEGEND_TEXT;
       }
       const adapted = ViewAdapter.adaptView(top.view, this.edgeCategoryLookup);
       // A list view (the flows lens): rows grouped by service, a row drills
