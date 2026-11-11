@@ -563,6 +563,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			}
 			extractions = append(extractions, readings...)
 		}
+		// A file that is back after a deletion: the edges other files state
+		// into it went inactive with its node, and those files are not read
+		// again unless they are read here.
+		extractions = append(extractions, g.restoredFileReaders(domainKey, held, have, opts.ExtractionRole)...)
 	}
 
 	result := &ResolveExtractionsResult{

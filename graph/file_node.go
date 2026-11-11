@@ -498,6 +498,40 @@ func (g *Graph) settleStemKeys(domainKey string, files []string, live bool, revi
 // file's blob; the structural phase's standing row), minus the files the
 // resolve already holds.
 func (g *Graph) importerReadings(domainKey string, displaced []displacedNode, have map[string]bool, role string) []store.ExtractionRow {
+	return g.edgeSourceReadings(domainKey, displaced, true, have, role)
+}
+
+// restoredFileReaders are the readings of the files that state an edge into the
+// node of a file that is back: the file's node was retired when the file went,
+// with every edge that touched it, and the files that state those edges are
+// unchanged, so nothing reads them again. held are the files the resolve holds
+// a reading of; the ones with a node that is not active are the files that
+// came back. Same readings as importerReadings, taken from the inactive edges.
+func (g *Graph) restoredFileReaders(domainKey string, held []string, have map[string]bool, role string) []store.ExtractionRow {
+	if len(held) == 0 {
+		return nil
+	}
+	heldSet := make(map[string]bool, len(held))
+	for _, f := range held {
+		heldSet[f] = true
+	}
+	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "code"})
+	if err != nil {
+		return nil
+	}
+	var back []displacedNode
+	for _, n := range nodes {
+		if n.Status != "active" && n.FilePath != "" && heldSet[n.FilePath] {
+			back = append(back, displacedNode{id: n.NodeID, file: n.FilePath})
+		}
+	}
+	if len(back) == 0 {
+		return nil
+	}
+	return g.edgeSourceReadings(domainKey, back, false, have, role)
+}
+
+func (g *Graph) edgeSourceReadings(domainKey string, displaced []displacedNode, active bool, have map[string]bool, role string) []store.ExtractionRow {
 	var standing map[string]store.ExtractionRow
 	if role != "" {
 		rows, err := g.store.ListStandingExtractionsByRole(domainKey, role)
@@ -509,7 +543,7 @@ func (g *Graph) importerReadings(domainKey string, displaced []displacedNode, ha
 			standing[r.FilePath] = r // oldest first: the newest wins
 		}
 	}
-	on := true
+	on := active
 	var out []store.ExtractionRow
 	for _, d := range displaced {
 		edges, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: d.id, Active: &on})
