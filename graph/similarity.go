@@ -144,7 +144,7 @@ func jaccardEstimate(a, b minhashSig) float64 {
 // threshold. Pairwise comparison is fine at Chronicle's node counts (units,
 // not functions); deterministic order. Unreadable files are skipped.
 func (g *Graph) ComputeSimilarity(revisionID int64) error {
-	return g.computeSimilarity(revisionID, nil)
+	return g.computeSimilarity(revisionID, nil, ProjectRoot())
 }
 
 // computeSimilarity is the scoped worker. Fingerprints are cached in node
@@ -152,7 +152,10 @@ func (g *Graph) ComputeSimilarity(revisionID int64) error {
 // files are re-read and re-fingerprinted; everything else reuses its cached
 // signature, so the pairwise comparison still spans the whole repo without
 // touching unchanged files.
-func (g *Graph) computeSimilarity(revisionID int64, scope fileScope) error {
+//
+// Files are read under root (the project root); only active nodes are
+// compared, so no SIMILAR_TO edge is drawn to a node that is not there.
+func (g *Graph) computeSimilarity(revisionID int64, scope fileScope, root string) error {
 	nodes, err := g.store.ListNodes(store.NodeFilter{Layer: "code"})
 	if err != nil {
 		return fmt.Errorf("ComputeSimilarity nodes: %w", err)
@@ -164,14 +167,14 @@ func (g *Graph) computeSimilarity(revisionID int64, scope fileScope) error {
 	var entries []entry
 	seenFile := map[string]bool{}
 	for _, n := range nodes {
-		if n.FilePath == "" || seenFile[n.FilePath] {
+		if !signalNode(n) || seenFile[n.FilePath] {
 			continue
 		}
 		var sig minhashSig
 		if cached, ok := fingerprintFromMetadata(n.Metadata); ok && !scope.matches(n.FilePath) {
 			sig = cached
 		} else {
-			content := readFileContent(n.FilePath)
+			content := readSignalFile(root, n.FilePath)
 			if content == nil {
 				if !ok {
 					continue // no file, no cache — nothing to compare

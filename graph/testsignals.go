@@ -71,24 +71,33 @@ func findTestFile(src string) string {
 // say "untested" only for nodes the pass actually examined. One heuristic
 // evidence row (test-link) per node; test files themselves are skipped.
 func (g *Graph) ComputeTestSignals(revisionID int64) error {
-	return g.computeTestSignals(revisionID, nil)
+	return g.computeTestSignals(revisionID, nil, ProjectRoot())
 }
 
 // computeTestSignals is the scoped worker: a non-nil scope limits filesystem
-// probing to the changed set on incremental finalizes.
-func (g *Graph) computeTestSignals(revisionID int64, scope fileScope) error {
+// probing to the changed set on incremental finalizes. Paths are resolved
+// against root (the project root the scan runs on), never the process's
+// working directory; only active nodes are described.
+func (g *Graph) computeTestSignals(revisionID int64, scope fileScope, root string) error {
 	nodes, err := g.store.ListNodes(store.NodeFilter{Layer: "code"})
 	if err != nil {
 		return fmt.Errorf("ComputeTestSignals nodes: %w", err)
 	}
 	for _, n := range nodes {
-		if n.FilePath == "" || isTestFilePath(n.FilePath) || !scope.matches(n.FilePath) {
+		if !signalNode(n) || isTestFilePath(n.FilePath) || !scope.matches(n.FilePath) {
 			continue
 		}
-		if _, err := os.Stat(n.FilePath); err != nil {
-			continue // source not reachable from here — don't claim anything
+		src := signalPath(root, n.FilePath)
+		if _, err := os.Stat(src); err != nil {
+			continue // source not reachable under the root — don't claim anything
 		}
-		testFile := findTestFile(n.FilePath)
+		testFile := findTestFile(src)
+		if testFile != "" && !filepath.IsAbs(n.FilePath) {
+			// Recorded the way the node's own path is: relative to the root.
+			if rel, err := filepath.Rel(root, testFile); err == nil {
+				testFile = filepath.ToSlash(rel)
+			}
+		}
 		merged, err := mergeTestSignal(n.Metadata, testFile)
 		if err != nil {
 			return fmt.Errorf("ComputeTestSignals merge %s: %w", n.NodeKey, err)
@@ -146,4 +155,32 @@ func testSignalFromMetadata(metadata string) (looked, tested bool) {
 		return false, false
 	}
 	return true, wrap.Tests.HasTestFile
+}
+
+// signalNode reports whether a signal pass may describe the node: an active
+// node backed by a file. A signal is a description of something the graph
+// holds; it is never written on, re-validated for, or drawn as an edge to a
+// node that is retired, stale or external — that is how a node whose file
+// stated nothing came back with only its signals on it.
+func signalNode(n store.NodeRow) bool {
+	return n.FilePath != "" && n.Status == "active"
+}
+
+// signalPath resolves a node's file path for a signal pass: an absolute path
+// is itself, a repository-relative one is under the project root the pass was
+// given. The process's working directory is never the answer.
+func signalPath(root, filePath string) string {
+	if filepath.IsAbs(filePath) || root == "" {
+		return filePath
+	}
+	return filepath.Join(root, filePath)
+}
+
+// readSignalFile reads a node's file for a signal pass; nil when unreadable.
+func readSignalFile(root, filePath string) []byte {
+	content, err := os.ReadFile(signalPath(root, filePath))
+	if err != nil {
+		return nil
+	}
+	return content
 }

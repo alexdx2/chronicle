@@ -56,8 +56,9 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 		return nil, fmt.Errorf("VerifyFileEvidence: %w", err)
 	}
 
-	// Read file content
-	content, err := os.ReadFile(filePath)
+	// Read file content. Evidence paths are repository-relative: the project
+	// root says which tree they are in, not the process's working directory.
+	content, err := os.ReadFile(signalPath(ProjectRoot(), filePath))
 	if err != nil {
 		// File doesn't exist — all evidence is missing
 		result := &VerifyFileResult{
@@ -274,8 +275,9 @@ func (g *Graph) LiveCheckEvidence(evidence []store.EvidenceRow) []LiveCheckItem 
 	reg := verify.DefaultRegistry()
 	var items []LiveCheckItem
 
+	root := ProjectRoot()
 	for filePath, evs := range byFile {
-		content, err := os.ReadFile(filePath)
+		content, err := os.ReadFile(signalPath(root, filePath))
 		if err != nil {
 			// File gone — all evidence is missing.
 			for _, ev := range evs {

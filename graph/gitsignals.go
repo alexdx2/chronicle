@@ -171,6 +171,14 @@ func computeCoupling(commits []commitFiles) []couplingPair {
 // source_kind git); coupling is a statistical signal, so its edges carry the
 // coupling score as confidence and derivation_kind "inferred".
 func (g *Graph) ComputeGitSignals(revisionID int64) error {
+	return g.computeGitSignals(revisionID, ProjectRoot())
+}
+
+// computeGitSignals is the worker. The history read is the one of the
+// repository at projectRoot (a node with an absolute path names its own
+// repository); the process's working directory is never asked. Only active
+// nodes get a churn row or a CHANGES_WITH edge.
+func (g *Graph) computeGitSignals(revisionID int64, projectRoot string) error {
 	nodes, err := g.store.ListNodes(store.NodeFilter{Layer: "code"})
 	if err != nil {
 		return fmt.Errorf("ComputeGitSignals nodes: %w", err)
@@ -180,7 +188,7 @@ func (g *Graph) ComputeGitSignals(revisionID int64) error {
 	fileNodes := map[string][]store.NodeRow{} // repo-relative path -> nodes
 	var anyFile string
 	for _, n := range nodes {
-		if n.FilePath == "" {
+		if !signalNode(n) {
 			continue
 		}
 		if anyFile == "" {
@@ -192,7 +200,7 @@ func (g *Graph) ComputeGitSignals(revisionID int64) error {
 		return nil // nothing file-backed to attribute history to
 	}
 
-	root, log, err := gitLogSince(anyFile)
+	root, log, err := gitLogSince(signalPath(projectRoot, anyFile))
 	if err != nil || log == "" {
 		return nil // no git repo / history — skip, don't fabricate
 	}
@@ -207,7 +215,18 @@ func (g *Graph) ComputeGitSignals(revisionID int64) error {
 		if ns, ok := fileNodes[rel]; ok {
 			return ns
 		}
-		return fileNodes[filepath.Join(root, rel)]
+		abs := filepath.Join(root, rel)
+		if ns, ok := fileNodes[abs]; ok {
+			return ns
+		}
+		// The project is a directory inside the repository: git names the
+		// file from the top, the node from the project root.
+		if projectRoot != "" {
+			if r, err := filepath.Rel(projectRoot, abs); err == nil && !strings.HasPrefix(r, "..") {
+				return fileNodes[filepath.ToSlash(r)]
+			}
+		}
+		return nil
 	}
 
 	churn := computeChurn(commits)

@@ -27,22 +27,25 @@ var callEdgeTypes = []string{"CALLS_SYMBOL", "INJECTS"}
 // Tier-B transitive_loop_depth propagation. Nodes whose file cannot be read are
 // skipped — never fabricated.
 func (g *Graph) ComputeASTComplexity(revisionID int64) error {
-	return g.computeASTComplexity(revisionID, nil)
+	return g.computeASTComplexity(revisionID, nil, ProjectRoot())
 }
 
 // computeASTComplexity is the scoped worker: a non-nil scope (incremental
 // finalize) limits file reads to the changed set so a 1-file scan never
 // re-parses the whole repo.
-func (g *Graph) computeASTComplexity(revisionID int64, scope fileScope) error {
+//
+// Files are read under root (the project root), and only active nodes are
+// measured.
+func (g *Graph) computeASTComplexity(revisionID int64, scope fileScope, root string) error {
 	nodes, err := g.store.ListNodes(store.NodeFilter{Layer: "code"})
 	if err != nil {
 		return fmt.Errorf("ComputeASTComplexity nodes: %w", err)
 	}
 	for _, n := range nodes {
-		if n.FilePath == "" || !isTypeScriptFile(n.FilePath) || !scope.matches(n.FilePath) {
+		if !signalNode(n) || !isTypeScriptFile(n.FilePath) || !scope.matches(n.FilePath) {
 			continue
 		}
-		content := readFileContent(n.FilePath)
+		content := readSignalFile(root, n.FilePath)
 		if content == nil {
 			continue // unreadable from any base — skip, do not fabricate coverage
 		}
@@ -174,7 +177,9 @@ func (g *Graph) ComputeGraphComplexity(revisionID int64) error {
 	}
 	metaByKey := map[string]string{}
 	loopDepth := map[string]int{}
+	activeNode := map[string]bool{}
 	for _, n := range nodes {
+		activeNode[n.NodeKey] = n.Status == "active"
 		metaByKey[n.NodeKey] = n.Metadata
 		if m, ok := complexityFromMetadata(n.Metadata); ok {
 			loopDepth[n.NodeKey] = m.LoopDepth
@@ -192,7 +197,8 @@ func (g *Graph) ComputeGraphComplexity(revisionID int64) error {
 
 	keys := make([]string, 0, len(result))
 	for k := range result {
-		if inGraph[k] {
+		// Only an active node is described (signalNode).
+		if inGraph[k] && activeNode[k] {
 			keys = append(keys, k)
 		}
 	}

@@ -120,7 +120,7 @@ func TestSimilarityUsesCachedFingerprints(t *testing.T) {
 	// fingerprint must be used, so the twin edge persists.
 	write("order.service.ts", unrelated)
 	scope := fileScope{pb: true}
-	if err := g.computeSimilarity(revID, scope); err != nil {
+	if err := g.computeSimilarity(revID, scope, ProjectRoot()); err != nil {
 		t.Fatalf("computeSimilarity scoped: %v", err)
 	}
 	active := true

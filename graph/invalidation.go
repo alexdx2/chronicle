@@ -275,7 +275,10 @@ func (g *Graph) finalizeIncrementalScanInTx(domainKey string, revisionID int64) 
 	// obligations) so an incremental 1-file finalize never re-reads the whole
 	// repo; no obligations = full scan = full pass.
 	scope := revisionFileScope(g.store, revisionID)
-	if err := g.computeASTComplexity(revisionID, scope); err != nil {
+	// Every file pass reads the repository the scan ran on — the project
+	// root — not whatever directory the process was started in.
+	root := ProjectRoot()
+	if err := g.computeASTComplexity(revisionID, scope, root); err != nil {
 		g.noteEvidenceErr(err)
 	}
 	if err := g.ComputeGraphComplexity(revisionID); err != nil {
@@ -283,16 +286,16 @@ func (g *Graph) finalizeIncrementalScanInTx(domainKey string, revisionID int64) 
 	}
 	// Git history signals: per-node churn + CHANGES_WITH co-change coupling.
 	// Inherently repo-wide but cheap: one git-log exec, no file reads.
-	if err := g.ComputeGitSignals(revisionID); err != nil {
+	if err := g.computeGitSignals(revisionID, root); err != nil {
 		g.noteEvidenceErr(err)
 	}
 	// Test coverage linkage (naming convention) — feeds "complex + untested".
-	if err := g.computeTestSignals(revisionID, scope); err != nil {
+	if err := g.computeTestSignals(revisionID, scope, root); err != nil {
 		g.noteEvidenceErr(err)
 	}
 	// Near-clone detection (MinHash) — SIMILAR_TO copy-paste twins. Unchanged
 	// files compare via fingerprints cached in Metadata.
-	if err := g.computeSimilarity(revisionID, scope); err != nil {
+	if err := g.computeSimilarity(revisionID, scope, root); err != nil {
 		g.noteEvidenceErr(err)
 	}
 
