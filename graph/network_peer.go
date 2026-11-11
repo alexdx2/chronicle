@@ -486,7 +486,145 @@ func peerImportedIn(source, name string) bool {
 // model glued in front is cut, quotes and concatenation signs are dropped, and
 // parseCallAddress reads the rest.
 func callAddressOf(target string) callAddress {
-	return parseCallAddress(cleanCallAddress(stripCallMethod(target)))
+	raw := stripCallMethod(target)
+	if a, ok := plusAddress(raw); ok {
+		return a
+	}
+	return parseCallAddress(cleanCallAddress(raw))
+}
+
+// What a `+` adds to ONE env read, by the operand written after the sign in
+// the source (quotes kept). The classifier (ClassifyCallBase, through
+// envReadTail) and the address parser (plusAddress) both ask plusOperand, so
+// they agree, with or without spaces around the sign:
+//
+//   - a string literal that starts with "/", "?" or "#": the call's path;
+//   - a literal ":" (then a literal port, an identifier or another env read),
+//     or a literal that starts with ":": the port;
+//   - a bare identifier or any other expression (path, suffix, tenant):
+//     a path the code builds — `base + path` — not part of the host;
+//   - a literal that starts with anything else ('v2', '-x', '.acme.com'), or
+//     another env read directly (A + B): glue. The host is a template.
+type plusKind int
+
+const (
+	plusOperand plusKind = iota
+	plusPath
+	plusPort
+	plusGlue
+)
+
+func plusOperandKind(op string) plusKind {
+	op = strings.TrimLeft(op, envTailSpace)
+	if op == "" {
+		return plusOperand
+	}
+	if q := op[0]; q == '\'' || q == '"' || q == '`' {
+		lit := op[1:]
+		if lit == "" || lit[0] == q {
+			return plusOperand // an empty literal adds nothing
+		}
+		switch lit[0] {
+		case '/', '?', '#':
+			return plusPath
+		case ':':
+			return plusPort
+		}
+		return plusGlue
+	}
+	if _, _, ok := envReadName(op); ok {
+		return plusGlue
+	}
+	return plusOperand
+}
+
+// splitTopLevelPlus splits source text at the concatenation signs that stand
+// outside every quote, bracket and template placeholder. One part: no such
+// sign.
+func splitTopLevelPlus(s string) []string {
+	var parts []string
+	depth, start := 0, 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			switch {
+			case c == '\\':
+				i++
+			case c == quote:
+				quote = 0
+			case quote == '`' && c == '$' && i+1 < len(s) && s[i+1] == '{':
+				// A placeholder: skip to its closing brace.
+				d := 0
+				for ; i < len(s); i++ {
+					if s[i] == '{' {
+						d++
+					} else if s[i] == '}' {
+						d--
+						if d == 0 {
+							break
+						}
+					}
+				}
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '+':
+			if depth != 0 {
+				continue
+			}
+			if (i+1 < len(s) && (s[i+1] == '+' || s[i+1] == '=')) || (i > 0 && s[i-1] == '+') {
+				continue // ++ and +=
+			}
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// plusAddress reads a target that concatenates onto ONE env read, from the
+// source text: `X + path`, `X+':'+PORT`, `A + B`. ok is false when the target
+// is not that (no top-level `+`, or the first operand is not a bare env read)
+// or when the cleaned text reads the same (a literal path or ":8080").
+func plusAddress(raw string) (callAddress, bool) {
+	ops := splitTopLevelPlus(strings.TrimSpace(raw))
+	if len(ops) < 2 {
+		return callAddress{}, false
+	}
+	head := parseCallAddress(cleanCallAddress(ops[0]))
+	if head.env == "" || head.bad != "" || head.template || head.path != "" || head.hasPort {
+		return callAddress{}, false
+	}
+	switch plusOperandKind(ops[1]) {
+	case plusGlue:
+		return callAddress{bad: "the host is a template, not one variable", template: true}, true
+	case plusOperand:
+		return head, true
+	case plusPort:
+		if strings.Trim(strings.TrimSpace(ops[1]), "\"'`") != ":" {
+			return callAddress{}, false // ':8080…' — the cleaned text says it
+		}
+		// ':' then the port, whatever names it; a literal path may follow.
+		head.hasPort = true
+		for i := 3; i < len(ops); i++ {
+			if plusOperandKind(ops[i]) == plusPath {
+				head.path = cleanCallTarget(strings.Join(ops[i:], "+"))
+				break
+			}
+		}
+		return head, true
+	}
+	return callAddress{}, false // a literal path: the cleaned text says it
 }
 
 var (
@@ -671,6 +809,15 @@ func envReadTail(tail string) (rest string, glue bool) {
 			// concatenated decides: a path, query or port follows the host; a
 			// "-suffix" or ".domain" extends it; anything else (a variable, a
 			// word) is an operand the read does not depend on.
+			// plusOperandKind reads the operand as the source wrote it; a
+			// target whose quotes are already gone is judged by its first
+			// character.
+			switch plusOperandKind(t[1:]) {
+			case plusGlue:
+				return "", true
+			case plusPath, plusPort:
+				return strings.TrimLeft(t[1:], envTailSpace+"\"'`"), false
+			}
 			next := strings.TrimLeft(t[1:], envTailSpace+"\"'`")
 			if next == "" {
 				return "", false

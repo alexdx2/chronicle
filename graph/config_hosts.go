@@ -358,6 +358,25 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 		strings.HasPrefix(low, "grpc://") || strings.HasPrefix(low, "grpcs://") {
 		return SymNone, ""
 	}
+	// A template literal is its content: `${cfg.get('X')}` reads as the
+	// address parser reads it, once the backticks are gone.
+	if len(b) >= 2 && b[0] == '`' && b[len(b)-1] == '`' && !strings.Contains(b[1:len(b)-1], "`") {
+		b = strings.TrimSpace(b[1 : len(b)-1])
+		if b == "" {
+			return SymNone, ""
+		}
+	}
+	// A concatenation onto one env read: what is concatenated says whether
+	// the read is still the whole host (plusOperandKind, shared with the
+	// address parser).
+	if ops := splitTopLevelPlus(b); len(ops) >= 2 {
+		if k, key := ClassifyCallBase(ops[0]); k == SymEnv {
+			if plusOperandKind(ops[1]) == plusGlue {
+				return SymUnknown, ""
+			}
+			return SymEnv, key
+		}
+	}
 	inner := b
 	wrapped := false
 	for {

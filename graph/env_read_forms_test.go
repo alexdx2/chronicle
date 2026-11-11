@@ -8,74 +8,119 @@ import (
 // envReadForms is the one table of what counts as a read of the env variable
 // ORDERS_URL. ClassifyCallBase (the config classifier) and the address parser
 // behind the resolver are both tested against it, so they cannot disagree.
+//
+// A row that is an env read may also say what the address keeps after the
+// host (path, port); a row that is not may say it is glue: text that extends
+// the host, so the target is a template and the classifier answers unknown.
 var envReadForms = []struct {
 	form string
 	env  bool
+	path string // env rows: the path the call keeps ("" = not checked)
+	port bool   // env rows: the address has a port
+	glue bool   // non-env rows: a template (the parser), unknown (the classifier)
 }{
 	// env accessors
-	{"process.env.ORDERS_URL", true},
-	{"process.env['ORDERS_URL']", true},
-	{`process.env["ORDERS_URL"]`, true},
-	{"import.meta.env.ORDERS_URL", true},
-	{`os.environ["ORDERS_URL"]`, true},
-	{`os.environ.get("ORDERS_URL")`, true},
-	{`os.environ.get("ORDERS_URL", "http://localhost:3000")`, true},
-	{`os.getenv("ORDERS_URL")`, true},
-	{`os.getenv("ORDERS_URL", "http://localhost:3000")`, true},
-	{`System.getenv("ORDERS_URL")`, true},
-	{`Environment.GetEnvironmentVariable("ORDERS_URL")`, true},
-	{"env('ORDERS_URL')", true},
-	{"env('ORDERS_URL', 'http://localhost:3000')", true},
-	{`getenv("ORDERS_URL")`, true},
-	{`os.Getenv("ORDERS_URL")`, true},
-	{`ENV["ORDERS_URL"]`, true},
-	{`ENV.fetch("ORDERS_URL")`, true},
-	{`ENV.fetch("ORDERS_URL", "http://localhost:3000")`, true},
+	{form: "process.env.ORDERS_URL", env: true},
+	{form: "process.env['ORDERS_URL']", env: true},
+	{form: `process.env["ORDERS_URL"]`, env: true},
+	{form: "import.meta.env.ORDERS_URL", env: true},
+	{form: `os.environ["ORDERS_URL"]`, env: true},
+	{form: `os.environ.get("ORDERS_URL")`, env: true},
+	{form: `os.environ.get("ORDERS_URL", "http://localhost:3000")`, env: true},
+	{form: `os.getenv("ORDERS_URL")`, env: true},
+	{form: `os.getenv("ORDERS_URL", "http://localhost:3000")`, env: true},
+	{form: `System.getenv("ORDERS_URL")`, env: true},
+	{form: `Environment.GetEnvironmentVariable("ORDERS_URL")`, env: true},
+	{form: "env('ORDERS_URL')", env: true},
+	{form: "env('ORDERS_URL', 'http://localhost:3000')", env: true},
+	{form: `getenv("ORDERS_URL")`, env: true},
+	{form: `os.Getenv("ORDERS_URL")`, env: true},
+	{form: `ENV["ORDERS_URL"]`, env: true},
+	{form: `ENV.fetch("ORDERS_URL")`, env: true},
+	{form: `ENV.fetch("ORDERS_URL", "http://localhost:3000")`, env: true},
 	// config-service getters with an UPPER_SNAKE name
-	{"config.get('ORDERS_URL')", true},
-	{"config.get(ORDERS_URL)", true},
-	{"this.config.get('ORDERS_URL')", true},
-	{"configService.get('ORDERS_URL')", true},
-	{"this.configService.get<string>('ORDERS_URL')", true},
-	{"this.configService.getOrThrow<string>('ORDERS_URL')", true},
-	{"configService.getOrThrow('ORDERS_URL')", true},
-	{"cfg.get('ORDERS_URL', 'http://localhost:3000')", true},
-	{`settings.get("ORDERS_URL")`, true},
+	{form: "config.get('ORDERS_URL')", env: true},
+	{form: "config.get(ORDERS_URL)", env: true},
+	{form: "this.config.get('ORDERS_URL')", env: true},
+	{form: "configService.get('ORDERS_URL')", env: true},
+	{form: "this.configService.get<string>('ORDERS_URL')", env: true},
+	{form: "this.configService.getOrThrow<string>('ORDERS_URL')", env: true},
+	{form: "configService.getOrThrow('ORDERS_URL')", env: true},
+	{form: "cfg.get('ORDERS_URL', 'http://localhost:3000')", env: true},
+	{form: `settings.get("ORDERS_URL")`, env: true},
 	// value-preserving wrappers around a read
-	{"String(process.env.ORDERS_URL)", true},
-	{"new URL(process.env.ORDERS_URL)", true},
-	{"new URL(process.env.ORDERS_URL).origin", true},
-	{"new URL(process.env.ORDERS_URL).href", true},
-	{"new URL(process.env.ORDERS_URL).toString()", true},
-	{"process.env.ORDERS_URL.toString()", true},
-	{"process.env.ORDERS_URL.trim()", true},
-	{`process.env.ORDERS_URL.replace(/\/$/, '')`, true},
-	{"encodeURI(process.env.ORDERS_URL)", true},
-	{"`${process.env.ORDERS_URL}`", true},
-	{"String(this.configService.get<string>('ORDERS_URL'))", true},
-	{"new URL(config.get('ORDERS_URL')).origin", true},
-	{"String(new URL(process.env.ORDERS_URL).origin)", true},
+	{form: "String(process.env.ORDERS_URL)", env: true},
+	{form: "new URL(process.env.ORDERS_URL)", env: true},
+	{form: "new URL(process.env.ORDERS_URL).origin", env: true},
+	{form: "new URL(process.env.ORDERS_URL).href", env: true},
+	{form: "new URL(process.env.ORDERS_URL).toString()", env: true},
+	{form: "process.env.ORDERS_URL.toString()", env: true},
+	{form: "process.env.ORDERS_URL.trim()", env: true},
+	{form: `process.env.ORDERS_URL.replace(/\/$/, '')`, env: true},
+	{form: "encodeURI(process.env.ORDERS_URL)", env: true},
+	{form: "`${process.env.ORDERS_URL}`", env: true},
+	{form: "String(this.configService.get<string>('ORDERS_URL'))", env: true},
+	{form: "new URL(config.get('ORDERS_URL')).origin", env: true},
+	{form: "String(new URL(process.env.ORDERS_URL).origin)", env: true},
 	// any other callee is not an env read
-	{"redis.get(ORDERS_URL)", false},
-	{"redis.get('ORDERS_URL')", false},
-	{"cache.get('ORDERS_URL')", false},
-	{"this.redis.get('ORDERS_URL')", false},
-	{"localStorage.getItem('ORDERS_URL')", false},
-	{"sessionStorage.getItem(ORDERS_URL)", false},
-	{"Number(process.env.ORDERS_URL)", false},
-	{"parseInt(process.env.ORDERS_URL)", false},
-	{"parseInt(process.env.ORDERS_URL, 10)", false},
-	{"JSON.parse(process.env.ORDERS_URL)", false},
-	{"path.join(process.env.ORDERS_URL, 'a')", false},
-	{"axios.get(process.env.ORDERS_URL)", false},
-	{"fetch(process.env.ORDERS_URL)", false},
-	{"encodeURIComponent(process.env.ORDERS_URL)", false},
-	{"String(redis.get(ORDERS_URL))", false},
-	{"String(Number(process.env.ORDERS_URL))", false},
-	{"new URL('/a', process.env.ORDERS_URL)", false},
-	{"new URL(process.env.ORDERS_URL, base)", false},
-	{"myconfig.get('ORDERS_URL')", false},
-	{"config.fetch('ORDERS_URL')", false},
+	{form: "redis.get(ORDERS_URL)", env: false},
+	{form: "redis.get('ORDERS_URL')", env: false},
+	{form: "cache.get('ORDERS_URL')", env: false},
+	{form: "this.redis.get('ORDERS_URL')", env: false},
+	{form: "localStorage.getItem('ORDERS_URL')", env: false},
+	{form: "sessionStorage.getItem(ORDERS_URL)", env: false},
+	{form: "Number(process.env.ORDERS_URL)", env: false},
+	{form: "parseInt(process.env.ORDERS_URL)", env: false},
+	{form: "parseInt(process.env.ORDERS_URL, 10)", env: false},
+	{form: "JSON.parse(process.env.ORDERS_URL)", env: false},
+	{form: "path.join(process.env.ORDERS_URL, 'a')", env: false},
+	{form: "axios.get(process.env.ORDERS_URL)", env: false},
+	{form: "fetch(process.env.ORDERS_URL)", env: false},
+	{form: "encodeURIComponent(process.env.ORDERS_URL)", env: false},
+	{form: "String(redis.get(ORDERS_URL))", env: false},
+	{form: "String(Number(process.env.ORDERS_URL))", env: false},
+	{form: "new URL('/a', process.env.ORDERS_URL)", env: false},
+	{form: "new URL(process.env.ORDERS_URL, base)", env: false},
+	{form: "myconfig.get('ORDERS_URL')", env: false},
+	{form: "config.fetch('ORDERS_URL')", env: false},
+	// `+` after one env read, the same with and without spaces around it:
+	// a literal that starts a path, query or fragment is the call's path; a
+	// literal ':' and whatever follows is the port; a bare identifier is a
+	// path the code builds (base + path); a literal that starts with anything
+	// else, or another env read, extends the host: a template.
+	{form: `process.env.ORDERS_URL+'/v1'`, env: true, path: "/v1"},
+	{form: `process.env.ORDERS_URL+'?page=2'`, env: true, path: "?page=2"},
+	{form: `process.env.ORDERS_URL+'#top'`, env: true, path: "#top"},
+	{form: `process.env.ORDERS_URL+':'+'8080'`, env: true, port: true},
+	{form: `process.env.ORDERS_URL+':'+port`, env: true, port: true},
+	{form: `process.env.ORDERS_URL+':'+process.env.ORDERS_PORT`, env: true, port: true},
+	{form: `ORDERS_URL+':'+ORDERS_PORT`, env: true, port: true},
+	{form: `process.env.ORDERS_URL+path`, env: true},
+	{form: `process.env.ORDERS_URL+suffix`, env: true},
+	{form: `process.env.ORDERS_URL+tenant`, env: true},
+	{form: `process.env.ORDERS_URL+'v2'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL+'-x'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL+'.acme.com'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL+process.env.OTHER_URL`, env: false, glue: true},
+	{form: `ORDERS_URL+OTHER_URL`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL + '/v1'`, env: true, path: "/v1"},
+	{form: `process.env.ORDERS_URL + '?page=2'`, env: true, path: "?page=2"},
+	{form: `process.env.ORDERS_URL + '#top'`, env: true, path: "#top"},
+	{form: `process.env.ORDERS_URL + ':' + '8080'`, env: true, port: true},
+	{form: `process.env.ORDERS_URL + ':' + port`, env: true, port: true},
+	{form: `process.env.ORDERS_URL + ':' + process.env.ORDERS_PORT`, env: true, port: true},
+	{form: `ORDERS_URL + ':' + ORDERS_PORT`, env: true, port: true},
+	{form: `process.env.ORDERS_URL + path`, env: true},
+	{form: `process.env.ORDERS_URL + suffix`, env: true},
+	{form: `process.env.ORDERS_URL + tenant`, env: true},
+	{form: `process.env.ORDERS_URL + 'v2'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL + '-x'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL + '.acme.com'`, env: false, glue: true},
+	{form: `process.env.ORDERS_URL + process.env.OTHER_URL`, env: false, glue: true},
+	{form: `ORDERS_URL + OTHER_URL`, env: false, glue: true},
+	// a config-service getter inside a template literal
+	{form: "`${this.configService.get<string>('ORDERS_URL')}`", env: true},
+	{form: "`${this.configService.get<string>('ORDERS_URL')}/v1`", env: true, path: "/v1"},
 }
 
 func TestClassifyCallBase_EnvReadForms(t *testing.T) {
@@ -86,6 +131,9 @@ func TestClassifyCallBase_EnvReadForms(t *testing.T) {
 		}
 		if !c.env && (kind == SymEnv || kind == SymConfig) {
 			t.Errorf("%s -> %v %q, want no symbol: the callee is not an env or config accessor", c.form, kind, key)
+		}
+		if c.glue && kind != SymUnknown {
+			t.Errorf("%s -> %v %q, want unknown: the text after the read extends the host", c.form, kind, key)
 		}
 	}
 }
@@ -98,6 +146,12 @@ func TestCallAddress_EnvReadForms(t *testing.T) {
 		}
 		if !c.env && a.env != "" {
 			t.Errorf("%s -> env %q, want none", c.form, a.env)
+		}
+		if c.env && ((c.path != "" && a.path != c.path) || a.hasPort != c.port) {
+			t.Errorf("%s -> path %q port %v, want path %q port %v", c.form, a.path, a.hasPort, c.path, c.port)
+		}
+		if c.glue && (!a.template || a.bad == "") {
+			t.Errorf("%s -> template %v bad %q, want a template the parser refuses", c.form, a.template, a.bad)
 		}
 	}
 }
