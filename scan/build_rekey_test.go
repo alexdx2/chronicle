@@ -35,6 +35,11 @@ func fakeAnswers(t *testing.T, answers map[string]string) llm.Backend {
 // name was not, so one file was asked for under two keys and its node was
 // re-keyed back and forth; an edge from the class to itself was written twice
 // under two spellings, and the next re-key brought both to one edge key.
+//
+// No replay check here: BuildSnapshot works in a database restored from the
+// base snapshot, which carries no journal, and removes it when done. The same
+// shape is replayed (journal verify) on both update paths in
+// e2e.TestUpdatePaths_FileTypeStatedOutsideTheRegistry.
 func TestBuildSnapshot_IncrementalFileTypeStatedOutsideTheRegistry(t *testing.T) {
 	const client = "Services/PricingClient.cs"
 	const controller = "Controllers/OrdersController.cs"

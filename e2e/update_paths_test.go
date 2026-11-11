@@ -734,3 +734,76 @@ func TestUpdatePaths_FileTypeStatedOutsideTheRegistry(t *testing.T) {
 		})
 	}
 }
+
+// A file whose reading states no type for the file while one of its facts does
+// (an endpoint, from a controller), and whose class is named by itself and by
+// a controller that injects it. The file's own facts and a reference by name
+// derived the type separately, so the node was re-keyed provider -> controller
+// -> provider … four times in the first scan and twice more in the next, and
+// ended under another key than the same answer with the type on the file.
+//
+// Through two full scans: no node_rekey event at all, one node under the key
+// the file-level variant gives, and a journal that replays to the live graph
+// after each scan.
+func TestFullScanTwice_FileTypeStatedOnlyByAFact(t *testing.T) {
+	const client = "Services/PricingClient.cs"
+	const controller = "Controllers/OrdersController.cs"
+	const clientKey = "code:controller:tom-and-jerry:services/pricing-client"
+	clientFacts := []any{
+		map[string]any{"kind": "endpoint", "method": "GET", "target": "/prices", "from_type": "controller"},
+		map[string]any{"kind": "calls_service", "method": "GetQuoteAsync", "to": "PricingClient"},
+		map[string]any{"kind": "calls_service", "method": "GetHistoryAsync", "to": "PricingClient"},
+	}
+	for name, clientAnswer := range map[string]map[string]any{
+		"type on a fact":   {"status": "extracted", "facts": clientFacts},
+		"type on the file": {"status": "extracted", "from_type": "controller", "facts": clientFacts},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newRepoStand(t, map[string]string{
+				"SalesApi.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <PropertyGroup>\n    <AssemblyName>SalesApi</AssemblyName>\n  </PropertyGroup>\n</Project>\n",
+				client:            "namespace SalesApi.Services;\n\npublic class PricingClient\n{\n    private readonly HttpClient _http;\n    public PricingClient(HttpClient http) => _http = http;\n    public async Task<PriceQuote> GetQuoteAsync(string sku) =>\n        (await _http.GetFromJsonAsync<PriceQuote>($\"/prices/{sku}\"))!;\n    public Task<PriceQuote> GetHistoryAsync(string sku) => GetQuoteAsync(sku);\n}\n",
+				controller:        "namespace SalesApi.Controllers;\n\n[ApiController]\n[Route(\"orders\")]\npublic class OrdersController : ControllerBase\n{\n    private readonly PricingClient _pricing;\n    public OrdersController(PricingClient pricing) => _pricing = pricing;\n\n    [HttpGet]\n    public IActionResult List() => Ok();\n}\n",
+			}, map[string]map[string]any{
+				client: clientAnswer,
+				controller: {"status": "extracted", "from_type": "controller", "facts": []any{
+					map[string]any{"kind": "endpoint", "method": "GET", "target": "/orders", "from_type": "controller"},
+					map[string]any{"kind": "injects", "to": "PricingClient"},
+				}},
+			})
+			for _, scan := range []string{"first scan", "second scan"} {
+				s.fullScan()
+				var rekeys int
+				if err := s.st.QueryRowScan(`SELECT COUNT(*) FROM journal_outbox WHERE kind = 'node_rekey'`, &rekeys); err != nil {
+					t.Fatal(err)
+				}
+				if rekeys != 0 {
+					t.Errorf("%s: %d node_rekey events in the journal, want 0", scan, rekeys)
+				}
+				nodes, err := s.st.ListNodes(store.NodeFilter{Domain: tjDomain})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var keys []string
+				for _, n := range nodes {
+					if strings.HasSuffix(n.NodeKey, ":services/pricing-client") {
+						keys = append(keys, n.NodeKey)
+					}
+				}
+				if len(keys) != 1 || keys[0] != clientKey {
+					t.Errorf("%s: nodes of %s = %v, want [%s]", scan, client, keys, clientKey)
+				}
+				on := true
+				edges, err := s.st.ListEdges(store.EdgeFilter{Active: &on})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range edges {
+					if e.FromNodeID == e.ToNodeID {
+						t.Errorf("%s: active edge from a node to itself: %s", scan, e.EdgeKey)
+					}
+				}
+				verifyJournal(t, s.g)
+			}
+		})
+	}
+}

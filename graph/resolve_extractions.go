@@ -609,18 +609,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	} else {
 		allScanned, _ = g.store.ListScanExtractions(revisionID, domainKey)
 	}
-	g.scanFileIndex = buildScanFileIndex(allScanned)
 	// The index answers "what type is the node of this file" for a reference
 	// from another file (or from the file to itself), and Phase 2 answers it
-	// for the file's own facts. Both read the same from_type, so both read it
-	// through the registry: with a raw "service" here and "provider" there the
-	// two asked ensureNodeID for one file under two keys, and the node was
-	// re-keyed back and forth while callers still held the key it had left.
-	for path, t := range g.scanFileIndex.byPath {
-		if t != "" {
-			g.scanFileIndex.byPath[path], _ = NormalizeNodeType(g.reg, "code", t)
-		}
-	}
+	// for the file's own facts. Both ask fileNodeType, so both give one key.
+	g.scanFileIndex = g.buildScanFileIndex(allScanned)
 	defer func() { g.scanFileIndex = scanFileIndex{} }()
 	g.restateFileNodes(domainKey, revisionID)
 
@@ -647,15 +639,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	}
 	var parentRetries []pendingParentFact
 	for _, ff := range allFiles {
-		// File-level from_type: API param > first fact > default "provider"
-		fileNodeType := ff.fromType
-		if fileNodeType == "" {
-			fileNodeType = fileNodeTypeFromFacts(ff.facts)
-		}
-		// The registry is the vocabulary: a model's "service" or "entry
-		// point" becomes the registry type it meant (NormalizeNodeType)
-		// before any key is minted from it.
-		fileNodeType, _ = NormalizeNodeType(g.reg, "code", fileNodeType)
+		// File-level from_type > first fact that states one > "provider",
+		// through the registry — the same answer the scan file index holds
+		// for this file (fileNodeType).
+		fileNodeType := g.fileNodeType(ff.fromType, ff.facts)
 		// Build the per-file import map: symbol → resolved file path (no ext).
 		// This allows provides/parent resolution to consult this file's imports first,
 		// making CONTAINS edges deterministic and immune to same-class-name collisions.
@@ -4874,20 +4861,31 @@ func flattenName(name string) string {
 type scanFileIndex struct {
 	byClassName map[string]string // PascalCase class name → file_path
 	byStem      map[string]string // normalized file stem → file_path
-	byPath      map[string]string // file_path → from_type hint
+	byPath      map[string]string // file_path → type of the file's node (fileNodeType); "" = the reading says nothing
+	typeStated  map[string]bool   // file_path → the reading states a type for the file itself
 }
 
-func buildScanFileIndex(extractions []store.ExtractionRow) scanFileIndex {
+// buildScanFileIndex indexes the readings a resolve works from. The type it
+// holds for a file is fileNodeType of that file's reading — derived here, from
+// the row's from_type and facts, by the function the per-file loop uses.
+func (g *Graph) buildScanFileIndex(extractions []store.ExtractionRow) scanFileIndex {
 	idx := scanFileIndex{
 		byClassName: make(map[string]string),
 		byStem:      make(map[string]string),
 		byPath:      make(map[string]string),
+		typeStated:  make(map[string]bool),
 	}
 	for _, ext := range extractions {
 		if ext.FilePath == "" {
 			continue
 		}
-		idx.byPath[ext.FilePath] = ext.FromType
+		var facts []Fact
+		if ext.FromType == "" && ext.FactsJSON != "" {
+			// Unparseable facts are no facts: the per-file loop skips such a row.
+			_ = json.Unmarshal([]byte(normalizeFacts(ext.FactsJSON)), &facts)
+		}
+		idx.byPath[ext.FilePath] = g.fileNodeType(ext.FromType, facts)
+		idx.typeStated[ext.FilePath] = ext.FromType != ""
 		stem := inferNameFromPath(ext.FilePath)
 		idx.byStem[strings.ToLower(stem)] = ext.FilePath
 		idx.byStem[flattenName(stem)] = ext.FilePath
@@ -5201,8 +5199,8 @@ func (g *Graph) restateFileNodes(domainKey string, revisionID int64) {
 		return
 	}
 	paths := make([]string, 0, len(g.scanFileIndex.byPath))
-	for path, t := range g.scanFileIndex.byPath {
-		if t != "" {
+	for path, stated := range g.scanFileIndex.typeStated {
+		if stated {
 			paths = append(paths, path)
 		}
 	}
@@ -5339,6 +5337,30 @@ func (g *Graph) SaveFileExtractionWithVote(revisionID int64, domain, filePath, s
 	blob, _ := gitutil.FileBlobSHA(ProjectRoot(), filePath)
 	id, _, err := g.store.SaveExtractionAt(revisionID, domain, filePath, blob, status, fromType, factsJSON, errorMsg, role, voteGroup, voteIndex)
 	return id, err
+}
+
+// fileNodeType is the type of the node a file's reading describes — the one
+// answer for every reader: the scan file index (a reference to the file from
+// anywhere, by class name, stem or path) and the per-file loop (the file's own
+// facts). The file-level from_type, else the first type one of its facts
+// states, else the default for a file that has facts (fileNodeTypeFromFacts);
+// then through the registry (NormalizeNodeType), so a model's "service" is the
+// provider it meant. Two readers deriving it separately is how one file was
+// asked for under two keys and its node re-keyed back and forth.
+//
+// "" means the reading says nothing about the file: no type and no facts.
+// Nothing keys a node of its own from such a reading; a reference by name may
+// still infer a type from the name.
+func (g *Graph) fileNodeType(fromType string, facts []Fact) string {
+	t := fromType
+	if t == "" {
+		if len(facts) == 0 {
+			return ""
+		}
+		t = fileNodeTypeFromFacts(facts)
+	}
+	t, _ = NormalizeNodeType(g.reg, "code", t)
+	return t
 }
 
 func fileNodeTypeFromFacts(facts []Fact) string {
