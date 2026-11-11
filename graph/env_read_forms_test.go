@@ -118,6 +118,14 @@ var envReadForms = []struct {
 	{form: `process.env.ORDERS_URL + '.acme.com'`, env: false, glue: true},
 	{form: `process.env.ORDERS_URL + process.env.OTHER_URL`, env: false, glue: true},
 	{form: `ORDERS_URL + OTHER_URL`, env: false, glue: true},
+	// a literal path, then identifiers or literals: the same path with and
+	// without spaces (identifiers are appended as the segments they build)
+	{form: `process.env.ORDERS_URL+'/v1/'+id`, env: true, path: "/v1/id"},
+	{form: `process.env.ORDERS_URL + '/v1/' + id`, env: true, path: "/v1/id"},
+	{form: `process.env.ORDERS_URL+'/v1/'+id+'/items'`, env: true, path: "/v1/id/items"},
+	{form: `process.env.ORDERS_URL + '/v1/' + id + '/items'`, env: true, path: "/v1/id/items"},
+	{form: `process.env.ORDERS_URL+':'+process.env.ORDERS_PORT+'/x'+id`, env: true, port: true, path: "/xid"},
+	{form: `process.env.ORDERS_URL + ':' + process.env.ORDERS_PORT + '/x' + id`, env: true, port: true, path: "/xid"},
 	// a config-service getter inside a template literal
 	{form: "`${this.configService.get<string>('ORDERS_URL')}`", env: true},
 	{form: "`${this.configService.get<string>('ORDERS_URL')}/v1`", env: true, path: "/v1"},

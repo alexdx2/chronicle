@@ -341,6 +341,9 @@ type callAddress struct {
 	hasPort bool
 	// path is what follows the host and port: "/orders?x=1", "" when nothing does.
 	path string
+	// pathLit is the first literal of a path built by concatenation (`'/v1'` in
+	// `X + '/v1' + id`): the part of the path the source spells out.
+	pathLit string
 	// template: an env variable in host position with something glued to it.
 	template bool
 	// bad says why the target is no address at all: a template in host
@@ -618,13 +621,31 @@ func plusAddress(raw string) (callAddress, bool) {
 		head.hasPort = true
 		for i := 3; i < len(ops); i++ {
 			if plusOperandKind(ops[i]) == plusPath {
-				head.path = cleanCallTarget(strings.Join(ops[i:], "+"))
+				head.path = plusPathText(ops[i:])
+				head.pathLit = cleanCallTarget(ops[i])
 				break
 			}
 		}
 		return head, true
+	case plusPath:
+		// A literal path, then identifiers or literals: the path the code
+		// builds, the same with and without spaces around each sign.
+		head.path = plusPathText(ops[1:])
+		head.pathLit = cleanCallTarget(ops[1])
+		return head, true
 	}
-	return callAddress{}, false // a literal path: the cleaned text says it
+	return callAddress{}, false
+}
+
+// plusPathText joins the operands of a path chain into one path: quotes and
+// the whitespace around each operand go, the operands are written one after
+// the other (`'/v1/' + id + '/items'` is "/v1/id/items").
+func plusPathText(ops []string) string {
+	var b strings.Builder
+	for _, op := range ops {
+		b.WriteString(cleanCallTarget(op))
+	}
+	return b.String()
 }
 
 var (

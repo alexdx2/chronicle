@@ -1323,6 +1323,12 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if p := extractPathFromURL(fact.Target); p != "" {
 			assertSubstring = p
 		}
+		if a := callAddressOf(fact.Target); a.env != "" && a.pathLit != "" && strings.HasPrefix(a.path, a.pathLit) {
+			assertSubstring = extractPathFromURL(a.pathLit) // the part of the path the source spells out
+			if assertSubstring == "" {
+				assertSubstring = a.pathLit
+			}
+		}
 		assertCtx := "fetch"
 		if tgt.cfg != nil && tgt.codeText != "" {
 			// The host came from a config file: the calling line holds the
