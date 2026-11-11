@@ -2975,7 +2975,13 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// B6: the C1 box counts the services the C2 of this domain draws. The
 	// box's stats exist only now (groupStatsFor, above).
 	if spec.Layout.Preset == "c1" {
-		if err := alignC1ServiceCount(st, view, domain); err != nil {
+		own := map[string]bool{} // services the box counted: its own, drawn members
+		for id, g := range memberGroup {
+			if n := nodeByID[id]; g == domain && n != nil && n.Layer == "service" && n.NodeType == "service" && !hiddenMembers[id] {
+				own[n.NodeKey] = true
+			}
+		}
+		if err := alignC1ServiceCount(st, view, domain, own); err != nil {
 			return nil, err
 		}
 	}
@@ -3575,17 +3581,15 @@ func externalOptsFor(nodeByID map[int64]*store.NodeRow, domain string) manifestk
 // alignC1ServiceCount makes the system box count the services the C2 of the
 // same domain draws. C2's post-rules (empty, unowned, ...) hide services the
 // raw member count still holds ("6 services" over 5 cards), so the C2 is
-// built and its drawn service groups are the truth; the box loses every
-// service of its own that C2 does not draw. A service already carved out of
-// the box (pinned, its own group on this view) was never in the count.
-func alignC1ServiceCount(st *store.Store, view *View, domain string) error {
+// built and its drawn service groups are the truth. The count is the
+// intersection of the box's own members (own: what groupStatsFor counted)
+// and the services C2 draws; a service the box never counted (filtered out,
+// carved out by a pin) cannot change it.
+func alignC1ServiceCount(st *store.Store, view *View, domain string, own map[string]bool) error {
 	var box *VGroup
-	carved := map[string]bool{}
 	for i := range view.Groups {
 		if view.Groups[i].Key == domain {
 			box = &view.Groups[i]
-		} else if view.Groups[i].Kind == "service" {
-			carved[view.Groups[i].Key] = true
 		}
 	}
 	if box == nil || box.Stats["services"] == 0 {
@@ -3595,28 +3599,16 @@ func alignC1ServiceCount(st *store.Store, view *View, domain string) error {
 	if err != nil {
 		return err
 	}
-	drawn := map[string]bool{}
+	count := 0
 	for _, g := range c2.Groups {
-		if g.Kind == "service" {
-			drawn[g.Key] = true
+		if g.Kind == "service" && own[g.Key] {
+			count++
 		}
 	}
-	nodes, err := st.ListNodes(store.NodeFilter{Domain: domain, Layer: "service", NodeType: "service"})
-	if err != nil {
-		return err
-	}
-	retired, err := st.RetiredNodeIDs(domain)
-	if err != nil {
-		return err
-	}
-	for _, n := range nodes {
-		if (n.Status != "active" && n.Status != "stale") || retired[n.NodeID] || carved[n.NodeKey] || drawn[n.NodeKey] {
-			continue
-		}
-		box.Stats["services"]--
-	}
-	if box.Stats["services"] <= 0 {
+	if count == 0 {
 		delete(box.Stats, "services")
+	} else {
+		box.Stats["services"] = count
 	}
 	return nil
 }

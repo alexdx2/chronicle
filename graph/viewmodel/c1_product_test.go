@@ -257,3 +257,25 @@ func TestC1_ServiceCountMatchesC2(t *testing.T) {
 		t.Fatalf("c1 box services: %+v want %d", g, cards)
 	}
 }
+
+// A C1 spec that filters a service out of the box: that service was never in
+// the box count, so being empty on C2 must not take another off.
+func TestC1_FilteredEmptyServiceDoesNotShrinkCount(t *testing.T) {
+	f := newPRFixture(t)
+	f.nodeMeta("ui:product:d:shop", "ui", "product", "Shop", "", `{"declared_by":"manifest"}`)
+	for _, n := range []string{"a", "b", "c", "d", "e", "x"} {
+		f.node("service:service:d:"+n, "service", "service", n, n+"/package.json")
+	}
+	for _, n := range []string{"a", "b", "c", "d", "e"} { // x owns nothing: empty on C2
+		f.node("code:controller:d:"+n+"/src/c", "code", "controller", "k"+n, n+"/src/c.ts")
+	}
+	spec := PresetSpec("c1", "d", "")
+	spec.Filter = &FilterSpec{Name: "[^x]*"}
+	v, err := BuildView(f.st, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := c1Group(v, "d"); g == nil || g.Stats["services"] != 5 {
+		t.Fatalf("box services: %+v want 5", g)
+	}
+}

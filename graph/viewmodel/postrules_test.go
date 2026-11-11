@@ -693,3 +693,47 @@ func TestC2_NoiseExternalHidden(t *testing.T) {
 		}
 	}
 }
+
+// Transport is printed on the arrow only when the graph states it.
+func TestArrowTransport_OnlyWhenStated(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:provider:d:a/src/p", "code", "provider", "P", "a/src/p.ts")
+	f.nodeMeta("contract:topic:d:viaedge", "contract", "topic", "viaedge", "", `{}`)
+	f.nodeMeta("contract:topic:d:vianode", "contract", "topic", "vianode", "", `{"transport":"nats"}`)
+	f.nodeMeta("contract:topic:d:bare", "contract", "topic", "bare", "", `{}`)
+	for _, tp := range []string{"viaedge", "vianode", "bare"} {
+		meta := "{}"
+		if tp == "viaedge" {
+			meta = `{"transport":"nats"}`
+		}
+		key := "code:provider:d:a/src/p->contract:topic:d:" + tp + ":PUBLISHES_TOPIC"
+		if _, err := f.st.UpsertEdge(store.EdgeRow{EdgeKey: key, FromNodeID: f.ids["code:provider:d:a/src/p"], ToNodeID: f.ids["contract:topic:d:"+tp],
+			FromNodeKey: "code:provider:d:a/src/p", ToNodeKey: "contract:topic:d:" + tp, EdgeType: "PUBLISHES_TOPIC", DerivationKind: "hard", Active: true,
+			Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: meta, LastSeenRevisionID: f.rev}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, err := BuildPreset(f.st, "c3", "d", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := RenderText(v)
+	for tp, want := range map[string]string{"viaedge": "P → viaedge: pub (nats)", "vianode": "P → vianode: pub (nats)", "bare": "P → bare: pub"} {
+		found := false
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "P → "+tp+": pub") {
+				found = true
+				if tp == "bare" && strings.Contains(line, "(") && strings.Contains(line, "pub (") {
+					t.Errorf("bare topic must print no transport: %q", line)
+				}
+				if !strings.Contains(line, want) {
+					t.Errorf("%s: line %q want %q", tp, line, want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: no arrow line in:\n%s", tp, out)
+		}
+	}
+}
