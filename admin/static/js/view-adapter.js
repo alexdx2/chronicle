@@ -289,6 +289,8 @@ function adaptView(view, baseLookup) {
       _expandable: (g.kind === 'product' || g.kind === 'unassigned') && stats.services > 0 && preset === 'c2',
       _unassigned: g.kind === 'unassigned',
       _note: g.note || '',
+      // A collapsed card's provenance line, when the server computed one.
+      _signal: g.signal === undefined ? undefined : (g.signal || ''),
     });
   });
   // A view with columns places every card: free nodes (infra on C1) go centre.

@@ -56,24 +56,89 @@ let layerColorCache = null;
 // healthy element says nothing; the bar is absolute, never relative to
 // the rest of the graph, so a uniformly weak graph lights up everywhere.
 const EVIDENCE_BAR = 0.5;
-function nodeSignalLine(d, esc) {
-  // A server that computes the line (VNode.signal, rev4) is the single
-  // source: print it as is — empty means healthy. The branch below is the
-  // fallback for older payloads that carry no `signal` field.
+// nodeSignalText: the plain signal text of a card ('' = healthy). A server
+// that computes the line (VNode.signal, rev4) is the single source: it is
+// printed as is — empty means healthy. The branch below is the fallback for
+// older payloads that carry no `signal` field.
+export function nodeSignalText(d) {
   if (typeof d._signal === 'string') {
-    if (!d._signal) return '';
-    return '<div class="nht-type nht-signal">' + esc(d._signal) + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
+    return d._signal ? d._signal + (d._evidenceRef ? ' · ' + d._evidenceRef : '') : '';
   }
   const parts = [];
-  if (d.status && d.status !== 'active') parts.push(esc(d.status));
+  if (d.status && d.status !== 'active') parts.push(d.status);
   let c = d.trust_score;
   if (!c && d.confidence > 0) c = d.confidence;
   c = c || 0;
   if (c < EVIDENCE_BAR) parts.push('confidence ' + Math.round(c * 100) + '%');
   if (!d._evidenceCount) parts.push('no evidence');
   if (!parts.length) return '';
-  return '<div class="nht-type nht-signal">' + parts.join(' · ') + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
+  return parts.join(' · ') + (d._evidenceRef ? ' · ' + d._evidenceRef : '');
 }
+function nodeSignalLine(d, esc) {
+  const t = nodeSignalText(d);
+  return t ? '<div class="nht-type nht-signal">' + esc(t) + '</div>' : '';
+}
+// Does the card say anything about its signal at all? A card the server
+// computed a signal for, or an older payload carrying a numeric confidence.
+function cardCarriesSignal(d) {
+  return typeof d._signal === 'string' || (typeof d.confidence === 'number' && !d._vgroup);
+}
+// nodeHasDoubt: the mark on the card (class has-signal). The same notion of
+// doubt as the Go side (render.go nodeDoubt): a signal that is not just the
+// "declared" label — a card the manifest declared and no scan proved is
+// information, not doubt. The tooltip still prints that line.
+export const DECLARED_TEXT = 'declared';
+export function nodeHasDoubt(d) {
+  if (!cardCarriesSignal(d)) return false;
+  const t = d._signal !== undefined && typeof d._signal === 'string' ? d._signal : nodeSignalText(d);
+  return t !== '' && !t.endsWith(DECLARED_TEXT);
+}
+
+// ---- Fit modes ------------------------------------------------------------
+// Readable (default): the title never shrinks under MIN_TITLE_PX on screen —
+// a view bigger than the box is anchored top-left and panned. Fit all: the
+// whole view in the box, no lower limit.
+export const MIN_TITLE_PX = 9;
+export const TITLE_FONT_PX = 11;
+export const FIT_MODE_KEY = 'chronicle.fitMode';
+const MAX_FIT_SCALE = 1.5;
+
+// bounds = {bx, by, bw, bh} (padded content box); box = {width, height}.
+export function fitTransform(bounds, box, mode) {
+  const { bx, by, bw, bh } = bounds;
+  const fitScale = Math.min(box.width / bw, box.height / bh);
+  if (mode === 'all') {
+    const scale = Math.min(fitScale, MAX_FIT_SCALE);
+    return { scale, tx: box.width / 2 - (bx + bw / 2) * scale, ty: box.height / 2 - (by + bh / 2) * scale };
+  }
+  const floor = MIN_TITLE_PX / TITLE_FONT_PX;
+  const scale = Math.min(Math.max(fitScale, floor), MAX_FIT_SCALE);
+  if (fitScale >= floor) {
+    return { scale, tx: box.width / 2 - (bx + bw / 2) * scale, ty: box.height / 2 - (by + bh / 2) * scale };
+  }
+  return { scale, tx: -bx * scale + 0, ty: -by * scale + 0 }; // anchored top-left
+}
+// viewShare: visible area / view area (0..1) for a zoom transform {k,x,y}.
+export function viewShare(bounds, t, box) {
+  const { bx, by, bw, bh } = bounds;
+  const x0 = Math.max(bx, (0 - t.x) / t.k), x1 = Math.min(bx + bw, (box.width - t.x) / t.k);
+  const y0 = Math.max(by, (0 - t.y) / t.k), y1 = Math.min(by + bh, (box.height - t.y) / t.k);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  return ((x1 - x0) * (y1 - y0)) / (bw * bh);
+}
+// The indicator line; '' when the whole view is in the box.
+export function partialViewText(share) {
+  if (!(share < 0.995)) return '';
+  const pct = Math.max(share > 0 ? 1 : 0, Math.round(share * 100));
+  return 'Showing part of this view (' + pct + ' %) — drag to pan, or Fit all';
+}
+export function readFitMode() {
+  try { return localStorage.getItem(FIT_MODE_KEY) === 'all' ? 'all' : 'readable'; } catch (_) { return 'readable'; }
+}
+export function writeFitMode(mode) {
+  try { localStorage.setItem(FIT_MODE_KEY, mode === 'all' ? 'all' : 'readable'); } catch (_) { /* storage blocked: the choice lasts for this page only */ }
+}
+
 // Stroke dash of an arrow. A folded arrow (parts > 1) is judged by its parts'
 // proofs alone: dashed when most are unconfirmed or all are derived, never by
 // the weakest part's derivation. Same rule as render.go arrowWeak.
@@ -87,6 +152,17 @@ export function edgeDashOf(e) {
   if (typeof e.confidence === 'number' && e.confidence < 0.7) return '6,3';
   return null;
 }
+// The legend's dashed row, derived from the cases edgeDashOf handles. Each
+// case carries a probe arrow that edgeDashOf must dash; a jstest fails when
+// a case stops dashing or the legend text loses a phrase.
+export const DASH_CASES = [
+  { phrase: 'most parts unconfirmed', probe: { _parts: 4, _unconfirmed: 3, _derived: 0 } },
+  { phrase: 'all derived', probe: { _parts: 3, _unconfirmed: 0, _derived: 3 } },
+  { phrase: 'confidence below 70 %', probe: { derivation: 'direct', _evidenceCount: 2, confidence: 0.5 } },
+  { phrase: 'inferred', probe: { derivation: 'inferred', _evidenceCount: 2, confidence: 0.9 } },
+  { phrase: 'no evidence', probe: { derivation: 'direct', _evidenceCount: 0, confidence: 0.9 } },
+];
+export const DASH_LEGEND_TEXT = 'dashed = weak evidence: ' + DASH_CASES.map(c => c.phrase).join(', ');
 // A folded arrow that has an unconfirmed part says how its parts are known:
 // "6 confirmed, 4 unconfirmed". Same words as the text and mermaid renderers.
 function edgeCountsLine(e) {
@@ -116,6 +192,8 @@ export function edgeSignalLine(e, esc) {
 }
 
 export class GraphRenderer {
+  static get MIN_TITLE_PX() { return MIN_TITLE_PX; }
+
   constructor(container) {
     this._container = container;
     this._svg = null;
@@ -148,10 +226,14 @@ export class GraphRenderer {
     // compact: an inline figure (wiki page diagrams) — no pan/zoom, no
     // 500px floor; the SVG fits its content to the container box.
     compact = false,
+    fitMode = 'readable',
   }) {
     if (!this._container) return;
+    // The legend and the fit line are NOT children of this container (they
+    // live in its positioned parent), so emptying it does not remove them.
     this._container.innerHTML = '';
     this._currentEdges = null;
+    if (callbacks.onFit) callbacks.onFit('');
 
     if (!nodes || nodes.length === 0) {
       this._container.innerHTML =
@@ -298,8 +380,13 @@ export class GraphRenderer {
 
     const g = svg.append('g');
 
+    let fitBounds = null; // padded content box, set below for the full-size render
     const zoom = d3.zoom().scaleExtent([0.1, 4]).on('zoom', (event) => {
       g.attr('transform', event.transform);
+      // Readable fit: tell the page how much of the view is in the box.
+      if (fitBounds && fitMode !== 'all' && callbacks.onFit) {
+        callbacks.onFit(partialViewText(viewShare(fitBounds, event.transform, { width, height })));
+      }
     });
     if (!compact) svg.call(zoom);
     this._zoom = zoom;
@@ -316,20 +403,12 @@ export class GraphRenderer {
       const pad = 80;
       const bx = Math.min(...xs) - pad, by = Math.min(...ys) - pad;
       const bw = Math.max(...xs) - bx + pad * 2, bh = Math.max(...ys) - by + pad * 2;
-      // Fit everything when it stays readable (node text is 11px; below
-      // ~0.55 it turns to fuzz). Beyond that, keep 0.55 and center on the
-      // content — both edges are cut equally and panning is obvious. The
-      // old "fit the smaller dimension" rule cut off whole frames on the
-      // first paint, which read as a broken diagram.
-      const fitAll = Math.min(width / bw, height / bh);
-      // A view much wider than the canvas (a long row of cards) would
-      // otherwise sit mostly off-screen at 0.55: let it shrink to 0.25 so
-      // the whole shape is visible first, and let the reader zoom in.
-      const minScale = (bw > width * 1.5 || bh > height * 1.5) ? 0.25 : 0.55;
-      const scale = Math.min(Math.max(fitAll, minScale), 1.5);
-      const cx = bx + bw / 2, cy = by + bh / 2;
-      const tx = width / 2 - cx * scale;
-      const ty = height / 2 - cy * scale;
+      // Two fit modes (the view bar toggles them). Readable keeps card
+      // titles at MIN_TITLE_PX or more and anchors a bigger view top-left;
+      // Fit all shows the whole view whatever it costs in size.
+      fitBounds = { bx, by, bw, bh };
+      const fit = fitTransform(fitBounds, { width, height }, fitMode);
+      const scale = fit.scale, tx = fit.tx, ty = fit.ty;
       svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
     }
 
@@ -507,7 +586,7 @@ export class GraphRenderer {
     const nw = LAYOUT.nodeWidth, nh = LAYOUT.nodeHeight;
 
     const nodeG = g.selectAll('.node-g').data(simNodes).enter().append('g')
-      .attr('class', 'node-g')
+      .attr('class', d => 'node-g' + (nodeHasDoubt(d) ? ' has-signal' : ''))
       .attr('transform', d => `translate(${d.x},${d.y})`)
       .style('cursor', 'pointer');
 
@@ -552,6 +631,13 @@ export class GraphRenderer {
       .attr('stroke-dasharray', d => (d.status === 'stale' || d._renderMode === 'collapsed_group' || d._renderMode === 'badge' || d._foreign || d._unassigned) ? '4,2' : null)
       .style('stroke', d => { const k = strongestMark(d._marks); return k ? MARK_COLORS[k] : null; })
       .style('stroke-width', d => strongestMark(d._marks) ? '3px' : null);
+
+    // Signal mark: a 6 px dot on the card's top-right corner when the card
+    // is in doubt (nodeHasDoubt); the tooltip carries the line.
+    nodeG.filter(d => nodeHasDoubt(d)).append('circle')
+      .attr('class', 'signal-mark')
+      .attr('cx', nw / 2 - 3).attr('cy', -nh / 2 + 3).attr('r', 3)
+      .attr('fill', '#c25757').attr('stroke', '#fff').attr('stroke-width', 1);
 
     // Repo tag (federation) in the card's top-right corner: "@analytics".
     nodeG.filter(d => !!d._repo).append('text')
@@ -862,7 +948,7 @@ export class GraphRenderer {
       (d._vgroup && d._note ? '<div class="nht-type">' + esc(d._note) + '</div>' : '') +
       (d._pillsFull ? '<div class="nht-type">exposes ' + esc(d._pillsFull) + '</div>' : '') +
       (d._boundary ? '<div class="nht-type">outside this scope</div>' : '') +
-      (typeof d.confidence === 'number' && !d._vgroup ? nodeSignalLine(d, esc) : '') +
+      (cardCarriesSignal(d) ? nodeSignalLine(d, esc) : '') +
       '<div class="nht-hint">click — select · double-click — drill</div>';
     this._markLines(el, d._marks, d.node_key);
     el.style.display = 'block';

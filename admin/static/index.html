@@ -1055,7 +1055,14 @@ button,input,select,textarea{font-family:inherit}
         <!-- Grouping indicator: derived from the active spec (always truthful) -->
         <span data-testid="view-grouped-by" class="crumb-meta"
               x-text="'grouped by ' + viewGroupedByLabel()"></span>
+        <span data-testid="view-fit-toggle" style="display:inline-flex;gap:2px;margin-left:8px">
+          <button class="crumb" :class="{active: fitMode==='readable'}" @click="setFitMode('readable')" title="Keep card titles readable; pan a big view">Readable</button>
+          <button class="crumb" :class="{active: fitMode==='all'}" @click="setFitMode('all')" title="Show the whole view in the box">Fit all</button>
+        </span>
       </div>
+    </template>
+    <template x-if="viewActive && fitLine">
+      <div data-testid="view-fit-line" style="padding:3px 12px;font-size:10px;color:var(--text-muted);background:var(--card);border-bottom:1px solid var(--border)" x-text="fitLine"></div>
     </template>
 
     <!-- View notes (rev3 task 2): the engine explaining an empty or
@@ -1115,12 +1122,14 @@ button,input,select,textarea{font-family:inherit}
         </div>
       </template>
 
-      <div id="graph-canvas" style="flex:1;overflow:auto;position:relative"
+      <div style="flex:1;position:relative;display:flex;min-width:0;min-height:0">
+        <div id="graph-canvas" style="flex:1;overflow:auto;position:relative"
            @dragover.prevent="$event.dataTransfer.dropEffect='copy'"
            @drop.prevent="const k=$event.dataTransfer.getData('text/plain'); if(k && String(k).includes(':')) addPaletteNode(k)">
         <template x-if="loading.graph"><div class="loader" style="min-height:200px"><div class="spinner"></div> Loading graph data...</div></template>
+        </div>
         <!-- Floating legend + display toggles -->
-        <template x-if="graphMode==='tree' || graphMode==='explore'">
+        <template x-if="!viewActive && (graphMode==='tree' || graphMode==='explore')">
           <div class="graph-legend">
             <div class="legend-title">Legend</div>
             <template x-for="[cat, def] in Object.entries(edgeCategories)" :key="cat">
@@ -1145,6 +1154,21 @@ button,input,select,textarea{font-family:inherit}
               <input type="checkbox" :checked="showEdgeLabels" @change="showEdgeLabels=!showEdgeLabels;renderGraph()">
               <span>Edge labels</span>
             </label>
+          </div>
+        </template>
+        <!-- View legend (C2): lives OUTSIDE #graph-canvas, which the renderer empties on every render -->
+        <template x-if="viewActive">
+          <div class="graph-legend" data-testid="view-legend">
+            <div class="legend-title">Legend</div>
+            <div class="legend-row"><span class="legend-color" style="width:10px;height:10px;border-radius:2px" :style="'background:'+layerColor('service')+'40;border:1px solid '+layerColor('service')"></span><span>service</span></div>
+            <div class="legend-row"><span class="legend-color" style="width:10px;height:10px;border-radius:2px;background:#e8e2d8;border:1px dashed #9a8f7f"></span><span>external</span></div>
+            <div class="legend-row"><span class="legend-color" style="width:10px;height:10px;border-radius:2px" :style="'background:'+layerColor('contract')+'40;border:1px solid '+layerColor('contract')"></span><span>topic</span></div>
+            <div class="legend-row"><span class="legend-color" style="width:10px;height:10px;border-radius:2px" :style="'background:'+layerColor('infra')+'40;border:1px solid '+layerColor('infra')"></span><span>infrastructure</span></div>
+            <hr class="legend-sep">
+            <div class="legend-row"><span class="legend-color" style="width:18px;height:2px;background:#7db87d"></span><span>sync arrow</span></div>
+            <div class="legend-row"><span class="legend-color" style="width:18px;height:2px;background:#d4915e"></span><span>async arrow</span></div>
+            <div class="legend-row"><span style="display:inline-block;width:18px;height:0;border-top:2px dashed #888;flex-shrink:0"></span><span x-text="dashLegendText"></span></div>
+            <div class="legend-row"><span class="legend-color" style="width:6px;height:6px;border-radius:50%;background:#c25757"></span><span>doubt about this card (hover for the line)</span></div>
           </div>
         </template>
       </div>
@@ -1994,6 +2018,9 @@ function dashboard() {
     graphRepoFilter: '',
     allRepos: [],
     // View-engine state (Graph tab Level control: C1/C2/C3 presets + deps/impact/path pivots)
+    fitMode: 'readable',    // 'readable' | 'all' — remembered per browser (graph-renderer.js readFitMode)
+    fitLine: '',            // "Showing part of this view (P %)…" or ''
+    dashLegendText: '',     // legend's dashed row, derived from edgeDashOf's cases
     viewActive: false,      // true → Graph tab renders POST /api/view results through GraphRenderer
     viewLevel: 'all',       // 'all' | 'c1' | 'c2' | 'c3' | '' (custom spec via deep link / pivot)
     viewStack: [],          // [{spec, view, title, pristineSpec}] — breadcrumb = this stack
@@ -3813,6 +3840,14 @@ function dashboard() {
       if (location.hash !== h) history.replaceState(null, '', h);
     },
 
+    async setFitMode(mode) {
+      const R = await import('/js/graph-renderer.js');
+      this._fitLoaded = true;
+      this.fitMode = mode === 'all' ? 'all' : 'readable';
+      R.writeFitMode(this.fitMode);
+      await this.renderViewMode();
+    },
+
     async _getViewRenderer() {
       if (this.modeController && this.modeController.renderer) return this.modeController.renderer;
       if (!this._viewRenderer) {
@@ -3844,6 +3879,11 @@ function dashboard() {
       }
       const renderer = await this._getViewRenderer();
       if (!renderer) return;
+      {
+        const R = await import('/js/graph-renderer.js');
+        if (!this._fitLoaded) { this._fitLoaded = true; this.fitMode = R.readFitMode(); }
+        this.dashLegendText = R.DASH_LEGEND_TEXT;
+      }
       const adapted = ViewAdapter.adaptView(top.view, this.edgeCategoryLookup);
       // A list view (the flows lens): rows grouped by service, a row drills
       // into its flow's composition. No picture — the answer is the list.
@@ -3914,9 +3954,11 @@ function dashboard() {
           onGroupDblClick: (key, label) => self.onViewGroupDblClick(key, label),
           onBackgroundClick: () => { self.selectedNode = null; self.nodeEvidence = null; self.selectedEdge = null; self.edgeEvidence = null; if (self._live) self._live.reportSoon(); },
           onEdgeClick: (e) => self.onViewEdgeClick(e),
+          onFit: (line) => { self.fitLine = line; },
         },
         edgeCategoryLookup: lookup,
         showEdgeLabels: this.showEdgeLabels,
+        fitMode: this.fitMode,
         rankDir: adapted.rankDir,
         groupMeta: adapted.groupMeta || {},
       });
