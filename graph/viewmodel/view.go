@@ -123,6 +123,11 @@ type VGroup struct {
 	Inferred bool      `json:"inferred,omitempty"`
 	Note     string    `json:"note,omitempty"`
 	Marks    []MarkRef `json:"marks,omitempty"`
+	// Signal is the provenance line of the service node this card stands
+	// for (nodeProvenanceText), so a collapsed service card says what a
+	// component card would. Empty for healthy cards and for groups that are
+	// not a service.
+	Signal string `json:"signal,omitempty"`
 }
 
 // VNode is a node card. Endpoint pills come from EXPOSES_ENDPOINT edges and
@@ -2450,6 +2455,23 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 		}
 		return sum
+	}
+
+	// A service card carries the provenance line of its own node, computed
+	// here where the node row and its evidence are still in scope.
+	for i := range view.Groups {
+		g := &view.Groups[i]
+		if g.Kind != "service" {
+			continue
+		}
+		gn := nodeByKey[g.Key]
+		if gn == nil {
+			continue
+		}
+		var vn VNode
+		nodeProvenance(&vn, gn, nodeEvidence(gn.NodeID))
+		vn.Type, vn.Layer, vn.Key = gn.NodeType, gn.Layer, gn.NodeKey
+		g.Signal = nodeProvenanceText(&vn)
 	}
 
 	// Fact quality is measured on the graph edges, before the arrows are

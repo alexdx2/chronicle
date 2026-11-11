@@ -194,7 +194,7 @@ func TestBuildView_C2OfRetiredStaleAndManual(t *testing.T) {
 	const want = "# C2 — d\n" +
 		"level: c2 · domain: d · 1 groups · 0 nodes · 0 arrows · 1 hidden\n" +
 		"\n" +
-		"## shop-api (service) — 4 components\n" +
+		"## shop-api (service) — 4 components no evidence\n" +
 		"\n" +
 		"## Hidden\n" +
 		"- 1 provider — retired: retired.service\n"

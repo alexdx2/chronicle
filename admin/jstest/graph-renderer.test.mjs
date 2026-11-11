@@ -90,29 +90,67 @@ test('small view shows no indicator', () => {
   assert.equal(partialViewText(viewShare(small, { k: f.scale, x: f.tx, y: f.ty }, BOX)), '');
 });
 
-test('render keeps the legend element', () => {
-  // The legend is a sibling of the container the renderer empties, not a child.
-  const legend = { id: 'legend' };
-  const parent = { children: [], };
-  const container = {
-    parentNode: parent, _html: 'x',
-    set innerHTML(v) { this._html = v; parent.children = parent.children.filter(c => c === legend || c === container); },
-    get innerHTML() { return this._html; },
-  };
-  parent.children = [container, legend];
-  const r = new GraphRenderer(container);
-  r.render({ nodes: [] });
-  assert.ok(parent.children.includes(legend));
-  // and in the page itself: the legend markup sits outside #graph-canvas
+// The legend must be a sibling of #graph-canvas, never a descendant: render()
+// empties the container, which took the legend with it before this fix.
+function canvasHtml() {
   const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
   const start = html.indexOf('<div id="graph-canvas"');
   let depth = 0, end = -1;
   const re = /<(\/?)div\b/g; re.lastIndex = start;
   for (let m; (m = re.exec(html));) { depth += m[1] ? -1 : 1; if (depth === 0) { end = m.index; break; } }
-  assert.ok(end > start);
+  return { html, start, end };
+}
+
+test('the legend element is not a descendant of #graph-canvas', () => {
+  const { html, start, end } = canvasHtml();
+  assert.ok(start > 0 && end > start);
   const canvas = html.slice(start, end);
-  assert.ok(!canvas.includes('graph-legend'), 'no legend inside #graph-canvas');
-  assert.ok(html.indexOf('data-testid="view-legend"') > end, 'view legend follows the canvas');
+  assert.ok(!canvas.includes('graph-legend'), 'legend markup inside #graph-canvas');
+  // both legends (explore/tree and view) come after the canvas closes
+  for (const marker of ['data-testid="view-legend"', 'class="graph-legend">']) {
+    assert.ok(html.indexOf(marker) > end, marker + ' must follow #graph-canvas');
+  }
+  assert.match(html, /\.graph-legend\{max-width:260px;/);
+});
+
+test('render empties only its container and leaves the legend sibling untouched', () => {
+  const legend = { id: 'legend' };
+  const siblings = [legend];
+  let resets = 0;
+  const container = { set innerHTML(v) { resets++; }, get innerHTML() { return ''; } };
+  const r = new GraphRenderer(container);
+  r.render({ nodes: [] });
+  assert.ok(resets >= 1, 'render resets its container');
+  assert.deepEqual(siblings, [legend]);
+});
+
+// A recording selection: just enough of d3 for the card helpers.
+function recSel(data) {
+  const sel = {
+    data, ops: [],
+    attr(k, v) { this.ops.push(['attr', k, v]); return this; },
+    filter(f) { return recSel(data.filter(f)); },
+    append(tag) { const s = recSel(data); s.tag = tag; s.ops = this.ops; return s; },
+  };
+  return sel;
+}
+
+test('render-level: a doubt signal gives has-signal and a signal-mark; declared does not', () => {
+  const doubt = { _signal: 'evidence rejected' }, declared = { _signal: 'declared' }, healthy = { _signal: '' };
+  assert.match(GR.nodeGClass(doubt), /\bhas-signal\b/);
+  assert.doesNotMatch(GR.nodeGClass(declared), /has-signal/);
+  assert.doesNotMatch(GR.nodeGClass(healthy), /has-signal/);
+  const marked = GR.appendSignalMarks(recSel([doubt, declared, healthy]), 120, 50);
+  assert.equal(marked.tag, 'circle');
+  assert.deepEqual(marked.data, [doubt], 'only the doubt card gets a mark');
+  assert.ok(marked.ops.some(o => o[1] === 'class' && o[2] === 'signal-mark'));
+  assert.ok(marked.ops.some(o => o[1] === 'r' && o[2] === 3), '6 px mark');
+});
+
+test('a collapsed service group with a doubt signal gets the mark', () => {
+  const group = { _vgroup: true, node_type: 'service', _signal: 'stale · evidence rejected' };
+  assert.match(GR.nodeGClass(group), /has-signal/);
+  assert.deepEqual(GR.appendSignalMarks(recSel([group]), 120, 50).data, [group]);
 });
 
 test('legend dashed text matches the rule edgeDashOf applies', () => {

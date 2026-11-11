@@ -288,3 +288,35 @@ func TestFoldedArrow_CoveredTwinFoldsIntoItsCall(t *testing.T) {
 		t.Errorf("confirmed %d unconfirmed %d derived %d, want 1/1/0 (the structural twin confirms the call it covers; the row-less call is unconfirmed)", call.Confirmed, call.Unconfirmed, call.Derived)
 	}
 }
+
+// A collapsed service card carries the provenance line of its own node.
+func TestProvenance_ServiceGroupCarriesItsSignal(t *testing.T) {
+	f := newPRFixture(t)
+	a := f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("service:service:d:b", "service", "service", "b", "b/package.json")
+	f.node("code:provider:d:a/src/client", "code", "provider", "client", "a/src/client.ts")
+	f.edge("code:provider:d:a/src/client", "service:service:d:b", "CALLS_SERVICE")
+	f.proven("service:service:d:b")
+	if _, err := f.st.AddEvidence(store.EvidenceRow{TargetKind: "node", NodeID: a, SourceKind: "file", FilePath: "a/package.json",
+		ExtractorID: "chronicle-scan", ExtractorVersion: "1", Confidence: 0.1, EvidenceStatus: "valid", EvidencePolarity: "positive",
+		VerificationStatus: "rejected", Metadata: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, g := range v.Groups {
+		got[g.Key] = g.Signal
+	}
+	if !strings.HasSuffix(got["service:service:d:a"], "evidence rejected") {
+		t.Errorf("service a signal = %q, want ...evidence rejected (groups: %v)", got["service:service:d:a"], got)
+	}
+	if got["service:service:d:b"] != "" {
+		t.Errorf("healthy service b signal = %q, want empty", got["service:service:d:b"])
+	}
+	if txt := RenderText(v); !strings.Contains(txt, "evidence rejected") {
+		t.Errorf("text render lacks the group signal:\n%s", txt)
+	}
+}

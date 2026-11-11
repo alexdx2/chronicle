@@ -295,3 +295,15 @@ test('edgeTrustLine: a single arrow prints its number, 0 reads 0%', () => {
   assert.equal(edgeTrustLine({ parts: 1, trust: 0.9, confidence: 0.9 }).text, 'confidence 90%');
   assert.equal(edgeTrustLine({ parts: 0, trust: 0, confidence: 0 }).text, 'confidence 0%');
 });
+
+test('adaptView: a collapsed service group carries its signal into _signal', () => {
+  const view = baseView({
+    groups: [
+      { key: 'service:service:d:a', name: 'a', kind: 'service', stats: {}, signal: 'stale · evidence rejected' },
+      { key: 'service:service:d:b', name: 'b', kind: 'service', stats: {} },
+    ],
+  });
+  const byKey = Object.fromEntries(adaptView(view, {}).nodes.map(n => [n.node_key, n]));
+  assert.equal(byKey['service:service:d:a']._signal, 'stale · evidence rejected');
+  assert.equal(byKey['service:service:d:b']._signal, undefined);
+});

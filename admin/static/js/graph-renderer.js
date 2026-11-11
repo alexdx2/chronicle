@@ -94,6 +94,17 @@ export function nodeHasDoubt(d) {
   return t !== '' && !t.endsWith(DECLARED_TEXT);
 }
 
+// nodeGClass / appendSignalMarks: the card <g> class and the 6 px dot on its
+// top-right corner for a card in doubt (nodeHasDoubt). Exported so a jstest
+// can drive them with a recording selection (d3 is a CDN global, not in node).
+export function nodeGClass(d) { return 'node-g' + (nodeHasDoubt(d) ? ' has-signal' : ''); }
+export function appendSignalMarks(nodeG, nw, nh) {
+  return nodeG.filter(d => nodeHasDoubt(d)).append('circle')
+    .attr('class', 'signal-mark')
+    .attr('cx', nw / 2 - 3).attr('cy', -nh / 2 + 3).attr('r', 3)
+    .attr('fill', '#c25757').attr('stroke', '#fff').attr('stroke-width', 1);
+}
+
 // ---- Fit modes ------------------------------------------------------------
 // Readable (default): the title never shrinks under MIN_TITLE_PX on screen —
 // a view bigger than the box is anchored top-left and panned. Fit all: the
@@ -586,7 +597,7 @@ export class GraphRenderer {
     const nw = LAYOUT.nodeWidth, nh = LAYOUT.nodeHeight;
 
     const nodeG = g.selectAll('.node-g').data(simNodes).enter().append('g')
-      .attr('class', d => 'node-g' + (nodeHasDoubt(d) ? ' has-signal' : ''))
+      .attr('class', nodeGClass)
       .attr('transform', d => `translate(${d.x},${d.y})`)
       .style('cursor', 'pointer');
 
@@ -632,12 +643,7 @@ export class GraphRenderer {
       .style('stroke', d => { const k = strongestMark(d._marks); return k ? MARK_COLORS[k] : null; })
       .style('stroke-width', d => strongestMark(d._marks) ? '3px' : null);
 
-    // Signal mark: a 6 px dot on the card's top-right corner when the card
-    // is in doubt (nodeHasDoubt); the tooltip carries the line.
-    nodeG.filter(d => nodeHasDoubt(d)).append('circle')
-      .attr('class', 'signal-mark')
-      .attr('cx', nw / 2 - 3).attr('cy', -nh / 2 + 3).attr('r', 3)
-      .attr('fill', '#c25757').attr('stroke', '#fff').attr('stroke-width', 1);
+    appendSignalMarks(nodeG, nw, nh);
 
     // Repo tag (federation) in the card's top-right corner: "@analytics".
     nodeG.filter(d => !!d._repo).append('text')

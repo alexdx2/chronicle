@@ -423,6 +423,9 @@ func RenderMermaid(v *View) string {
 			if st := groupStats(g.Stats); st != "" {
 				label += "<br/>" + st
 			}
+			if g.Signal != "" {
+				label += "<br/>" + g.Signal
+			}
 			if len(g.Marks) > 0 {
 				label += "<br/>" + mermaidText(clipRunes(markText(g.Marks, g.Key), 60))
 				if k := StrongestMark(g.Marks); k != "" {
@@ -455,6 +458,9 @@ func RenderMermaid(v *View) string {
 			if k := StrongestMark(g.Marks); k != "" {
 				styleLines = append(styleLines, fmt.Sprintf("style %s stroke:%s,stroke-width:3px", ids[g.Key], markColors[k]))
 			}
+		}
+		if g.Signal != "" {
+			title += " · " + g.Signal
 		}
 		fmt.Fprintf(&b, "subgraph %s[\"%s\"]\n", ids[g.Key], mermaidEscape(title))
 		sort.Slice(ms, func(i, j int) bool { return ms[i].Key < ms[j].Key })
@@ -872,6 +878,9 @@ func RenderText(v *View) string {
 		head += ")"
 		if st := groupStats(g.Stats); st != "" {
 			head += " — " + st
+		}
+		if g.Signal != "" {
+			head += " " + g.Signal
 		}
 		if own, folded := splitOwnMarks(g.Marks, g.Key); len(own)+len(folded) > 0 {
 			if len(own) > 0 {
