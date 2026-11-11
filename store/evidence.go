@@ -883,6 +883,43 @@ func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []str
 	if len(filePaths) == 0 {
 		return 0, nil, nil, nil
 	}
+	// SQLite binds a bounded number of variables per statement: the list goes in
+	// chunks, all in one transaction.
+	run := func(tx *Store) error {
+		seenE, seenN := map[int64]bool{}, map[int64]bool{}
+		for _, part := range chunkStrings(filePaths, sqlVarChunk) {
+			c, es, ns, e := tx.markEvidenceStaleByFilesChunk(part, keepExtractorIDs)
+			staleCount += c
+			if e != nil {
+				return e
+			}
+			for _, id := range es {
+				if !seenE[id] {
+					seenE[id] = true
+					affectedEdgeIDs = append(affectedEdgeIDs, id)
+				}
+			}
+			for _, id := range ns {
+				if !seenN[id] {
+					seenN[id] = true
+					affectedNodeIDs = append(affectedNodeIDs, id)
+				}
+			}
+		}
+		return nil
+	}
+	if s.InTx() {
+		err = run(s)
+	} else {
+		err = s.WithTx(run)
+	}
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return staleCount, affectedEdgeIDs, affectedNodeIDs, nil
+}
+
+func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []string) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 
 	// Build placeholders.
 	placeholders := ""

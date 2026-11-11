@@ -830,11 +830,18 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 	if len(files) == 0 {
 		return 0, 0, nil
 	}
-	marks := strings.TrimSuffix(strings.Repeat("?,", len(files)), ",")
-	fileArgs := make([]any, len(files))
-	for i, f := range files {
-		fileArgs[i] = f
+	if s.InTx() {
+		return s.retireUnbackedByFilesTx(domainKey, files, deleted, revisionID)
 	}
+	err = s.WithTx(func(tx *Store) error {
+		var e error
+		edges, nodes, e = tx.retireUnbackedByFilesTx(domainKey, files, deleted, revisionID)
+		return e
+	})
+	return edges, nodes, err
+}
+
+func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, deleted bool, revisionID int64) (edges, nodes int64, err error) {
 	deadFrom := `EXISTS (SELECT 1 FROM graph_evidence de WHERE de.%[1]s = %[2]s.%[1]s
 		      AND de.file_path IN (%[3]s) AND (de.evidence_status IN ('stale','superseded','invalidated')
 		           OR (de.evidence_status IN ('valid','revalidated') AND ` + refutedSQL("de") + `)))
@@ -850,7 +857,7 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 		      AND ce.file_path IN (%[3]s) AND ce.ast_rule = '`+ConfigValueRule+`' AND ce.evidence_status IN ('stale','superseded','invalidated'))
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence cl WHERE cl.%[1]s = %[2]s.%[1]s
 		      AND cl.ast_rule = '`+ConfigValueRule+`' AND cl.evidence_polarity = 'positive' AND cl.evidence_status IN ('valid','revalidated'))`
-	deadClause := func(col, alias string) string {
+	deadClause := func(col, alias, marks string) string {
 		return "((" + fmt.Sprintf(deadFrom, col, alias, marks) + ") OR (" + fmt.Sprintf(deadConfig, col, alias, marks) + "))"
 	}
 
@@ -859,7 +866,7 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 		key      string
 		from, to int64
 	}
-	collect := func(q string, args []any) ([]subject, error) {
+	collectOne := func(q string, args []any) ([]subject, error) {
 		rows, qerr := s.db.Query(q, args...)
 		if qerr != nil {
 			return nil, qerr
@@ -874,6 +881,34 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 			out = append(out, r)
 		}
 		return out, rows.Err()
+	}
+	// collect runs the query once per chunk of files (SQLite binds a bounded
+	// number of variables per statement), and returns the union, before anything
+	// is retired, so the answer does not depend on the chunking. build gets the
+	// placeholders and the arguments of the chunk.
+	collect := func(build func(marks string, chunk []any) (string, []any)) ([]subject, error) {
+		var out []subject
+		seen := map[int64]bool{}
+		for _, part := range chunkStrings(files, sqlVarChunk) {
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+			chunk := make([]any, len(part))
+			for i, f := range part {
+				chunk[i] = f
+			}
+			q, args := build(marks, chunk)
+			got, err := collectOne(q, args)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range got {
+				if !seen[r.id] {
+					seen[r.id] = true
+					out = append(out, r)
+				}
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].key < out[j].key })
+		return out, nil
 	}
 	retireEdge := func(sub subject) error {
 		if _, err := s.db.Exec(`UPDATE graph_edges SET active=0 WHERE edge_id=? AND active=1`, sub.id); err != nil {
@@ -918,14 +953,16 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 	}
 
 	keepE, keepEArgs := stillAssertedByAnImporter("graph_edges", "edge_id")
-	args := append([]any{domainKey}, fileArgs...)
-	args = append(args, fileArgs...) // the second IN (...) of deadConfig
-	args = append(args, keepEArgs...)
-	subs, err := collect(`SELECT edge_id, edge_key, from_node_id, to_node_id FROM graph_edges
+	subs, err := collect(func(marks string, chunk []any) (string, []any) {
+		args := append([]any{domainKey}, chunk...)
+		args = append(args, chunk...) // the second IN (...) of deadConfig
+		args = append(args, keepEArgs...)
+		return `SELECT edge_id, edge_key, from_node_id, to_node_id FROM graph_edges
 		WHERE active=1 AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)
 		  AND from_node_id IN (SELECT node_id FROM graph_nodes WHERE domain_key=?)
-		  AND `+deadClause("edge_id", "graph_edges")+keepE+`
-		ORDER BY edge_key`, args)
+		  AND ` + deadClause("edge_id", "graph_edges", marks) + keepE + `
+		ORDER BY edge_key`, args
+	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("RetireUnbackedByFiles edges: %w", err)
 	}
@@ -938,21 +975,23 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 	}
 
 	keepN, keepNArgs := stillAssertedByAnImporter("graph_nodes", "node_id")
-	args = append([]any{domainKey}, fileArgs...)
-	args = append(args, fileArgs...)
-	nodeDead := deadClause("node_id", "graph_nodes")
-	if deleted {
-		// The file is the node's existence: it goes whatever the state of the
-		// rows that vouched for it (the structural phase's rows are replaced
-		// by its own contract, later than this runs).
-		nodeDead = "(" + nodeDead + " OR graph_nodes.file_path IN (" + marks + "))"
-		args = append(args, fileArgs...)
-	}
-	args = append(args, keepNArgs...)
-	dead, err := collect(`SELECT node_id, node_key, 0, 0 FROM graph_nodes
+	dead, err := collect(func(marks string, chunk []any) (string, []any) {
+		args := append([]any{domainKey}, chunk...)
+		args = append(args, chunk...)
+		nodeDead := deadClause("node_id", "graph_nodes", marks)
+		if deleted {
+			// The file is the node's existence: it goes whatever the state of the
+			// rows that vouched for it (the structural phase's rows are replaced
+			// by its own contract, later than this runs).
+			nodeDead = "(" + nodeDead + " OR graph_nodes.file_path IN (" + marks + "))"
+			args = append(args, chunk...)
+		}
+		args = append(args, keepNArgs...)
+		return `SELECT node_id, node_key, 0, 0 FROM graph_nodes
 		WHERE domain_key=? AND status='active' AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)
-		  AND `+nodeDead+keepN+`
-		ORDER BY node_key`, args)
+		  AND ` + nodeDead + keepN + `
+		ORDER BY node_key`, args
+	})
 	if err != nil {
 		return edges, 0, fmt.Errorf("RetireUnbackedByFiles nodes: %w", err)
 	}
@@ -963,14 +1002,16 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 	}
 	// A deleted file's own node: the file is its existence.
 	ownNode := map[int64]bool{}
+	fileSet := make(map[string]bool, len(files))
+	for _, f := range files {
+		fileSet[f] = true
+	}
 	if deleted {
 		for _, n := range dead {
 			var fp string
 			if err := s.db.QueryRow(`SELECT COALESCE(file_path,'') FROM graph_nodes WHERE node_id=?`, n.id).Scan(&fp); err == nil {
-				for _, f := range files {
-					if fp == f {
-						ownNode[n.id] = true
-					}
+				if fileSet[fp] {
+					ownNode[n.id] = true
 				}
 			}
 		}
@@ -1014,7 +1055,7 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 		// brought back by the next trust pass (node status is derived).
 		derivedQ := `SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e
 			WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?) ORDER BY e.edge_key`
-		derived, err := collect(derivedQ, []any{id, id})
+		derived, err := collectOne(derivedQ, []any{id, id})
 		if err != nil {
 			return edges, nodes, fmt.Errorf("RetireUnbackedByFiles derived edges: %w", err)
 		}
@@ -1034,4 +1075,22 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 		}
 	}
 	return edges, nodes, nil
+}
+
+// sqlVarChunk is how many file paths one statement binds at a time: SQLite
+// fails with "too many SQL variables" past its limit (32766 in current builds,
+// 999 in old ones), and a list is bound more than once in one statement.
+const sqlVarChunk = 500
+
+// chunkStrings splits list into pieces of at most n.
+func chunkStrings(list []string, n int) [][]string {
+	var out [][]string
+	for len(list) > n {
+		out = append(out, list[:n])
+		list = list[n:]
+	}
+	if len(list) > 0 {
+		out = append(out, list)
+	}
+	return out
 }
