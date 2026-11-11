@@ -33,10 +33,7 @@ func ProofOf(evidence []store.EvidenceRow) EdgeProof {
 			refuted = true
 			continue
 		}
-		class := graph.AsserterClass(e)
-		if graph.IsModelAsserter(e) {
-			class = "model" // an agent or scan label is a claim, not a deterministic extractor
-		}
+		class := graph.ProofClass(e) // an allowlist of the scanner's own extractors
 		verified := e.VerificationStatus == "verified"
 		switch {
 		case !fresh:
@@ -132,10 +129,24 @@ func edgeProofOf(e *store.EdgeRow, evidence []store.EvidenceRow) EdgeProof {
 	if p != ProofDerived || !qualityEdgeKinds[e.EdgeType] || graphDerivations[e.DerivationKind] {
 		return p
 	}
+	// ProofOf saw nothing it could count. What is left: no rows of its own (an
+	// imported edge with no evidence), or rows ProofOf skipped (invalidated).
+	// Rows of a derived family (resolve-only edges) keep the edge derived.
+	hasOwn, refuted := false, false
 	for _, r := range evidence {
-		if !store.IsSignalExtractor(r.ExtractorID) {
-			return p // it has rows of its own (e.g. resolve-only): derived stays
+		if store.IsSignalExtractor(r.ExtractorID) || r.EvidencePolarity != "positive" || r.EvidenceStatus == "superseded" {
+			continue
 		}
+		if graph.ProofClass(r) == "derived" {
+			return p
+		}
+		hasOwn = true
+		if store.VerificationRefutes(r.VerificationStatus) {
+			refuted = true
+		}
+	}
+	if hasOwn && refuted {
+		return ProofRejected
 	}
 	return ProofAsserted
 }

@@ -627,11 +627,35 @@ func AsserterClass(e store.EvidenceRow) string {
 	return "model"
 }
 
-// IsModelAsserter reports whether the row was written by an agent or a model:
-// an MCP tool call (mcp:*) or an LLM scan pass (chronicle-scan,
-// chronicle-auto). Such a row is an assertion whatever its source_kind says;
-// only a verification can promote it. AsserterClass (the confidence caps) is
-// unchanged and still lets a manual or runtime source_kind lift the cap.
-func IsModelAsserter(e store.EvidenceRow) bool {
-	return strings.HasPrefix(e.ExtractorID, "mcp:") || llmExtractors[e.ExtractorID]
+// DeterministicExtractorIDs are the extractors the scanner itself runs: the
+// scan's AST pass, the post-commit structural phase, the dependency, manifest
+// and config passes, and the surface importer. This is the one list behind
+// "confirmed" in a view's fact quality; any other extractor id (an agent that
+// names itself in chronicle_evidence_add, "claude-code", "codex", the LLM scan
+// passes, chronicle-resolve-review which an agent can call) is an assertion
+// whatever source_kind it claims. Signal rows (store.SignalExtractorIDs) and
+// derived rows (chronicle:resolve:*, chronicle:derive_flows, chronicle:system,
+// synthetic) are neither: the first describe a node, the second prove nothing
+// of their own. An imported payload's extractor_id is taken as written (the
+// import design trusts it).
+var DeterministicExtractorIDs = []string{
+	"chronicle-ast", "chronicle-structural", "chronicle:manifest",
+	DepsExtractorID, "chronicle-config", "okeep-surface",
+}
+
+// ProofClass says what an evidence row's asserter earns toward "confirmed":
+// "structural" (a deterministic scanner extractor), "derived" (system
+// resolution or a synthetic row) or "model" (everyone else). Unlike
+// AsserterClass, which sets confidence caps and lets a manual or runtime
+// source_kind lift them, the source kind never counts here.
+func ProofClass(e store.EvidenceRow) string {
+	for _, id := range DeterministicExtractorIDs {
+		if e.ExtractorID == id {
+			return "structural"
+		}
+	}
+	if strings.HasPrefix(e.ExtractorID, "chronicle:resolve:") || derivedExtractors[e.ExtractorID] || e.SourceKind == "synthetic" {
+		return "derived"
+	}
+	return "model"
 }

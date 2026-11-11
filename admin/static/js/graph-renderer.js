@@ -91,15 +91,16 @@ export function edgeDashOf(e) {
 // "6 confirmed, 4 unconfirmed". Same words as the text and mermaid renderers.
 function edgeCountsLine(e) {
   if (!(e._parts > 1) || !e._unconfirmed) return '';
-  return e._confirmed + ' confirmed, ' + e._unconfirmed + ' unconfirmed' +
+  return (e._unconfirmed * 2 > e._parts ? '! ' : '') + e._confirmed + ' confirmed, ' + e._unconfirmed + ' unconfirmed' +
     (e._derived ? ', ' + e._derived + ' derived' : '');
 }
 export function edgeSignalLine(e, esc) {
   const counts = edgeCountsLine(e);
   if (typeof e._signal === 'string') {
-    // "7 of 10 unconfirmed" already states the counts.
-    const stated = /^\d+ of \d+ unconfirmed/.test(e._signal);
-    return [e._signal ? esc(e._signal) : '', stated ? '' : counts].filter(Boolean).join(' — ');
+    // "7 of 10 unconfirmed" is replaced by the counts line, as the text and
+    // mermaid renderers do ("! 3 confirmed, 7 unconfirmed").
+    const rest = (e._signal || '').replace(/^\d+ of \d+ unconfirmed( · )?/, '');
+    return [rest ? esc(rest) : '', counts].filter(Boolean).join(' — ');
   }
   if (!e.derivation || e.derivation === 'view') return '';
   if (e._parts > 1) return counts; // a folded arrow has no number, only counts

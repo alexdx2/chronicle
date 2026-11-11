@@ -243,10 +243,12 @@ test('edgeDashOf: 195 structural parts with one inferred are not dashed; mostly 
   assert.equal(edgeDashOf({ derivation: 'inferred', _parts: 1, _evidenceCount: 1 }), '6,3', 'single arrows unchanged');
 });
 
-test('edgeSignalLine: no counts appended when the signal states them', () => {
+test('edgeSignalLine: the counts replace the N-of-M signal', () => {
   const esc = x => x;
   const e = { _signal: '7 of 10 unconfirmed', _parts: 10, _confirmed: 3, _unconfirmed: 7, _derived: 0 };
-  assert.equal(edgeSignalLine(e, esc), '7 of 10 unconfirmed');
+  assert.equal(edgeSignalLine(e, esc), '! 3 confirmed, 7 unconfirmed');
+  const g = { _signal: '7 of 10 unconfirmed', _parts: 10, _confirmed: 2, _unconfirmed: 7, _derived: 1 };
+  assert.equal(edgeSignalLine(g, esc), '! 2 confirmed, 7 unconfirmed, 1 derived');
   const f = { _signal: '', _parts: 10, _confirmed: 6, _unconfirmed: 4, _derived: 0 };
   assert.equal(edgeSignalLine(f, esc), '6 confirmed, 4 unconfirmed');
   assert.equal(edgeSignalLine({ _signal: 'derived', _parts: 4, _confirmed: 0, _unconfirmed: 0, _derived: 4 }, esc), 'derived');

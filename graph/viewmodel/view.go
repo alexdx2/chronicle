@@ -1227,6 +1227,12 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		edgeKindAllow = expandEdgeKinds(f.EdgeKinds)
 	}
 	unstatedTopics := map[int64]bool{}
+	excludedTypes := map[string]bool{}
+	if f != nil {
+		for _, t := range f.ExcludeTypes {
+			excludedTypes[t] = true
+		}
+	}
 	edgePasses := func(e *store.EdgeRow) bool {
 		if f == nil {
 			return true
@@ -1241,7 +1247,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				// filter (dropping it would be a silent empty view); the view
 				// says so in a note.
 				if tn := topicEnd(e, nodeByID); tn != nil {
-					unstatedTopics[tn.NodeID] = true
+					if !excludedTypes[tn.NodeType] && nodePasses(tn) {
+						unstatedTopics[tn.NodeID] = true // the view could draw it
+					}
 					return true
 				}
 			}
@@ -2452,7 +2460,11 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	}
 	view.Quality = q
 	if len(unstatedTopics) > 0 {
-		view.Notes = append(view.Notes, fmt.Sprintf("%d topics with no stated transport kept", len(unstatedTopics)))
+		noun := "topics"
+		if len(unstatedTopics) == 1 {
+			noun = "topic"
+		}
+		view.Notes = append(view.Notes, fmt.Sprintf("%d %s with no stated transport kept", len(unstatedTopics), noun))
 	}
 
 	salPol := saliencePolicyFor(st)

@@ -148,7 +148,7 @@ func TestTransportFilter_KeepsUnstatedTopicsWithNote(t *testing.T) {
 		}
 		found := false
 		for _, n := range v.Notes {
-			if strings.Contains(n, "1 topics with no stated transport kept") {
+			if strings.Contains(n, "1 topic with no stated transport kept") {
 				found = true
 			}
 		}
@@ -164,5 +164,93 @@ func TestEdgeTransport_PubSubWithoutTopicNodeIsEmpty(t *testing.T) {
 	e := &store.EdgeRow{EdgeType: "PUBLISHES_TOPIC", FromNodeID: 1, ToNodeID: 2}
 	if got := edgeTransport(e, map[int64]*store.NodeRow{1: a, 2: b}); got != "" {
 		t.Fatalf("got %q want empty", got)
+	}
+}
+
+// Follow-up 1: structural proof is an allowlist of the scanner's own
+// extractor ids. An agent names itself in chronicle_evidence_add
+// ("claude-code", "codex"), whatever source kind it claims.
+func TestProofOf_UnknownExtractorsAreAssertedWhateverTheSourceKind(t *testing.T) {
+	for _, c := range []struct{ ex, src string }{
+		{"claude-code", "manual"}, {"claude-code", "prisma"}, {"claude-code", "openapi"},
+		{"codex", "user_feedback"}, {"some-future-agent", "runtime"}, {"chronicle-resolve-review", "manual_resolution"},
+	} {
+		r := row(c.ex, "unverified", "")
+		r.SourceKind = c.src
+		if got := ProofOf([]store.EvidenceRow{r}); got != ProofAsserted {
+			t.Errorf("%s/%s: got %s want asserted", c.ex, c.src, got)
+		}
+		// a verification stronger than a token match still promotes
+		r.VerificationStatus, r.AssertionKind = "verified", "import_specifier"
+		if got := ProofOf([]store.EvidenceRow{r}); got != ProofStructural {
+			t.Errorf("%s/%s verified: got %s want structural", c.ex, c.src, got)
+		}
+	}
+}
+
+func TestProofOf_ScannerExtractorFamiliesAreStructural(t *testing.T) {
+	for _, ex := range []string{"chronicle-ast", "chronicle-structural", "chronicle-deps", "chronicle:manifest", "chronicle-config", "okeep-surface"} {
+		r := row(ex, "unverified", "")
+		if got := ProofOf([]store.EvidenceRow{r}); got != ProofStructural {
+			t.Errorf("%s: got %s want structural", ex, got)
+		}
+		r.EvidenceStatus = "stale"
+		if got := ProofOf([]store.EvidenceRow{r}); got != ProofAsserted {
+			t.Errorf("%s stale: got %s want asserted", ex, got)
+		}
+	}
+	// derived families prove nothing of their own
+	for _, ex := range []string{"chronicle:resolve:ensure_node", "chronicle:derive_flows", "chronicle:system"} {
+		if got := ProofOf([]store.EvidenceRow{row(ex, "unverified", "")}); got != ProofDerived {
+			t.Errorf("%s: got %s want derived", ex, got)
+		}
+	}
+}
+
+// Follow-up 2: only invalidated rows on a covered edge are not "derived".
+func TestEdgeProof_InvalidatedOnlyRowsAreAsserted(t *testing.T) {
+	e := &store.EdgeRow{EdgeType: "CALLS_SERVICE", DerivationKind: "hard"}
+	r := row("chronicle-ast", "unverified", "")
+	r.EvidenceStatus = "invalidated"
+	if got := edgeProofOf(e, []store.EvidenceRow{r}); got != ProofAsserted {
+		t.Fatalf("invalidated only: got %s want asserted", got)
+	}
+	r.VerificationStatus = "rejected"
+	if got := edgeProofOf(e, []store.EvidenceRow{r}); got != ProofRejected {
+		t.Fatalf("invalidated and refuted: got %s want rejected", got)
+	}
+	// a graph-derived edge with invalidated rows stays derived
+	e.DerivationKind = "inferred"
+	r.VerificationStatus = "unverified"
+	if got := edgeProofOf(e, []store.EvidenceRow{r}); got != ProofDerived {
+		t.Fatalf("inferred: got %s want derived", got)
+	}
+}
+
+// Follow-up 4: the note counts topics the view could draw, singular for one.
+func TestTransportFilter_NoteCountsOnlyDrawableTopics(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:a", "service", "service", "a", "a/package.json")
+	f.node("code:provider:d:a/src/p", "code", "provider", "p", "a/src/p.ts")
+	f.node("contract:topic:d:t", "contract", "topic", "t", "")
+	f.edge("code:provider:d:a/src/p", "contract:topic:d:t", "PUBLISHES_TOPIC")
+	spec := PresetSpec("c2", "d", "")
+	spec.Filter = &FilterSpec{Transports: []string{"kafka"}}
+	v, err := BuildView(f.st, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Notes) == 0 || !strings.Contains(strings.Join(v.Notes, "|"), "1 topic with no stated transport kept") {
+		t.Fatalf("singular note missing: %q", v.Notes)
+	}
+	spec.Filter = &FilterSpec{Transports: []string{"kafka"}, ExcludeTypes: []string{"topic"}}
+	v, err = BuildView(f.st, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range v.Notes {
+		if strings.Contains(n, "no stated transport") {
+			t.Fatalf("topic excluded by the spec, note still printed: %q", v.Notes)
+		}
 	}
 }
