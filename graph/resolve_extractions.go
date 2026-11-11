@@ -3234,6 +3234,18 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 // they sent themselves: a file read before the cut states its facts just as
 // one read now.
 func (g *Graph) ResolvableFiles(domainKey string, revisionID int64) ([]string, error) {
+	return g.resolvableFiles(domainKey, revisionID, false)
+}
+
+// ResolvableStatingFiles is ResolvableFiles without the files whose only
+// waiting rows are phase-2 flow readings: a flow reading adds facts to a file
+// but does not restate it, so adopting it must not stale what the file's other
+// readings vouch for.
+func (g *Graph) ResolvableStatingFiles(domainKey string, revisionID int64) ([]string, error) {
+	return g.resolvableFiles(domainKey, revisionID, true)
+}
+
+func (g *Graph) resolvableFiles(domainKey string, revisionID int64, skipFlowOnly bool) ([]string, error) {
 	wantBlob, err := g.currentBlobsOfExtractedFiles(domainKey)
 	if err != nil {
 		return nil, err
@@ -3245,6 +3257,9 @@ func (g *Graph) ResolvableFiles(domainKey string, revisionID int64) ([]string, e
 	seen := map[string]bool{}
 	var out []string
 	for _, r := range rows {
+		if skipFlowOnly && r.ExtractionRole == "flow" {
+			continue
+		}
 		if !seen[r.FilePath] {
 			seen[r.FilePath] = true
 			out = append(out, r.FilePath)

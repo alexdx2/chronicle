@@ -346,6 +346,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			res.Commit.Errors += cr.Errors
 			res.Commit.DroppedFacts += cr.DroppedFacts
 			res.Commit.ModelEmpty = append(res.Commit.ModelEmpty, cr.ModelEmpty...)
+			res.Commit.UnstatedFiles = append(res.Commit.UnstatedFiles, cr.UnstatedFiles...)
 			for _, list := range [][]FileUsage{res.Files, files} {
 				for i := range list {
 					// Facts is what the model's answer held after the commit's
@@ -402,10 +403,13 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		commitErrs = res.Commit.ErrorMsgs
 	}
 	reread := rereadFiles(res.Files, commitErrs)
+	// A file whose answer put no new reading in the store (it equals one already
+	// there, which keeps its own status) states nothing afresh: its facts stand.
+	reread = withoutFiles(reread, res.Commit)
 	// Readings of an earlier, interrupted run (same revision, or another at
 	// the current blob) are resolved now and state their files just as a
 	// reading made now does.
-	pending, err := g.ResolvableFiles(in.Domain, rev)
+	pending, err := g.ResolvableStatingFiles(in.Domain, rev)
 	if err != nil {
 		return nil, fmt.Errorf("headless: list readings to resolve: %w", err)
 	}
@@ -457,6 +461,24 @@ func HasPendingReadings(g *graph.Graph, domain, head string) (bool, error) {
 		return false, fmt.Errorf("headless: list readings to resolve: %w", err)
 	}
 	return len(files) > 0, nil
+}
+
+// withoutFiles drops from files the ones the commit reports as unstated.
+func withoutFiles(files []string, c *mcpserver.OutboxCommitResult) []string {
+	if c == nil || len(c.UnstatedFiles) == 0 {
+		return files
+	}
+	skip := map[string]bool{}
+	for _, f := range c.UnstatedFiles {
+		skip[f] = true
+	}
+	var out []string
+	for _, f := range files {
+		if !skip[f] {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // rereadFiles lists the files this run read to the end: a failed, cancelled or

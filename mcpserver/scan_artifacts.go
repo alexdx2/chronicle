@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/gitutil"
@@ -185,8 +186,13 @@ type OutboxCommitResult struct {
 	ModelEmpty []string `json:"model_empty,omitempty"`
 	// ModelFacts is, per file, how many of the model's facts survived the
 	// cleaner (counted before the parser's facts are merged in).
-	ModelFacts  map[string]int `json:"model_facts,omitempty"`
-	RowsWritten int            `json:"rows_written"`
+	ModelFacts map[string]int `json:"model_facts,omitempty"`
+	// UnstatedFiles lists the files whose answer in this commit put no new
+	// reading of the file into the store: the row was deduplicated against a
+	// reading already there (which keeps its own status), or only a flow row was
+	// written. Such a file's earlier facts stand; they must not be staled.
+	UnstatedFiles []string `json:"unstated_files,omitempty"`
+	RowsWritten   int      `json:"rows_written"`
 }
 
 // CommitScanOutbox imports every artifact in <chronicleDir>/scan-outbox/<revisionID>/
@@ -213,6 +219,8 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	droppedFacts := 0
 	var modelEmpty []string
 	modelFactCounts := map[string]int{}
+	stated := map[string]bool{}   // a non-flow row was written for the file
+	answered := map[string]bool{} // an answer for the file reached the store
 	errors := 0
 	var errMsgs []string
 	for _, entry := range entries {
@@ -318,6 +326,10 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 			}
 			continue
 		}
+		answered[ext.FilePath] = true
+		if written && role != "flow" && overCap == nil {
+			stated[ext.FilePath] = true
+		}
 		if written {
 			rowsWritten++
 			// Who asserted these facts: the resolver stamps it on the evidence.
@@ -358,16 +370,24 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		}
 	}
 
+	var unstated []string
+	for p := range answered {
+		if !stated[p] {
+			unstated = append(unstated, p)
+		}
+	}
+	sort.Strings(unstated)
 	return &OutboxCommitResult{
-		Imported:     imported,
-		RowsWritten:  rowsWritten,
-		Deduped:      deduped,
-		Errors:       errors,
-		Dir:          outboxDir,
-		ErrorMsgs:    errMsgs,
-		DroppedFacts: droppedFacts,
-		ModelEmpty:   modelEmpty,
-		ModelFacts:   modelFactCounts,
+		UnstatedFiles: unstated,
+		Imported:      imported,
+		RowsWritten:   rowsWritten,
+		Deduped:       deduped,
+		Errors:        errors,
+		Dir:           outboxDir,
+		ErrorMsgs:     errMsgs,
+		DroppedFacts:  droppedFacts,
+		ModelEmpty:    modelEmpty,
+		ModelFacts:    modelFactCounts,
 	}, nil
 }
 
