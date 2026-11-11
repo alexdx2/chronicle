@@ -4203,6 +4203,7 @@ function dashboard() {
       if (reason === 'isolated') return 'nothing touches it in this view';
       if (reason === 'no_policy') return 'type has no render policy';
       if (reason === 'user_override') return 'hidden by you';
+      if (reason === 'retired') return 'retired — no longer in the code';
       if (reason === 'filter:layers') return 'layer not in this view (change Layers & types)';
       if (reason === 'filter:exclude_types') return 'type excluded by this view';
       if (reason === 'filter:bypass') return 'kept as “via” connection only';
