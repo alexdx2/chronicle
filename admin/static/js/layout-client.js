@@ -3,22 +3,24 @@
 // caller cancels. Everything (the unfiltered explore render) goes through it
 // so a big graph never blocks the page.
 
-export const LAYOUT_TIMEOUT_MS = 10000;
+export const LAYOUT_TIMEOUT_MS = 30000;
 const WORKER_URL = '/js/layout-worker.js';
 
 // runLayout(spec, {timeoutMs, createWorker}) -> { promise, cancel }.
-// promise resolves with the layout result, rejects with
-// {timeout: true} on the time limit or {error} on a worker failure.
+// Throws synchronously when no worker can be made (no Worker support), so the
+// caller can fall back to a layout on the page. The promise resolves with the
+// layout result, rejects with {timeout: true} on the time limit or {error}
+// on a worker failure.
 // cancel() terminates the worker; the promise then never settles.
 export function runLayout(spec, { timeoutMs = LAYOUT_TIMEOUT_MS, createWorker = () => new Worker(WORKER_URL) } = {}) {
-  let worker = null, timer = null, done = false;
+  let timer = null, done = false;
+  const worker = createWorker();   // throws without Worker support, before any promise exists
   const finish = () => {
     done = true;
     if (timer) clearTimeout(timer);
-    if (worker) { try { worker.terminate(); } catch {} }
+    try { worker.terminate(); } catch {}
   };
   const promise = new Promise((resolve, reject) => {
-    try { worker = createWorker(); } catch (e) { done = true; reject({ error: String(e && e.message || e) }); return; }
     worker.onmessage = (ev) => {
       if (done) return;
       const m = ev.data || {};

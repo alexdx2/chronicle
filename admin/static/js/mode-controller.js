@@ -61,6 +61,7 @@ export class ModeController {
   // render:false stores the data and builds the indexes only — booting
   // straight into a preset view must not lay the whole graph out first.
   loadGraph(apiResponse, { render = true } = {}) {
+    if (!render) this.cancel();   // a view may be active: no Everything answer may land on it
     this.store.load(apiResponse);
     if (this.explore) this.explore.setEdgeCategoryLookup(this._edgeCategoryLookup);
     if (render) this.render();
@@ -110,17 +111,29 @@ export class ModeController {
       (err) => {
         if (seq !== this._layoutSeq) return;
         this._layoutJob = null;
-        const secs = Math.round(ModeController.EVERYTHING_LAYOUT_TIMEOUT_MS / 1000);
-        const why = err && err.timeout
-          ? n + ' nodes took longer than ' + secs + ' s'
-          : n + ' nodes (' + ((err && err.error) || 'layout failed') + ')';
-        this._showMessage('<div class="empty-state">Too large to lay out: ' + why +
-          '. Use System, Services or Components, or filter.</div>');
+        if (err && err.timeout) {
+          const secs = Math.round(ModeController.EVERYTHING_LAYOUT_TIMEOUT_MS / 1000);
+          this._showMessage('<div class="empty-state">Too large to lay out: ' + n +
+            ' nodes took longer than ' + secs + ' s. Use System, Services or Components, or filter.</div>');
+        } else {
+          const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+          this._showMessage('<div class="empty-state">Layout failed: ' +
+            esc((err && err.error) || 'unknown error') + '</div>');
+        }
       });
   }
 
   _cancelLayout() {
     if (this._layoutJob) { this._layoutJob.cancel(); this._layoutJob = null; }
+  }
+
+  // cancel(): whatever else the page is about to draw (a preset view, Tree)
+  // owns the canvas now. Terminates a running Everything layout and bumps the
+  // sequence, so neither its answer nor its timeout touches the canvas or
+  // the validation snapshot.
+  cancel() {
+    this._layoutSeq++;
+    this._cancelLayout();
   }
 
   // A message instead of a drawing: the renderer is torn down and the

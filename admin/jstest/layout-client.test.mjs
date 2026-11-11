@@ -38,3 +38,7 @@ test('a worker error and a failed answer reject with {error}', async () => {
   w.onmessage({ data: { id: 1, ok: false, error: 'boom' } });
   await assert.rejects(job.promise, (e) => e.error === 'boom');
 });
+
+test('no Worker support throws synchronously (the caller falls back to the page)', () => {
+  assert.throws(() => runLayout({}, { createWorker: () => { throw new ReferenceError('Worker is not defined'); } }), /Worker is not defined/);
+});

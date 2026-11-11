@@ -32,11 +32,6 @@ export class ExploreController {
 
   // --- Filters ---
 
-  updateFilters(filters) {
-    this._sidebarFilters = { ...this._sidebarFilters, ...filters };
-    this.render();
-  }
-
   // Set filters without re-rendering (caller renders).
   setFilters(filters) {
     this._sidebarFilters = { ...this._sidebarFilters, ...filters };

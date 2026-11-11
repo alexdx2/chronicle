@@ -3371,6 +3371,7 @@ function dashboard() {
         return;
       }
       // Tree mode
+      if (this.modeController) this.modeController.cancel();
       container.innerHTML = '';
       const data = this.getFilteredData();
       if (data.nodes.length === 0) {
@@ -3906,6 +3907,8 @@ function dashboard() {
     async renderViewMode() {
       const top = this.viewStack[this.viewStack.length - 1];
       if (!top) return;
+      // A running Everything layout must not answer onto this view.
+      if (this.modeController) this.modeController.cancel();
       if (this._live) this._live.reportSoon();
       // First view render after boot-into-view: release the default-render gate.
       if (this._bootViewPending) {
