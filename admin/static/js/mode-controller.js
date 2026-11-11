@@ -9,6 +9,10 @@ import { SelectionState } from './selection-state.js';
 import { ExploreController } from './explore-controller.js';
 
 export class ModeController {
+  // Everything (the unfiltered explore render) lays the whole graph out with
+  // dagre in the browser; past this many visible nodes that never finishes.
+  static EVERYTHING_LAYOUT_LIMIT = 1500;
+
   constructor({ onStateChange } = {}) {
     this.store = new GraphStore();
     this.renderer = null;
@@ -19,6 +23,7 @@ export class ModeController {
   }
 
   async init(containerEl) {
+    this.container = containerEl;
     this.renderer = new GraphRenderer(containerEl);
     this.selection = new SelectionState({
       onChange: (state) => this._onStateChange(state),
@@ -43,10 +48,12 @@ export class ModeController {
     this.explore.setStructuralEdgeTypes(structuralEdgeTypes);
   }
 
-  loadGraph(apiResponse) {
+  // render:false stores the data and builds the indexes only — booting
+  // straight into a preset view must not lay the whole graph out first.
+  loadGraph(apiResponse, { render = true } = {}) {
     this.store.load(apiResponse);
     if (this.explore) this.explore.setEdgeCategoryLookup(this._edgeCategoryLookup);
-    this.render();
+    if (render) this.render();
   }
 
   setEdgeCategoryLookup(lookup) {
@@ -64,6 +71,14 @@ export class ModeController {
 
   render() {
     if (!this.explore) return;
+    const n = this.explore.visibleNodeCount();
+    if (n > ModeController.EVERYTHING_LAYOUT_LIMIT) {
+      if (this.container) {
+        this.container.innerHTML = '<div class="empty-state">Too large to lay out: ' + n +
+          ' nodes. Use System, Services or Components, or filter.</div>';
+      }
+      return;
+    }
     this.explore.render();
   }
 

@@ -68,6 +68,9 @@ export class ExploreController {
     return filterGraph(this._store, config);
   }
 
+  // Nodes the current filters would draw (no layout).
+  visibleNodeCount() { return this._getViewData().nodes.length; }
+
   // --- Rendering ---
 
   render() {

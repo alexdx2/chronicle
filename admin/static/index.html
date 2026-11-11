@@ -11,7 +11,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
 <script src="https://d3js.org/d3.v7.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@dagrejs/dagre@1.1.4/dist/dagre.min.js"></script>
+<script src="/vendor/dagre.min.js"></script>
 <script src="/js/view-adapter.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -2637,7 +2637,7 @@ function dashboard() {
           const graphCanvas = document.getElementById('graph-canvas');
           await this.modeController.init(graphCanvas);
           if (this.graphData && this.graphData.nodes) {
-            this.modeController.loadGraph(this.graphData);
+            this.modeController.loadGraph(this.graphData, { render: !this._bootViewPending && !this.viewActive });
             this.modeController.setEdgeCategoryLookup(this.edgeCategoryLookup);
           }
         }
@@ -2656,7 +2656,7 @@ function dashboard() {
           this.buildEdgeCategoryLookup();
         }
         if (this.modeController) {
-          this.modeController.loadGraph(this.graphData);
+          this.modeController.loadGraph(this.graphData, { render: !this._bootViewPending && !this.viewActive });
           this.modeController.setEdgeCategoryLookup(this.edgeCategoryLookup);
         }
         // Extract unique repos for filter dropdown
