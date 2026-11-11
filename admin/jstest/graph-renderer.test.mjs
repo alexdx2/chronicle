@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 // window defensively anyway, the way a real browser load would provide it.
 globalThis.window = globalThis;
 const GR = await import('../static/js/graph-renderer.js');
-const { charBudget, GraphRenderer, fitTransform, viewShare, partialViewText, nodeHasDoubt, edgeDashOf,
+const { charBudget, GraphRenderer, fitTransform, viewShare, partialViewText, nodeHasDoubt, nodeSignalText, edgeDashOf,
   DASH_CASES, DASH_LEGEND_TEXT, readFitMode, writeFitMode, firstCardAnchor, ANCHOR_MARGIN } = GR;
 import { readFileSync } from 'node:fs';
 
@@ -213,6 +213,20 @@ test('card with signal gets has-signal; declared is a label, not doubt', () => {
   assert.equal(nodeHasDoubt({ _signal: 'stale · declared' }), false);
   assert.equal(nodeHasDoubt({ _vgroup: true }), false, 'a group with no signal field says nothing');
   assert.equal(nodeHasDoubt({ _vgroup: true, _signal: 'no evidence' }), true, 'collapsed card');
+});
+
+test('explore-path fallback: the legacy rule follows render.go (external with a domain, declared)', () => {
+  const healthyExternal = { confidence: 0.9, trust_score: 0.9, status: 'external', domain_key: 'd', _evidenceCount: 3 };
+  assert.equal(nodeHasDoubt(healthyExternal), false);
+  assert.equal(nodeSignalText(healthyExternal), '');
+  assert.equal(nodeSignalText({ status: 'external', confidence: 0.9, _evidenceCount: 3 }), 'external', 'no domain: still named');
+  const redis = { layer: 'infra', node_type: 'cache', confidence: 0.3, _evidenceCount: 0, _evidenceRef: 'a.yml:3' };
+  assert.equal(nodeSignalText(redis), 'declared · a.yml:3');
+  assert.equal(nodeHasDoubt(redis), false, 'declared is a label, ref or not');
+  assert.equal(nodeHasDoubt({ status: 'deprecated', layer: 'infra', node_type: 'cache', _evidenceCount: 0 }), false);
+  assert.equal(nodeSignalText({ status: 'deprecated', layer: 'infra', node_type: 'cache', _evidenceCount: 0 }), 'deprecated · declared');
+  assert.equal(nodeHasDoubt({ layer: 'code', confidence: 0.9, trust_score: 0.9, _evidenceCount: 0 }), true, 'no evidence');
+  assert.equal(nodeSignalText({ layer: 'flow', confidence: 0.9, trust_score: 0.9, _evidenceCount: 0 }), 'derived');
 });
 
 function tooltipFor(d) {

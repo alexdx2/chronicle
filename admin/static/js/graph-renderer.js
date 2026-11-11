@@ -61,18 +61,30 @@ const EVIDENCE_BAR = 0.5;
 // printed as is — empty means healthy. The branch below is the fallback for
 // older payloads that carry no `signal` field.
 export function nodeSignalText(d) {
-  if (typeof d._signal === 'string') {
-    return d._signal ? d._signal + (d._evidenceRef ? ' · ' + d._evidenceRef : '') : '';
-  }
+  const t = nodeSignalBase(d);
+  return t ? t + (d._evidenceRef ? ' · ' + d._evidenceRef : '') : '';
+}
+// The signal without its evidence reference.
+function nodeSignalBase(d) {
+  if (typeof d._signal === 'string') return d._signal;
+  // Fallback for a card that carries no server signal (the explore path):
+  // the same rule as render.go nodeProvenanceText. A view card never gets
+  // here — the view adapter always sets _signal to a string.
   const parts = [];
-  if (d.status && d.status !== 'active') parts.push(d.status);
+  const noRow = !d._evidenceCount;
+  if (noRow && (d.layer === 'infra' || d.node_type === 'external_system')) {
+    const st = d.status;
+    if (st && st !== 'active' && st !== 'stale' && st !== 'external') return st + ' · ' + DECLARED_TEXT;
+    return DECLARED_TEXT;
+  }
+  // 'external' is a boundary marker, not a defect, for a card with a domain.
+  if (d.status && d.status !== 'active' && !(d.domain_key && d.status === 'external')) parts.push(d.status);
   let c = d.trust_score;
   if (!c && d.confidence > 0) c = d.confidence;
   c = c || 0;
   if (c < EVIDENCE_BAR) parts.push('confidence ' + Math.round(c * 100) + '%');
-  if (!d._evidenceCount) parts.push('no evidence');
-  if (!parts.length) return '';
-  return parts.join(' · ') + (d._evidenceRef ? ' · ' + d._evidenceRef : '');
+  if (noRow) parts.push(d.layer === 'flow' ? 'derived' : 'no evidence');
+  return parts.join(' · ');
 }
 function nodeSignalLine(d, esc) {
   const t = nodeSignalText(d);
@@ -90,7 +102,7 @@ function cardCarriesSignal(d) {
 export const DECLARED_TEXT = 'declared';
 export function nodeHasDoubt(d) {
   if (!cardCarriesSignal(d)) return false;
-  const t = d._signal !== undefined && typeof d._signal === 'string' ? d._signal : nodeSignalText(d);
+  const t = nodeSignalBase(d);
   return t !== '' && !t.endsWith(DECLARED_TEXT);
 }
 

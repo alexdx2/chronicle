@@ -305,7 +305,24 @@ test('adaptView: a collapsed service group carries its signal into _signal', () 
   });
   const byKey = Object.fromEntries(adaptView(view, {}).nodes.map(n => [n.node_key, n]));
   assert.equal(byKey['service:service:d:a']._signal, 'stale · evidence rejected');
-  assert.equal(byKey['service:service:d:b']._signal, undefined);
+  assert.equal(byKey['service:service:d:b']._signal, '');
+});
+
+// G3: the server omits `signal` (omitempty) for a healthy card; the adapter
+// makes it '' so a view card never falls to the explore-path legacy rule,
+// which would mark {confidence .9, trust .9, status 'external', evidence 3}.
+test('adaptView: a healthy card as the server sends it (no signal key) carries _signal "" and no doubt', async () => {
+  const { nodeHasDoubt } = await import('../static/js/graph-renderer.js');
+  const view = baseView({
+    groups: [{ key: 'service:service:d:g', name: 'g', kind: 'service', stats: {} }],
+    nodes: [{ key: 'svc:ext', name: 'Ext', type: 'service', layer: 'service', status: 'external',
+              confidence: 0.9, trust: 0.9, evidence_count: 3 }],
+  });
+  const out = adaptView(view, {}).nodes;
+  for (const n of out) {
+    assert.equal(n._signal, '', n.node_key);
+    assert.equal(nodeHasDoubt(n), false, n.node_key);
+  }
 });
 
 // ── C6: the page asks for a domain key the database has ──

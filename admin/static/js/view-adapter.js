@@ -289,8 +289,10 @@ function adaptView(view, baseLookup) {
       _expandable: (g.kind === 'product' || g.kind === 'unassigned') && stats.services > 0 && preset === 'c2',
       _unassigned: g.kind === 'unassigned',
       _note: g.note || '',
-      // A collapsed card's provenance line, when the server computed one.
-      _signal: g.signal === undefined ? undefined : (g.signal || ''),
+      // A collapsed card's provenance line. The server omits `signal` for a
+      // healthy card (omitempty), so it is ALWAYS a string here: a view card
+      // never reaches the renderer's explore-path fallback rule.
+      _signal: g.signal || '',
     });
   });
   // A view with columns places every card: free nodes (infra on C1) go centre.
@@ -341,8 +343,8 @@ function adaptView(view, baseLookup) {
       _evidenceCount: n.evidence_count || 0,
       _evidenceRef: n.evidence_ref || '',
       // The provenance line the server computed (rev4): a string, possibly
-      // empty (healthy); undefined on older servers (renderer falls back).
-      _signal: n.signal === undefined ? undefined : (n.signal || ''),
+      // empty (healthy). Never undefined: a missing key is a healthy card.
+      _signal: n.signal || '',
     });
   });
 
