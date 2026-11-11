@@ -7233,14 +7233,14 @@ func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 }
 
 // edgeEvidenceAllRejected is true when the edge has evidence and every row of
-// it was rejected by the verifier.
+// it was refuted by the verifier (rejected, or not found in the source).
 func edgeEvidenceAllRejected(s *store.Store, edgeID int64) bool {
 	evs, err := s.ListEvidenceByEdge(edgeID)
 	if err != nil || len(evs) == 0 {
 		return false
 	}
 	for _, ev := range evs {
-		if ev.VerificationStatus != "rejected" {
+		if !store.VerificationRefutes(ev.VerificationStatus) {
 			return false
 		}
 	}
