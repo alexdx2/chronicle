@@ -1026,6 +1026,12 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 			return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
 		}
 
+		// The parser's facts join the answer here too, as on the batch and
+		// outbox paths.
+		if mergesASTFacts[status] {
+			factsJSON, fromType, status = mergeParserFacts(filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
+		}
+
 		// Both voting and normal mode: write to DB.
 		// In voting mode, vote_group + vote_index are stored so mergeVotedExtractions
 		// can combine them during resolve.

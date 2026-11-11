@@ -284,14 +284,11 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		}
 		if mergesASTFacts[ext.Status] && !isFlow {
 			modelFacts := countFactsJSON(factsJSON)
-			factsJSON, ext.FromType = graph.MergeASTFactsJSON(ext.FilePath, factsJSON, ext.FromType, manifestTech)
+			factsJSON, ext.FromType, ext.Status = mergeParserFacts(ext.FilePath, ext.Status, factsJSON, ext.FromType, manifestTech)
 			// An import alone is not something the model missed: the parser
 			// states every import of every file.
 			if modelFacts == 0 && hasNonImportFact(factsJSON) {
 				modelEmpty = append(modelEmpty, ext.FilePath)
-			}
-			if ext.Status != "extracted" && countFactsJSON(factsJSON) > 0 {
-				ext.Status = "extracted"
 			}
 		}
 
@@ -389,6 +386,32 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		ModelEmpty:    modelEmpty,
 		ModelFacts:    modelFactCounts,
 	}, nil
+}
+
+// mergeParserFacts is the one place the parser's deterministic facts join a
+// file's answer, for every way an answer reaches the store (outbox commit,
+// batch report, single report). A status that says there is nothing to extract
+// (no_runtime_architecture, config_only, type_only) does not erase what the
+// parser found, and a file that then holds facts is "extracted". Flow answers
+// and other statuses come back as they are.
+func mergeParserFacts(filePath, status, factsJSON, fromType string, manifestTech []string) (string, string, string) {
+	if !mergesASTFacts[status] || hasFlowFacts(factsJSON) {
+		return factsJSON, fromType, status
+	}
+	factsJSON, fromType = graph.MergeASTFactsJSON(filePath, factsJSON, fromType, manifestTech)
+	if status != "extracted" && countFactsJSON(factsJSON) > 0 {
+		status = "extracted"
+	}
+	return factsJSON, fromType, status
+}
+
+// loadManifestTech reads the tech list of the domain manifest in chronicleDir
+// (best-effort; empty selects the default rules).
+func loadManifestTech(chronicleDir string) []string {
+	if m, err := manifest.LoadFile(filepath.Join(chronicleDir, "chronicle.domain.yaml")); err == nil {
+		return m.Tech
+	}
+	return nil
 }
 
 // mergesASTFacts are the artifact statuses whose file gets the parser's facts.
@@ -610,12 +633,8 @@ func commitOneFileExtractedCounting(g *graph.Graph, ctx context.Context, item ma
 	// Same server-side AST merge as the outbox commit path — clients reporting
 	// via batch (read-only sandboxes) must not get systematically worse graphs.
 	// Flow artifacts skip the merge for the same reason the outbox path does.
-	if status == "extracted" && !hasFlowFacts(factsJSON) {
-		var manifestTech []string
-		if m, merr := manifest.LoadFile(filepath.Join(paths.Dir(), "chronicle.domain.yaml")); merr == nil {
-			manifestTech = m.Tech
-		}
-		factsJSON, fromType = graph.MergeASTFactsJSON(filePath, factsJSON, fromType, manifestTech)
+	if mergesASTFacts[status] {
+		factsJSON, fromType, status = mergeParserFacts(filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
 	}
 
 	var id int64
