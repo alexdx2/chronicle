@@ -140,9 +140,16 @@ func TestUpdatePaths_DeletedFileRetiresItsExternalEndpointEdges(t *testing.T) {
 			} else {
 				s.fullScan()
 			}
+			// The file's own node goes with them, and the edges that touch it.
+			lost := []string{extCallsPrices, extCallsQuotes, extCallsSvc, tomCallsStatus, tomCallsSvc,
+				"code:module:tom-and-jerry:arena-api/src/arena/arena-module->" + tomClientKey + ":CONTAINS",
+				"code:provider:tom-and-jerry:arena-api/src/arena/arena-service->" + tomClientKey + ":INJECTS"}
+			for _, flow := range []string{"get:/arena/history", "get:/arena/score", "post:/arena/attack", "post:/arena/trap", "ws:/watch-battle"} {
+				lost = append(lost, "flow:use_case:tom-and-jerry:"+flow+"->"+tomClientKey+":REQUIRES")
+			}
 			mustChange(t, before, s.active(),
-				nil, []string{extSystem},
-				nil, []string{extCallsPrices, extCallsQuotes, extCallsSvc, tomCallsStatus, tomCallsSvc})
+				nil, []string{extSystem, tomClientKey},
+				nil, lost)
 			for _, k := range []string{extEpPrices, extEpQuotes} {
 				if st := s.nodeStatus(k); nodeLive(st) {
 					t.Errorf("endpoint %s is still %s", k, st)

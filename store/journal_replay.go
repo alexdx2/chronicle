@@ -191,6 +191,11 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			return fmt.Errorf("node_rekey %s: %w", ev.Key, err)
 		}
 		newKey := str("new_key")
+		if to := str("displace_to"); to != "" {
+			if err := s.displaceNode(nodeID, newKey, to); err != nil {
+				return fmt.Errorf("node_rekey %s: %w", ev.Key, err)
+			}
+		}
 		// Same rewrite as Store.RekeyNode, layer and node_type included: they
 		// are part of the key, and a replay that left them behind would make
 		// the rebuilt db disagree with the live one about a node's type —

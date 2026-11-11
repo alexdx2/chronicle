@@ -394,11 +394,19 @@ type displacedNode struct {
 // turns up later takes the plain key from the node that held it, and its new
 // node is born under that key. It returns the number of nodes moved.
 func (g *Graph) SettleStemKeys(domainKey string, files []string, revisionID int64) (int, error) {
-	moved, err := g.settleStemKeys(domainKey, files, revisionID)
+	moved, err := g.settleStemKeys(domainKey, files, true, revisionID)
 	return len(moved), err
 }
 
-func (g *Graph) settleStemKeys(domainKey string, files []string, revisionID int64) ([]displacedNode, error) {
+// SettleStemKeysOfDeleted is SettleStemKeys after files were deleted from the
+// tree: their stems are settled among the files that remain (the deleted files
+// are not among the files known to exist, and their nodes are no longer active).
+func (g *Graph) SettleStemKeysOfDeleted(domainKey string, deleted []string, revisionID int64) (int, error) {
+	moved, err := g.settleStemKeys(domainKey, deleted, false, revisionID)
+	return len(moved), err
+}
+
+func (g *Graph) settleStemKeys(domainKey string, files []string, live bool, revisionID int64) ([]displacedNode, error) {
 	byStem := map[string][]string{}
 	for _, f := range files {
 		if pathHasStemExt(f) {
@@ -423,8 +431,10 @@ func (g *Graph) settleStemKeys(domainKey string, files []string, revisionID int6
 				owner = f
 			}
 		}
-		for _, f := range known {
-			consider(f)
+		if live {
+			for _, f := range known {
+				consider(f)
+			}
 		}
 		for _, n := range nodes {
 			consider(n.FilePath)
@@ -454,6 +464,19 @@ func (g *Graph) settleStemKeys(domainKey string, files []string, revisionID int6
 				continue
 			}
 			if _, err := g.store.GetNodeIDByKey(want); err == nil {
+				// A retired node (of a deleted file) still goes by the plain key:
+				// it gives the key up in the same move.
+				held, err := g.store.GetNodeByKey(want)
+				if err != nil || held.Status == "active" || held.FilePath == "" || !pathHasStemExt(held.FilePath) {
+					continue
+				}
+				away := extKeptNodeKey(domainKey, held.FilePath, held.NodeType)
+				if _, err := g.store.GetNodeIDByKey(away); err == nil {
+					continue
+				}
+				if err := g.store.RekeyNodeDisplacing(n.NodeID, n.NodeKey, want, n.FilePath, revisionID, away); err != nil {
+					return displaced, err
+				}
 				continue
 			}
 			if err := g.store.RekeyNode(n.NodeID, n.NodeKey, want, n.FilePath, revisionID); err != nil {

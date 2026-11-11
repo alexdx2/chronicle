@@ -473,6 +473,56 @@ func (s *Store) DeleteNode(key string) error {
 // journaled before it, the edge_upsert named a node that did not exist yet and
 // the journal stopped replaying.
 func (s *Store) RekeyNode(nodeID int64, oldKey, newKey, filePath string, revisionID int64) error {
+	return s.rekeyNode(nodeID, oldKey, newKey, filePath, revisionID, "")
+}
+
+// RekeyNodeDisplacing is RekeyNode to a key a node that is no longer active
+// (a retired node of a deleted file) still goes by: that node is renamed to
+// displacedTo first, in the same node_rekey event, so the move is one event
+// and a replay of the journal makes the same two renames. The key must be held
+// by a node that is not active, and displacedTo must be free.
+func (s *Store) RekeyNodeDisplacing(nodeID int64, oldKey, newKey, filePath string, revisionID int64, displacedTo string) error {
+	if displacedTo == "" {
+		return fmt.Errorf("RekeyNodeDisplacing %q: no key for the displaced node", newKey)
+	}
+	return s.rekeyNode(nodeID, oldKey, newKey, filePath, revisionID, displacedTo)
+}
+
+// displaceNode renames the node that is not active and goes by key to
+// displacedTo, with its edges.
+func (s *Store) displaceNode(movingID int64, key, displacedTo string) error {
+	var id int64
+	var status string
+	err := s.db.QueryRow(`SELECT node_id, status FROM graph_nodes WHERE node_key = ? AND node_id <> ?
+		AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0) ORDER BY node_id LIMIT 1`, key, movingID).Scan(&id, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("displace %q: %w", key, err)
+	}
+	if status == "active" {
+		return fmt.Errorf("displace %q: the node that holds it is active", key)
+	}
+	layer, nodeType := layerAndTypeOf(displacedTo)
+	if _, err := s.db.Exec(
+		`UPDATE graph_nodes SET node_key = ?, layer = COALESCE(NULLIF(?,''), layer), node_type = COALESCE(NULLIF(?,''), node_type)
+		 WHERE node_id = ?`, displacedTo, layer, nodeType, id); err != nil {
+		return fmt.Errorf("displace %q: %w", key, err)
+	}
+	// Edges that cannot take the new key stay behind under the old one.
+	if _, err := s.rekeyNodeEdges(id, displacedTo); err != nil {
+		return fmt.Errorf("displace %q: %w", key, err)
+	}
+	return nil
+}
+
+func (s *Store) rekeyNode(nodeID int64, oldKey, newKey, filePath string, revisionID int64, displacedTo string) error {
+	if displacedTo != "" {
+		if err := s.displaceNode(nodeID, newKey, displacedTo); err != nil {
+			return err
+		}
+	}
 	// layer and node_type come WITH the key, because they are part of it:
 	// a node keyed code:controller:d:src/x whose node_type still says provider
 	// contradicts itself, and every reader that filters by type — impact,
@@ -496,7 +546,7 @@ func (s *Store) RekeyNode(nodeID int64, oldKey, newKey, filePath string, revisio
 		RevisionID: revisionID,
 		Kind:       EvNodeRekey,
 		Key:        oldKey,
-		Fields:     map[string]any{"new_key": newKey, "file_path": filePath},
+		Fields:     rekeyFields(newKey, filePath, displacedTo),
 	}); err != nil {
 		return err
 	}
@@ -507,6 +557,14 @@ func (s *Store) RekeyNode(nodeID int64, oldKey, newKey, filePath string, revisio
 		}
 	}
 	return nil
+}
+
+func rekeyFields(newKey, filePath, displacedTo string) map[string]any {
+	f := map[string]any{"new_key": newKey, "file_path": filePath}
+	if displacedTo != "" {
+		f["displace_to"] = displacedTo
+	}
+	return f
 }
 
 // currentNodeKey is the node_key the row nodeID carries now. ok is false when

@@ -573,13 +573,44 @@ func (s *Store) UpdateEdgeTrust(edgeID int64, confidence, freshness, trustScore 
 	case "stale", "unknown":
 		activeExpr = "active"
 	}
+	var wasActive int
+	var edgeKey string
+	if err := s.db.QueryRow(`SELECT active, edge_key FROM graph_edges WHERE edge_id=?`, edgeID).Scan(&wasActive, &edgeKey); err != nil {
+		return fmt.Errorf("UpdateEdgeTrust lookup: %w", err)
+	}
 	_, err := s.db.Exec(`
 		UPDATE graph_edges SET confidence=?, freshness=?, trust_score=?, active=`+activeExpr+` WHERE edge_id=?
 	`, confidence, freshness, trustScore, edgeID)
 	if err != nil {
 		return fmt.Errorf("UpdateEdgeTrust: %w", err)
 	}
+	// The flag moved with the verdict on the evidence (an edge whose only
+	// evidence verification rejected is "removed" the moment it is written):
+	// that is a transition like any other, and it is journaled. Unjournaled,
+	// the replayed database kept the flag the edge was upserted with, and the
+	// verdict of a later pass ("stale" keeps the flag it finds) then differed
+	// between the live and the replayed database.
+	if nowActive := activeAfterTrust(wasActive, status); nowActive != wasActive {
+		return s.appendEvent(journalEvent{
+			DomainKey: domainFromEdgeKey(edgeKey),
+			Kind:      EvEdgeStatus,
+			Key:       edgeKey,
+			Fields:    map[string]any{"active": nowActive == 1, "status": status, "reason": "trust"},
+		})
+	}
 	return nil
+}
+
+// activeAfterTrust is the active flag UpdateEdgeTrust leaves on an edge that
+// had flag was, for the status the evidence gives.
+func activeAfterTrust(was int, status string) int {
+	switch status {
+	case "removed", "contradicted":
+		return 0
+	case "stale", "unknown":
+		return was
+	}
+	return 1
 }
 
 // UpdateEdgeVerificationStatus updates the verification_status field on an edge by key.
@@ -778,6 +809,21 @@ const ConfigValueRule = "config_value"
 // Each transition is journaled like MarkStaleEdges and MarkStaleNodes. Returns
 // the number of edges and nodes retired.
 func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revisionID int64) (edges, nodes int64, err error) {
+	return s.retireUnbackedByFiles(domainKey, files, false, revisionID)
+}
+
+// RetireUnbackedByDeletedFiles is RetireUnbackedByFiles for files that are gone
+// from the tree. A file that was only read again still has its node, and the
+// node stays while an active edge with evidence reaches it; a deleted file has
+// no node any more, so its own node (the one whose file_path is the deleted
+// file) is retired whatever other files still state about it, with the edges
+// that carry no evidence of other files. An edge another file still states
+// stays as that file states it.
+func (s *Store) RetireUnbackedByDeletedFiles(domainKey string, files []string, revisionID int64) (edges, nodes int64, err error) {
+	return s.retireUnbackedByFiles(domainKey, files, true, revisionID)
+}
+
+func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted bool, revisionID int64) (edges, nodes int64, err error) {
 	if len(files) == 0 {
 		return 0, 0, nil
 	}
@@ -891,10 +937,18 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 	keepN, keepNArgs := stillAssertedByAnImporter("graph_nodes", "node_id")
 	args = append([]any{domainKey}, fileArgs...)
 	args = append(args, fileArgs...)
+	nodeDead := deadClause("node_id", "graph_nodes")
+	if deleted {
+		// The file is the node's existence: it goes whatever the state of the
+		// rows that vouched for it (the structural phase's rows are replaced
+		// by its own contract, later than this runs).
+		nodeDead = "(" + nodeDead + " OR graph_nodes.file_path IN (" + marks + "))"
+		args = append(args, fileArgs...)
+	}
 	args = append(args, keepNArgs...)
 	dead, err := collect(`SELECT node_id, node_key, 0, 0 FROM graph_nodes
 		WHERE domain_key=? AND status='active' AND (valid_to_revision_id IS NULL OR valid_to_revision_id = 0)
-		  AND `+deadClause("node_id", "graph_nodes")+keepN+`
+		  AND `+nodeDead+keepN+`
 		ORDER BY node_key`, args)
 	if err != nil {
 		return edges, 0, fmt.Errorf("RetireUnbackedByFiles nodes: %w", err)
@@ -903,6 +957,20 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 	for _, n := range dead {
 		deadSet[n.id] = true
 		touched[n.id] = true
+	}
+	// A deleted file's own node: the file is its existence.
+	ownNode := map[int64]bool{}
+	if deleted {
+		for _, n := range dead {
+			var fp string
+			if err := s.db.QueryRow(`SELECT COALESCE(file_path,'') FROM graph_nodes WHERE node_id=?`, n.id).Scan(&fp); err == nil {
+				for _, f := range files {
+					if fp == f {
+						ownNode[n.id] = true
+					}
+				}
+			}
+		}
 	}
 	// A node with no evidence of its own (derived) or with dead evidence only
 	// survives through active edges that carry evidence. When none is left, its
@@ -934,11 +1002,16 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		}
 		var backed int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges e WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?)
-			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || backed > 0 {
+			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || (backed > 0 && !ownNode[id]) {
 			continue
 		}
-		derived, err := collect(`SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e
-			WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?) ORDER BY e.edge_key`, []any{id, id})
+		// The edges of a node that goes all go with it, also those another file
+		// still states: an edge stays active only while a live node stands at
+		// both its ends, and a node whose active edge has live evidence would be
+		// brought back by the next trust pass (node status is derived).
+		derivedQ := `SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e
+			WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?) ORDER BY e.edge_key`
+		derived, err := collect(derivedQ, []any{id, id})
 		if err != nil {
 			return edges, nodes, fmt.Errorf("RetireUnbackedByFiles derived edges: %w", err)
 		}
@@ -946,7 +1019,12 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 			if err := retireEdge(sub); err != nil {
 				return edges, nodes, err
 			}
-			queue = append(queue, sub.from, sub.to)
+			if !ownNode[id] {
+				queue = append(queue, sub.from, sub.to)
+			}
+			// A deleted file's own node takes its edges with it and no more:
+			// what stood on the other end of them (a flow that also needs other
+			// files) is not judged by this deletion.
 		}
 		if err := retireNode(subject{id: id, key: key}); err != nil {
 			return edges, nodes, err

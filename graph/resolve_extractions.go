@@ -551,7 +551,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			held = append(held, e.FilePath)
 		}
 		sort.Strings(held)
-		displaced, err := g.settleStemKeys(domainKey, held, revisionID)
+		displaced, err := g.settleStemKeys(domainKey, held, true, revisionID)
 		if err != nil {
 			return nil, fmt.Errorf("ResolveExtractions: settle stem keys: %w", err)
 		}

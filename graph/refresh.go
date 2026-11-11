@@ -113,8 +113,11 @@ func (g *Graph) RefreshFromDiff(domainKey, headSHA string, changedFiles, deleted
 	// vouched for leaves the graph here. Its evidence was just marked stale;
 	// a fact another file still states has live evidence and stays.
 	if len(deletedFiles) > 0 {
-		if res.RetiredEdges, res.RetiredNodes, err = g.store.RetireUnbackedByFiles(domainKey, deletedFiles, revID); err != nil {
+		if res.RetiredEdges, res.RetiredNodes, err = g.store.RetireUnbackedByDeletedFiles(domainKey, deletedFiles, revID); err != nil {
 			return nil, fmt.Errorf("RefreshFromDiff: retire deleted files' facts: %w", err)
+		}
+		if _, err = g.SettleStemKeysOfDeleted(domainKey, deletedFiles, revID); err != nil {
+			return nil, fmt.Errorf("RefreshFromDiff: settle the keys of files that shared a stem with a deleted one: %w", err)
 		}
 	}
 

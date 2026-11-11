@@ -335,13 +335,25 @@ func TestUpdatePaths_NewCallAddsOnlyTheCall(t *testing.T) {
 	})
 }
 
-// A deleted file states nothing: the two calls only it made are retired.
+// A deleted file states nothing: the two calls only it made are retired, and
+// so is the file's own node with the edges that touch it (the module that
+// contains it, the service that injects it, the flows that require it). Nothing
+// else changes, on either update path.
 func TestUpdatePaths_DeletedFileRetiresItsFacts(t *testing.T) {
+	const arena = "arena-api/src/arena/"
+	lost := []string{
+		tomCallsStatus, tomCallsSvc,
+		"code:module:tom-and-jerry:" + arena + "arena-module->" + tomClientKey + ":CONTAINS",
+		"code:provider:tom-and-jerry:" + arena + "arena-service->" + tomClientKey + ":INJECTS",
+	}
+	for _, flow := range []string{"get:/arena/history", "get:/arena/score", "post:/arena/attack", "post:/arena/trap", "ws:/watch-battle"} {
+		lost = append(lost, "flow:use_case:tom-and-jerry:"+flow+"->"+tomClientKey+":REQUIRES")
+	}
 	bothPaths(t, func(s *updateStand) {
 		gitIn(s.t, s.root, "rm", "-q", tomClientFile)
 		s.commit("delete the client")
 	}, func(t *testing.T, s *updateStand, before, after activeSets) {
-		mustChange(t, before, after, nil, nil, nil, []string{tomCallsStatus, tomCallsSvc})
+		mustChange(t, before, after, nil, []string{tomClientKey}, nil, lost)
 	})
 }
 

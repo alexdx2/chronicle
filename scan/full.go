@@ -614,9 +614,12 @@ func (r *fullRun) retireDeleted(d manifest.DomainEntry, dr *DomainReport) error 
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("scan: look up revision at %s: %w", ShortSHA(r.head), err)
 	}
-	e, n, err := st.RetireUnbackedByFiles(d.Key, gone, revID)
+	e, n, err := st.RetireUnbackedByDeletedFiles(d.Key, gone, revID)
 	if err != nil {
 		return fmt.Errorf("scan: retire deleted files' facts: %w", err)
+	}
+	if _, err := r.g.SettleStemKeysOfDeleted(d.Key, gone, revID); err != nil {
+		return fmt.Errorf("scan: settle the keys of files that shared a stem with a deleted one: %w", err)
 	}
 	dr.Retired += int(e + n)
 	return st.DeleteCoverageFiles(d.Key, gone)
