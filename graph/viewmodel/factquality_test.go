@@ -61,6 +61,11 @@ func TestGate_CountsFactsHiddenByBudgetAndFolding(t *testing.T) {
 		keys[i] = fmt.Sprintf("service:service:d:s%02d", i)
 		f.node(keys[i], "service", "service", fmt.Sprintf("s%02d", i), "")
 	}
+	// 80 providers owned by s00 overfill the c3 card budget (60), so the
+	// budget really hides cards.
+	for i := 0; i < 80; i++ {
+		f.node(fmt.Sprintf("code:provider:d:s00/src/p%02d", i), "code", "provider", fmt.Sprintf("p%02d", i), fmt.Sprintf("s00/src/p%02d.ts", i))
+	}
 	n := 0
 	for k := 1; k <= 4; k++ {
 		for i := 0; i < nsvc; i++ {
@@ -78,7 +83,7 @@ func TestGate_CountsFactsHiddenByBudgetAndFolding(t *testing.T) {
 			n++
 		}
 	}
-	for _, preset := range []string{"c2", "services", "c1"} {
+	for _, preset := range []string{"c2", "services", "c1", "c3"} {
 		v, err := BuildPreset(f.st, preset, "d", "")
 		if err != nil {
 			t.Fatal(err)
@@ -89,6 +94,9 @@ func TestGate_CountsFactsHiddenByBudgetAndFolding(t *testing.T) {
 		}
 		if s := v.Quality.UnconfirmedShare(); s != 0.40 {
 			t.Fatalf("%s: share %v want 0.40", preset, s)
+		}
+		if preset == "c3" && hiddenCount(v, reasonBudget) == 0 {
+			t.Fatalf("c3: the budget hid no card, the test proves nothing")
 		}
 		if preset == "c1" && len(v.Edges) >= 100 {
 			t.Fatalf("c1 folds services into one box, drew %d arrows", len(v.Edges))
@@ -105,5 +113,26 @@ func TestGate_NoFactsPasses(t *testing.T) {
 	}
 	if v.Quality != (FactQuality{}) || v.Quality.UnconfirmedShare() != 0 {
 		t.Fatalf("empty view: %+v", v.Quality)
+	}
+}
+
+func TestProofOf_RejectedBeatsDerivedAndStale(t *testing.T) {
+	// rejected + derived beside it → rejected
+	if got := ProofOf([]store.EvidenceRow{row("chronicle-scan", "rejected", ""), row("chronicle:system", "unverified", "")}); got != ProofRejected {
+		t.Fatalf("rejected+derived: got %s want rejected", got)
+	}
+	// model rows that are all stale → asserted (unconfirmed), not derived
+	stale := row("chronicle-scan", "unverified", "")
+	stale.EvidenceStatus = "stale"
+	if got := ProofOf([]store.EvidenceRow{stale}); got != ProofAsserted {
+		t.Fatalf("stale model: got %s want asserted", got)
+	}
+	// verified by a kind other than text_contains → structural
+	if got := ProofOf([]store.EvidenceRow{row("chronicle-scan", "verified", "import_specifier")}); got != ProofStructural {
+		t.Fatalf("import_specifier: got %s want structural", got)
+	}
+	// structural beside a rejected row stays structural
+	if got := ProofOf([]store.EvidenceRow{row("chronicle-ast", "unverified", ""), row("chronicle-scan", "rejected", "")}); got != ProofStructural {
+		t.Fatalf("structural+rejected: got %s want structural", got)
 	}
 }

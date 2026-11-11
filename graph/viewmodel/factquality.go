@@ -20,13 +20,14 @@ const (
 // ProofOf decides how an edge is known from its evidence rows. Signal rows
 // (store.SignalExtractorIDs) describe a node and are not counted.
 func ProofOf(evidence []store.EvidenceRow) EdgeProof {
-	var structural, token, asserted, derived, refuted bool
+	var structural, token, asserted, refuted bool
 	for _, e := range evidence {
 		if store.IsSignalExtractor(e.ExtractorID) || e.EvidencePolarity != "positive" {
 			continue
 		}
-		if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
-			continue
+		fresh := e.EvidenceStatus == "valid" || e.EvidenceStatus == "revalidated"
+		if !fresh && e.EvidenceStatus != "stale" {
+			continue // superseded or invalidated rows say nothing
 		}
 		if store.VerificationRefutes(e.VerificationStatus) {
 			refuted = true
@@ -35,12 +36,17 @@ func ProofOf(evidence []store.EvidenceRow) EdgeProof {
 		class := graph.AsserterClass(e)
 		verified := e.VerificationStatus == "verified"
 		switch {
+		case !fresh:
+			// Awaiting re-verification: a model's claim still unconfirmed.
+			if class == "model" {
+				asserted = true
+			}
 		case class == "structural", verified && e.AssertionKind != "text_contains":
 			structural = true
 		case verified && e.AssertionKind == "text_contains":
 			token = true
 		case class == "derived":
-			derived = true
+			// a system-derived row proves nothing of its own
 		default:
 			asserted = true
 		}
@@ -50,12 +56,10 @@ func ProofOf(evidence []store.EvidenceRow) EdgeProof {
 		return ProofStructural
 	case token:
 		return ProofTokenMatch
+	case refuted:
+		return ProofRejected // refuted rows beat any derived or unverified row beside them
 	case asserted:
 		return ProofAsserted
-	case derived:
-		return ProofDerived
-	case refuted:
-		return ProofRejected
 	}
 	return ProofDerived
 }

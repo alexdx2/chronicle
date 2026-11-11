@@ -2,8 +2,10 @@
 # diagram-smoke.sh — render the container and component presets of one or
 # more Chronicle projects and fail when a view is unreadable.
 #
-#   scripts/diagram-smoke.sh [--max-unconfirmed R] <project-dir>...
-#       each project has .depbot/chronicle.db; R is a share, default 0.20
+#   scripts/diagram-smoke.sh [--max-unconfirmed R|c1=R,c2=R,...] <project-dir>...
+#       each project has .depbot/chronicle.db; R is a share, default 0.20;
+#       a bare number applies to every preset, name=R pairs set single presets
+#       (a preset not named keeps 0.20)
 #
 # For every project and preset (c1 c2 c3 api services) it prints one line
 # (cards, arrows, hidden, signals, quality) and exits 1 when:
@@ -33,7 +35,12 @@ for dir in "$@"; do
 import json,sys
 d=json.load(sys.stdin)
 import os
-q=d["quality"]; maxu=float(os.environ["MAXU"])
+q=d["quality"]; limits=os.environ["MAXU"]
+if "=" in limits:
+    per=dict(kv.split("=") for kv in limits.split(","))
+    maxu=float(per.get(d["preset"],"0.20"))
+else:
+    maxu=float(limits)
 preset=d["preset"]; frames=d["frames"]; cards=d["cards"]; free=d["free"]; arrows=d["arrows"]; hidden=d["hidden"]; budget=d["budget"]; signals=d["signals"]
 unconf=q["token_match"]+q["asserted"]+q["rejected"]
 den=q["structural"]+unconf
