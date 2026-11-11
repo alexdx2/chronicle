@@ -1025,6 +1025,22 @@ func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []str
 // (the fact's representation was replaced, e.g. external_system merged into a
 // real service node).
 func (s *Store) markEvidenceStatusForOwner(targetKind string, ownerID int64, ownerKey, newStatus string) error {
+	return s.markEvidenceStatusForOwnerFrom(targetKind, ownerID, ownerKey, newStatus, "'valid','revalidated'")
+}
+
+// withdrawNodeEvidence is what the retire step does to the rows of the node it
+// retires: every row that still stood — valid, revalidated, or stale and
+// awaiting re-verification — is superseded. The node's file was read again and
+// no longer states it, so there is nothing left to re-verify; a row left
+// "stale" would say otherwise, and is what tells a retired node from one a
+// scan merely did not see (RetiredNodeIDs). Journaled like any status change.
+func (s *Store) withdrawNodeEvidence(nodeID int64, nodeKey string) error {
+	return s.markEvidenceStatusForOwnerFrom("node", nodeID, nodeKey, "superseded", "'valid','revalidated','stale'")
+}
+
+// markEvidenceStatusForOwnerFrom is the worker: fromStatuses is the quoted SQL
+// list of the statuses that transition.
+func (s *Store) markEvidenceStatusForOwnerFrom(targetKind string, ownerID int64, ownerKey, newStatus, fromStatuses string) error {
 	ownerCol := "node_id"
 	domain := DomainFromNodeKey(ownerKey)
 	if targetKind == "edge" {
@@ -1046,7 +1062,7 @@ func (s *Store) markEvidenceStatusForOwner(targetKind string, ownerID int64, own
 		SELECT evidence_id, COALESCE(evidence_uid,''), source_kind, COALESCE(repo_name,''),
 		       COALESCE(file_path,''), COALESCE(line_start,0), extractor_id, evidence_polarity
 		FROM graph_evidence
-		WHERE `+ownerCol+` = ? AND evidence_status IN ('valid','revalidated')`, ownerID)
+		WHERE `+ownerCol+` = ? AND evidence_status IN (`+fromStatuses+`)`, ownerID)
 	if err != nil {
 		return fmt.Errorf("markEvidenceStatusForOwner select: %w", err)
 	}

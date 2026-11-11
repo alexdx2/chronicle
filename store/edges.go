@@ -856,10 +856,12 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		}); err != nil {
 			return err
 		}
-		// Its file-less creation evidence goes with it: status is derived from
-		// evidence, and a valid row would bring the node back at the next
-		// trust recalculation (the same coherence rule as RetireNode).
-		if err := s.markEvidenceStatusForOwner("node", sub.id, sub.key, "stale"); err != nil {
+		// Its evidence goes with it — the file-less creation row, the signal
+		// rows, and the rows its file's re-read left stale: status is derived
+		// from evidence, and a valid row would bring the node back at the next
+		// trust recalculation (the same coherence rule as RetireNode). The
+		// rows are withdrawn, not left awaiting re-verification.
+		if err := s.withdrawNodeEvidence(sub.id, sub.key); err != nil {
 			return err
 		}
 		nodes++

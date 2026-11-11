@@ -534,17 +534,22 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	}
 	active := activeEdges(allEdges)
 
-	// A stale node that no active edge touches is a retired one: its file was
-	// read again and no longer states it, and nothing else refers to it
-	// (store.RetireUnbackedByFiles). There is nothing to await: it is not
-	// drawn, in a service frame by its path or anywhere else.
-	referenced := make(map[int64]bool, len(active)*2)
-	for _, e := range active {
-		referenced[e.FromNodeID], referenced[e.ToNodeID] = true, true
+	// A retired node is not drawn, in a service frame by its path or anywhere
+	// else: its file was read again and no longer states it, and nothing
+	// refers to it. One predicate says which nodes those are
+	// (store.RetiredNodeIDs); every other stale node — awaiting
+	// re-verification, refuted by the verifier, not seen by the last scan —
+	// is drawn with its provenance signal. The retired ones are accounted for
+	// in the hidden summary (reason "retired").
+	retiredIDs, err := st.RetiredNodeIDs(domain)
+	if err != nil {
+		return nil, err
 	}
+	var retired []store.NodeRow
 	kept := nodes[:0]
 	for _, n := range nodes {
-		if n.Status == "stale" && !referenced[n.NodeID] {
+		if retiredIDs[n.NodeID] {
+			retired = append(retired, n)
 			continue
 		}
 		kept = append(kept, n)
@@ -1388,6 +1393,14 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			continue // it is a frame, not a hidden node
 		}
 		k := filteredKey{n.Layer, n.NodeType, reason}
+		filteredCounts[k]++
+		filteredNames[k] = append(filteredNames[k], n.Name)
+	}
+	for _, n := range retired {
+		if !flowVisible && n.Layer == "flow" {
+			continue
+		}
+		k := filteredKey{n.Layer, n.NodeType, "retired"}
 		filteredCounts[k]++
 		filteredNames[k] = append(filteredNames[k], n.Name)
 	}

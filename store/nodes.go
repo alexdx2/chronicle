@@ -787,7 +787,7 @@ func (s *Store) MarkStaleNodes(domainKey string, revisionID int64) (int64, error
 }
 
 // RetireNode marks one active node stale and journals the transition, and
-// stales its evidence in the same write so the derived status stays coherent
+// withdraws its evidence in the same write so the derived status stays coherent
 // (a stale node with valid evidence recomputes back to active). No-op for a
 // node that is not active. Returns whether the node was retired.
 func (s *Store) RetireNode(nodeID, revisionID int64) (bool, error) {
@@ -808,7 +808,7 @@ func (s *Store) RetireNode(nodeID, revisionID int64) (bool, error) {
 	}); err != nil {
 		return false, err
 	}
-	if err := s.markEvidenceStatusForOwner("node", nodeID, key, "stale"); err != nil {
+	if err := s.withdrawNodeEvidence(nodeID, key); err != nil {
 		return false, err
 	}
 	return true, nil

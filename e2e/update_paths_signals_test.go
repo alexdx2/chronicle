@@ -11,14 +11,36 @@ import (
 	"github.com/alexdx2/chronicle-core/store"
 )
 
-// c3Of renders `chronicle view render --preset c3 --target <service>`.
-func (s *updateStand) c3Of(service string) string {
+// c3Raw renders `chronicle view render --preset c3 --target <service>`, text
+// and mermaid, lower case.
+func (s *updateStand) c3Raw(service string) string {
 	s.t.Helper()
 	v, err := viewmodel.BuildPreset(s.st, "c3", tjDomain, service)
 	if err != nil {
 		s.t.Fatalf("c3 of %s: %v", service, err)
 	}
 	return strings.ToLower(viewmodel.RenderText(v) + "\n" + viewmodel.RenderMermaid(v))
+}
+
+// c3Of is what that view DRAWS: the rendering without its hidden summary (the
+// "## hidden" block of the text, the "%% hidden" line of the mermaid), which
+// names what is not drawn and why.
+func (s *updateStand) c3Of(service string) string {
+	s.t.Helper()
+	var out []string
+	inHidden := false
+	for _, line := range strings.Split(s.c3Raw(service), "\n") {
+		switch {
+		case strings.TrimSpace(line) == "## hidden":
+			inHidden = true
+		case inHidden && strings.TrimSpace(line) == "":
+			inHidden = false
+		case inHidden, strings.HasPrefix(strings.TrimSpace(line), "%% hidden"):
+		default:
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // liveRowsOf lists "extractor_id (file)" of the node's live positive rows.
@@ -346,6 +368,9 @@ func TestUpdatePaths_SignalPassesDoNotReviveARetiredNode(t *testing.T) {
 			}
 			if c3 := s.c3Of("sales-api"); strings.Contains(c3, drawn) || strings.Contains(c3, "orders-controller") {
 				t.Errorf("C3 of sales-api still draws the controller:\n%s", c3)
+			}
+			if raw := s.c3Raw("sales-api"); !strings.Contains(raw, "retired: "+drawn) {
+				t.Errorf("C3 of sales-api does not name the controller as hidden, retired:\n%s", raw)
 			}
 			verifyJournal(t, s.g)
 
