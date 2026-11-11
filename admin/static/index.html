@@ -1157,7 +1157,7 @@ button,input,select,textarea{font-family:inherit}
           </div>
         </template>
         <!-- View legend (C2): lives OUTSIDE #graph-canvas, which the renderer empties on every render -->
-        <template x-if="viewActive">
+        <template x-if="viewActive && viewDrawn">
           <div class="graph-legend" data-testid="view-legend">
             <div class="legend-title">Legend</div>
             <div class="legend-row"><span class="legend-color" style="width:10px;height:10px;border-radius:2px" :style="'background:'+layerColor('service')+'40;border:1px solid '+layerColor('service')"></span><span>service</span></div>
@@ -2020,6 +2020,7 @@ function dashboard() {
     allRepos: [],
     // View-engine state (Graph tab Level control: C1/C2/C3 presets + deps/impact/path pivots)
     fitMode: 'readable',    // 'readable' | 'all' — remembered per browser (graph-renderer.js readFitMode)
+    viewDrawn: false,       // the view put cards on the canvas (legend shows only then)
     fitLine: '',            // "Showing part of this view (P %)…" or ''
     dashLegendText: '',     // legend's dashed row, derived from edgeDashOf's cases
     viewActive: false,      // true → Graph tab renders POST /api/view results through GraphRenderer
@@ -3905,6 +3906,7 @@ function dashboard() {
       // A list view (the flows lens): rows grouped by service, a row drills
       // into its flow's composition. No picture — the answer is the list.
       if (adapted.table) {
+        this.fitLine = ''; this.viewDrawn = false;   // a list has no card/arrow picture to legend
         await this.renderViewTable(top, adapted);
         return;
       }
@@ -3912,6 +3914,7 @@ function dashboard() {
       // common cause is a scope.domain that owns no nodes (stale deep link,
       // mis-resolved default domain) — name it and offer the way out.
       if ((adapted.nodes || []).length === 0) {
+        this.fitLine = ''; this.viewDrawn = false;
         const container = document.getElementById('graph-canvas');
         if (container) {
           const esc = t => String(t || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -3958,6 +3961,7 @@ function dashboard() {
         edges = edges.filter(e => !this._viewHierarchyKinds.includes(e._kind || e.edge_type));
       }
       const self = this;
+      this.viewDrawn = true;
       renderer.render({
         nodes: adapted.nodes,
         edges,
