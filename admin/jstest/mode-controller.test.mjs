@@ -40,3 +40,11 @@ test('Everything with 20 nodes lays out once', () => {
   mc.loadGraph({ nodes: [], edges: [] });
   assert.equal(layouts(), 1);
 });
+
+test('the Too large branch destroys the renderer before writing the message', () => {
+  const { mc } = setup(1501);
+  let destroyed = 0;
+  mc.renderer = { destroy() { destroyed++; } };
+  mc.render();
+  assert.equal(destroyed, 1);
+});

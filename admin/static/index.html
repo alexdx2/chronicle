@@ -2637,7 +2637,7 @@ function dashboard() {
           const graphCanvas = document.getElementById('graph-canvas');
           await this.modeController.init(graphCanvas);
           if (this.graphData && this.graphData.nodes) {
-            this.modeController.loadGraph(this.graphData, { render: !this._bootViewPending && !this.viewActive });
+            this.modeController.loadGraph(this.graphData, { render: false }); // callers render via renderGraph(), which enforces the layout limit
             this.modeController.setEdgeCategoryLookup(this.edgeCategoryLookup);
           }
         }
@@ -2656,7 +2656,7 @@ function dashboard() {
           this.buildEdgeCategoryLookup();
         }
         if (this.modeController) {
-          this.modeController.loadGraph(this.graphData, { render: !this._bootViewPending && !this.viewActive });
+          this.modeController.loadGraph(this.graphData, { render: false }); // callers render via renderGraph(), which enforces the layout limit
           this.modeController.setEdgeCategoryLookup(this.edgeCategoryLookup);
         }
         // Extract unique repos for filter dropdown

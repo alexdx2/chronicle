@@ -73,6 +73,7 @@ export class ModeController {
     if (!this.explore) return;
     const n = this.explore.visibleNodeCount();
     if (n > ModeController.EVERYTHING_LAYOUT_LIMIT) {
+      if (this.renderer) this.renderer.destroy();
       if (this.container) {
         this.container.innerHTML = '<div class="empty-state">Too large to lay out: ' + n +
           ' nodes. Use System, Services or Components, or filter.</div>';
