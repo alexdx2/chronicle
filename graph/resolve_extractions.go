@@ -552,6 +552,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// Collect all facts across all files
 	var allFiles []fileFacts
 	g.fileModels = map[string]string{}
+	// A scan's own resolve holds model readings; a role-scoped or deterministic
+	// one (the structural phase, the manifest pass) holds none.
+	defer g.fileTypesBegin(!opts.Deterministic && opts.ExtractionRole == "")()
 	defer func() { g.fileModels, g.currentModel = nil, "" }()
 
 	for _, ext := range extractions {
@@ -570,6 +573,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			g.fileModels[ext.FilePath] = m
 		}
 		allFiles = append(allFiles, fileFacts{extractionID: ext.ExtractionID, filePath: ext.FilePath, fromType: ext.FromType, facts: facts})
+		// What the reading itself states, before any pass adds facts to the file.
+		g.noteOwnReading(ext.FilePath, g.fileNodeType(ext.FromType, facts))
 	}
 
 	// Phase 1: Discover all entities mentioned across all files
@@ -639,10 +644,12 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	}
 	var parentRetries []pendingParentFact
 	for _, ff := range allFiles {
-		// File-level from_type > first fact that states one > "provider",
-		// through the registry — the same answer the scan file index holds
-		// for this file (fileNodeType).
-		fileNodeType := g.fileNodeType(ff.fromType, ff.facts)
+		// The type of the file's node, by the one rule every reference to the
+		// file follows too (file_node.go): what the model's reading states
+		// (file-level from_type > first fact that states one > "provider",
+		// through the registry), else the type the node already has, else
+		// that default. Every fact of the file goes by the one key it gives.
+		fileNodeType := g.decideOwnFileKey(domainKey, ff.filePath, g.fileNodeType(ff.fromType, ff.facts))
 		// Build the per-file import map: symbol → resolved file path (no ext).
 		// This allows provides/parent resolution to consult this file's imports first,
 		// making CONTAINS edges deterministic and immune to same-class-name collisions.
@@ -949,7 +956,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		assertionJSON, _ := json.Marshal(assertion)
 
 		// Try to find or create the edge — use fact-provided types
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		toName := inferNameFromImport(fact.To)
 
 		// Ensure from-node exists
@@ -974,20 +981,18 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// Which real file is behind the specifier. An import names a module,
 			// not a file: "./x.service" is x.service.ts, .tsx, .js or .jsx, and
 			// only the index knows which of them the graph has actually read.
-			targetFile := g.importTargetFile(resolvedPath)
+			// A file this resolve did not read is still a file the graph may
+			// know: by a stored reading, or by the node that stands for it.
+			targetFile := g.knownFile(domainKey, resolvedPath)
 
-			// Determine node type: check scanFileIndex first, then infer from class name.
-			nodeType := g.scanFileIndex.byPath[resolvedPath+".ts"]
-			if nodeType == "" {
-				nodeType = g.scanFileIndex.byPath[resolvedPath]
+			// The node of that file, whatever its type (file_node.go). The
+			// class name suggests a type only when nothing states one and the
+			// file has no node.
+			suggested := ""
+			if len(fact.Symbols) > 0 {
+				suggested = inferNodeTypeFromClassName(fact.Symbols[0])
 			}
-			if targetFile != "" && nodeType == "" {
-				nodeType = g.scanFileIndex.byPath[targetFile]
-			}
-			if nodeType == "" && len(fact.Symbols) > 0 {
-				nodeType = inferNodeTypeFromClassName(fact.Symbols[0])
-			}
-			toNodeKey = typedNodeKeyFromFile(domainKey, resolvedPath, nodeType)
+			toNodeKey = g.fileKey(domainKey, resolvedPath, suggested)
 
 			// The KEY drops the extension by convention; the node's file_path
 			// must not. resolvedPath was passed as both, so an import target
@@ -1178,7 +1183,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			fromID = svc.NodeID
 			fromService = true
 		} else {
-			fromNodeKey = typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+			fromNodeKey = g.ownFileKey(domainKey, filePath, fact.FromType)
 			fromID = g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		}
 
@@ -1257,7 +1262,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "http_call":
 		// External HTTP call — create service edge + evidence
 		// First, try to resolve hostname against known service aliases
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 
 		// A method glued in front of the address ("GET https://…") is the
@@ -1484,7 +1489,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.Method == "" && fact.Object == "" {
 			return counts, nil, nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		if err := g.ensureNode(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath); err != nil {
 			return counts, nil, err
 		}
@@ -1565,7 +1570,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			if target == nil {
 				return counts, g.detNoteUnresolved(filePath, "member_call", fact.To, detCandidateKeys(cands)), nil
 			}
-			fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+			fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 			fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 			edgeKey := fromNodeKey + "->" + target.NodeKey + ":USES_MODEL"
 			if g.detUpsertInferredEdge(store.EdgeRow{
@@ -1594,7 +1599,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		candidateName := strings.ToUpper(fact.To[:1]) + fact.To[1:]
 		modelKey := canonicalNodeKey("data:model:" + domainKey + ":" + candidateName)
 		if modelID, err := g.store.GetNodeIDByKey(modelKey); err == nil {
-			fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+			fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 			fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 			edgeKey := fromNodeKey + "->" + modelKey + ":USES_MODEL"
 			_, err := g.store.UpsertEdge(store.EdgeRow{
@@ -1628,7 +1633,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.To == "" {
 			return counts, nil, nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -1812,7 +1817,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.To == "" {
 			return counts, nil, nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 
 		// Capitalize model name
@@ -1859,7 +1864,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			fact.Kind = "http_call"
 			return g.resolveOneFact(domainKey, revisionID, filePath, fact, known, includeDevDeps)
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -1936,7 +1941,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if moduleType == "" {
 			moduleType = "module"
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, moduleType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, moduleType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		if fromID == 0 {
 			return counts, nil, nil
@@ -2022,7 +2027,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if !isPlausibleClassName(fact.To) {
 			return counts, nil, nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 		// Resolve injection target — import-map first (immune to same-class-name
@@ -2093,7 +2098,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		})
 
 		// Add evidence to the node (not edge)
-		nodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		nodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		_, _ = g.resolverNodeEvidence(nodeKey, validate.EvidenceInput{
 			TargetKind: "node", SourceKind: "file", FilePath: filePath,
 			ExtractorID: extractorID, ExtractorVersion: "1.0",
@@ -2128,7 +2133,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if strings.ToLower(fact.Transport) == "websocket" || strings.EqualFold(fact.Method, "SendAsync") {
 			return counts, nil, nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -2202,7 +2207,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "consumes", fact.To, nil), nil
 		}
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -2258,7 +2263,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 	case "endpoint":
 		// Endpoint — contract node + evidence
-		fromNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -2491,7 +2496,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// Unknown model — skip silently (agent hallucination guard).
 			return counts, nil, nil
 		}
-		usageFromKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		usageFromKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		usageFromID := g.ensureNodeID(domainKey, revisionID, usageFromKey, inferNameFromPath(filePath), filePath)
 		fKey := canonicalNodeKey("data:field:" + domainKey + ":" + validate.NormalizeName(fieldOwner) + "/" + validate.NormalizeName(fieldName))
 		fID := g.ensureNodeID(domainKey, revisionID, fKey, fieldOwner+"."+fieldName, "")
@@ -2668,7 +2673,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 
 		// Child = the file being scanned
-		childNodeKey := typedNodeKeyFromFile(domainKey, filePath, fact.FromType)
+		childNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		childID := g.ensureNodeID(domainKey, revisionID, childNodeKey, inferNameFromPath(filePath), filePath)
 
 		// Find parent node by name in the domain
@@ -3101,7 +3106,12 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 	// file is the same file; only what it turned out to be has changed — and
 	// RekeyNode carries layer and node_type across with the key.
 	if filePath != "" && isCodeKey(nodeKey) {
-		if existing := g.activeCodeNodeForFile(domainKey, filePath); existing != nil && existing.NodeKey != nodeKey {
+		if existing := g.activeCodeNodeForFile(domainKey, nodeKey, filePath); existing != nil && existing.NodeKey != nodeKey {
+			// The node keeps the real path of its file when the caller only
+			// had the specifier's extension-less spelling of it.
+			if existing.FilePath != "" && inferPathKey(existing.FilePath) == filePath {
+				filePath = existing.FilePath
+			}
 			g.noteEvidenceErr(g.store.RekeyNode(existing.NodeID, existing.NodeKey, nodeKey, filePath, revisionID))
 			g.detResetNameIndex()
 			// The moved node needs its existence re-asserted under the new key
@@ -5009,24 +5019,20 @@ func buildFileImportMap(moduleFilePath string, facts []Fact) map[string]string {
 func (g *Graph) resolveViaImportMapThenClassName(domainKey string, revisionID int64, symbol string, importMap map[string]string) (string, int64) {
 	if importMap != nil {
 		if resolvedPath, ok := importMap[symbol]; ok {
-			// Look up the node by each candidate type (controller, provider, module).
-			// The actual node type is already stored in the scanFileIndex.
-			nodeType := g.scanFileIndex.byPath[resolvedPath+".ts"]
-			if nodeType == "" {
-				// Try without extension (paths in scanFileIndex may lack extension).
-				nodeType = g.scanFileIndex.byPath[resolvedPath]
-			}
-			if nodeType == "" {
-				// Infer from class name as last resort.
-				nodeType = inferNodeTypeFromClassName(symbol)
-			}
-			nodeKey := typedNodeKeyFromFile(domainKey, resolvedPath, nodeType)
+			// The node of the file the specifier names, whatever its type
+			// (file_node.go); the class name suggests one only as a last resort.
+			nodeKey := canonicalNodeKey(g.fileKey(domainKey, resolvedPath, inferNodeTypeFromClassName(symbol)))
 			// Try to get existing node first.
 			if id, err := g.store.GetNodeIDByKey(nodeKey); err == nil {
 				return nodeKey, id
 			}
-			// Node may not exist yet if this file hasn't been processed; ensure it.
-			id := g.ensureNodeID(domainKey, revisionID, nodeKey, inferNameFromPath(resolvedPath), resolvedPath)
+			// Node may not exist yet if this file hasn't been processed; ensure
+			// it, under the real file when the graph knows which one it is.
+			targetFile := g.knownFile(domainKey, resolvedPath)
+			if targetFile == "" {
+				targetFile = resolvedPath
+			}
+			id := g.ensureNodeID(domainKey, revisionID, nodeKey, inferNameFromPath(resolvedPath), targetFile)
 			if id != 0 {
 				return nodeKey, id
 			}
@@ -5217,8 +5223,17 @@ func (g *Graph) restateFileNodes(domainKey string, revisionID int64) {
 	}
 	sort.Strings(paths)
 	for _, path := range paths {
-		key := canonicalNodeKey(typedNodeKeyFromFile(domainKey, path, g.scanFileIndex.byPath[path]))
+		key := canonicalNodeKey(g.fileKey(domainKey, path, g.scanFileIndex.byPath[path]))
 		id, err := g.store.GetNodeIDByKey(key)
+		if err != nil {
+			// The reading states a type the file's node does not have yet, and
+			// has no fact that would ask for the node: it moves here.
+			if n := g.codeNodeOfFile(domainKey, path); n != nil && n.FilePath != "" {
+				if id = g.ensureNodeID(domainKey, revisionID, key, inferNameFromPath(path), path); id != 0 {
+					err = nil
+				}
+			}
+		}
 		if err != nil || !g.ownCreationRowLapsed(id, path) {
 			continue
 		}
@@ -5263,11 +5278,7 @@ func (g *Graph) edgeHasLiveEvidence(edgeID int64) bool {
 func (g *Graph) lookupClassNameTarget(domainKey string, revisionID int64, className string) (string, int64) {
 	// Scanned file index — covers zero-fact files referenced by module provides/injects.
 	if fp := g.scanFileIndex.byClassName[className]; fp != "" {
-		nodeType := g.scanFileIndex.byPath[fp]
-		if nodeType == "" {
-			nodeType = inferNodeTypeFromClassName(className)
-		}
-		nodeKey := typedNodeKeyFromFile(domainKey, fp, nodeType)
+		nodeKey := g.fileKey(domainKey, fp, inferNodeTypeFromClassName(className))
 		id := g.ensureNodeID(domainKey, revisionID, nodeKey, inferNameFromPath(fp), fp)
 		return nodeKey, id
 	}
@@ -5320,11 +5331,7 @@ func (g *Graph) lookupClassNameTarget(domainKey string, revisionID int64, classN
 
 	// Stem from scan index without exact PascalCase hit.
 	if fp := g.scanFileIndex.byStem[strings.ToLower(dotCase)]; fp != "" {
-		nodeType := g.scanFileIndex.byPath[fp]
-		if nodeType == "" {
-			nodeType = inferNodeTypeFromClassName(className)
-		}
-		nodeKey := typedNodeKeyFromFile(domainKey, fp, nodeType)
+		nodeKey := g.fileKey(domainKey, fp, inferNodeTypeFromClassName(className))
 		id := g.ensureNodeID(domainKey, revisionID, nodeKey, inferNameFromPath(fp), fp)
 		return nodeKey, id
 	}
@@ -5983,9 +5990,19 @@ func isCodeKey(nodeKey string) bool {
 // whatever type it is keyed as. Exactly one is expected; when the graph already
 // holds more (from before the rekey below existed) the first by key is taken,
 // so the choice is at least stable across runs.
-func (g *Graph) activeCodeNodeForFile(domainKey, filePath string) *store.NodeRow {
+//
+// The file's node is first looked for under the stem its key uses, which is
+// the same with or without the extension (codeNodeOfFile). A placeholder found
+// that way (no file path yet) is the file's node only for a key that names the
+// same stem. Then by file path, for a node keyed by something else.
+func (g *Graph) activeCodeNodeForFile(domainKey, nodeKey, filePath string) *store.NodeRow {
 	if filePath == "" {
 		return nil
+	}
+	if n := g.codeNodeOfFile(domainKey, filePath); n != nil {
+		if n.FilePath != "" || qualifiedNameOf(n.NodeKey) == qualifiedNameOf(nodeKey) {
+			return n
+		}
 	}
 	nodes, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "code", Status: "active"})
 	if err != nil {

@@ -427,6 +427,10 @@ func (g *Graph) detImportMapTarget(domainKey, symbol string, importMap map[strin
 	if !ok || resolvedPath == "" {
 		return "", 0
 	}
+	// One file is one node, whatever type it is keyed as.
+	if n := g.codeNodeOfFile(domainKey, resolvedPath); n != nil {
+		return n.NodeKey, n.NodeID
+	}
 	for _, nodeType := range []string{"provider", "controller", "module"} {
 		key := typedNodeKeyFromFile(domainKey, resolvedPath, nodeType)
 		if id, err := g.store.GetNodeIDByKey(key); err == nil && id > 0 {

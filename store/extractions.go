@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 )
@@ -423,6 +424,38 @@ func (s *Store) ListStandingExtractionsByRole(domainKey, role string) ([]Extract
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// NewestScanExtractionAtBlob returns the newest scan-owned reading of a file
+// that was made from the given blob, in any revision and whether or not it has
+// been resolved; nil when there is none. The structural phase's and the
+// manifest pass's standing rows are another writer's account, a flow row is
+// phase 2's, a failed read states nothing, and a row with no blob is a reading
+// of unknown content: none of them is returned.
+func (s *Store) NewestScanExtractionAtBlob(domainKey, filePath, blobSHA string) (*ExtractionRow, error) {
+	if blobSHA == "" {
+		return nil, nil
+	}
+	var r ExtractionRow
+	err := s.db.QueryRow(`SELECT extraction_id, revision_id, domain_key, file_path, status,
+	             COALESCE(from_type,''), COALESCE(extraction_role,'single'),
+	             COALESCE(vote_group,''), COALESCE(vote_index,0),
+	             facts_json, COALESCE(error_message,''), COALESCE(metadata,'{}'), COALESCE(blob_sha,''), created_at
+	      FROM scan_extractions
+	      WHERE domain_key = ? AND file_path = ? AND blob_sha = ? AND status <> 'failed'
+	        AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`', 'flow')
+	      ORDER BY extraction_id DESC LIMIT 1`, domainKey, filePath, blobSHA).Scan(
+		&r.ExtractionID, &r.RevisionID, &r.DomainKey,
+		&r.FilePath, &r.Status, &r.FromType, &r.ExtractionRole,
+		&r.VoteGroup, &r.VoteIndex,
+		&r.FactsJSON, &r.ErrorMessage, &r.Metadata, &r.BlobSHA, &r.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("NewestScanExtractionAtBlob: %w", err)
+	}
+	return &r, nil
 }
 
 // ListUnresolvedExtractions returns extractions with status='extracted' (not yet resolved into graph).

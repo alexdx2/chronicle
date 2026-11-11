@@ -28,6 +28,9 @@ type Graph struct {
 
 	// scanFileIndex is populated during ResolveExtractions for class-name → file_path lookup.
 	scanFileIndex scanFileIndex
+	// fileTypes is the per-resolve state of "one node per file, one rule for
+	// its type" (file_node.go); nil outside a resolve.
+	fileTypes *fileTypes
 
 	// currentFileImportMap is set per-file during ResolveExtractions.
 	// It maps each imported symbol to the resolved absolute file path derived from
