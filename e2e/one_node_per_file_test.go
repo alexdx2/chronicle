@@ -2,6 +2,8 @@ package e2e
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -333,6 +335,132 @@ func TestOneNodePerFile_TwoFilesSharingAStemKeepTwoNodes(t *testing.T) {
 					if n := rekeyEvents(t, s) - base; n != 0 {
 						t.Errorf("scan %c: %d node_rekey events since the first scan, want 0", rune('2'+i), n)
 					}
+				}
+			})
+		}
+	}
+}
+
+// addFile writes a new file into the stand's repository and commits it.
+func (s *updateStand) addFile(rel, body string) {
+	s.t.Helper()
+	p := filepath.Join(s.root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		s.t.Fatal(err)
+	}
+	gitIn(s.t, s.root, "add", rel)
+	s.commit("add " + rel)
+}
+
+// The plain key of two files that differ only in their extension belongs to a
+// fixed one — the first extension an extension-less import tries (.ts before
+// .js) — not to whichever file was scanned first. A fresh clone and a
+// long-lived database then hold the same keys, and "./handler" lands on the
+// same file. If the preferred file turns up later, the node that held the plain
+// key moves once and the preferred file takes it.
+func TestOneNodePerFile_PlainKeyOwnerIsFixed(t *testing.T) {
+	const (
+		tsFile   = "src/handler.ts"
+		jsFile   = "src/handler.js"
+		tsSrc    = "export class Handler {\n  run() { return 1; }\n}\n"
+		jsSrc    = "class Handler {\n  run() { return 2; }\n}\nmodule.exports = Handler;\n"
+		mainFile = "src/main.ts"
+		mainSrc  = "import { Handler } from './handler';\n\nexport class Main {\n  constructor(private readonly h: Handler) {}\n}\n"
+		plainKey = "code:provider:" + tjDomain + ":src/handler"
+		extKey   = "code:provider:" + tjDomain + ":src/handler-js"
+	)
+	answer := map[string]any{"status": "extracted", "from_type": "provider", "facts": []any{
+		map[string]any{"kind": "http_call", "method": "GET", "target": "https://stock.example.com/items"},
+	}}
+	mainAnswer := map[string]any{"status": "extracted", "from_type": "provider", "facts": []any{
+		map[string]any{"kind": "import", "to": "./handler", "symbols": []any{"Handler"}},
+		map[string]any{"kind": "injects", "to": "Handler"},
+	}}
+	cases := []struct {
+		name         string
+		first, later []string
+	}{
+		{"js then ts", []string{jsFile}, []string{tsFile}},
+		{"ts then js", []string{tsFile}, []string{jsFile}},
+		{"both at once", []string{tsFile, jsFile}, nil},
+	}
+	src := map[string]string{tsFile: tsSrc, jsFile: jsSrc}
+	for _, c := range cases {
+		for _, path := range []string{"U", "F"} {
+			if c.later == nil && path == "U" {
+				continue // one commit only: nothing for refresh/extract to diff
+			}
+			t.Run(c.name+"/"+path, func(t *testing.T) {
+				// An unrelated .js file keeps both extensions in the scan's scope.
+				files := map[string]string{"package.json": shopPackage, mainFile: mainSrc, "src/util.js": "module.exports = {};\n"}
+				for _, f := range c.first {
+					files[f] = src[f]
+				}
+				s := newRepoStand(t, files, map[string]map[string]any{
+					tsFile: answer, jsFile: answer, mainFile: mainAnswer,
+				})
+				scanAgain := func() {
+					t.Helper()
+					if path == "U" {
+						s.refreshExtract()
+					} else {
+						s.fullScan()
+					}
+				}
+				s.fullScan()
+				for _, f := range c.later {
+					s.addFile(f, src[f])
+					scanAgain()
+				}
+				keys := map[string]string{}
+				nodes, err := s.st.ListNodes(store.NodeFilter{Domain: tjDomain, Layer: "code", Status: "active"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range nodes {
+					if n.FilePath == tsFile || n.FilePath == jsFile {
+						keys[n.FilePath] = n.NodeKey
+					}
+				}
+				if keys[tsFile] != plainKey || keys[jsFile] != extKey {
+					t.Errorf("keys by file = %v, want %s -> %s and %s -> %s", keys, tsFile, plainKey, jsFile, extKey)
+				}
+				// "./handler" lands on the .ts node.
+				mainNode, err := s.st.GetNodeByKey("code:provider:" + tjDomain + ":src/main")
+				if err != nil {
+					t.Fatalf("no node for %s: %v", mainFile, err)
+				}
+				on := true
+				edges, err := s.st.ListEdges(store.EdgeFilter{Active: &on})
+				if err != nil {
+					t.Fatal(err)
+				}
+				landed := map[string]bool{}
+				for _, e := range edges {
+					if e.FromNodeID != mainNode.NodeID {
+						continue
+					}
+					if to, err := s.st.GetNodeByID(e.ToNodeID); err == nil && (to.FilePath == tsFile || to.FilePath == jsFile) {
+						landed[to.FilePath] = true
+					}
+				}
+				if !landed[tsFile] || landed[jsFile] {
+					t.Errorf("edges from %s reach %v, want only %s", mainFile, landed, tsFile)
+				}
+				if n := rekeyEvents(t, s); n > 1 {
+					t.Errorf("%d node_rekey events in the whole sequence, want at most 1", n)
+				}
+				verifyJournal(t, s.g)
+				base := rekeyEvents(t, s)
+				for i := 0; i < 2; i++ {
+					scanAgain()
+					if n := rekeyEvents(t, s) - base; n != 0 {
+						t.Errorf("unchanged rescan %d: %d node_rekey events, want 0", i+1, n)
+					}
+					verifyJournal(t, s.g)
 				}
 			})
 		}

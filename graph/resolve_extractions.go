@@ -537,6 +537,34 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// Merge voted extractions before resolving
 	extractions := mergeVotedExtractions(rawExtractions)
 
+	// Two files that differ only in their extension: the one the fixed rule
+	// prefers holds the plain key before any node is named, and the files that
+	// import the stem without an extension are read again, so that the import
+	// lands on the file that holds it.
+	var stemDisplaced []displacedNode
+	stemImporters := map[string]bool{}
+	{
+		have := map[string]bool{}
+		held := make([]string, 0, len(extractions))
+		for _, e := range extractions {
+			have[e.FilePath] = true
+			held = append(held, e.FilePath)
+		}
+		sort.Strings(held)
+		displaced, err := g.settleStemKeys(domainKey, held, revisionID)
+		if err != nil {
+			return nil, fmt.Errorf("ResolveExtractions: settle stem keys: %w", err)
+		}
+		if len(displaced) > 0 {
+			stemDisplaced = displaced
+			readings := g.importerReadings(domainKey, displaced, have, opts.ExtractionRole)
+			for _, r := range readings {
+				stemImporters[r.FilePath] = true
+			}
+			extractions = append(extractions, readings...)
+		}
+	}
+
 	result := &ResolveExtractionsResult{
 		FilesProcessed: len(extractions),
 		Degraded:       len(degradedFiles) > 0,
@@ -836,6 +864,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	if err := g.detFlush(result); err != nil {
 		return nil, fmt.Errorf("ResolveExtractions: %w", err)
 	}
+	g.retireStemImports(stemDisplaced, stemImporters, revisionID)
 	if opts.derivedPassesOn() {
 		// The quality report reads the whole domain to judge a whole scan;
 		// one commit's worth of files is not a scan to judge.
@@ -7197,4 +7226,31 @@ func edgeEvidenceAllRejected(s *store.Store, edgeID int64) bool {
 		}
 	}
 	return true
+}
+
+// retireStemImports turns off the edges that a file read again above still has
+// into a node that left the plain key, unless that read stated them again (an
+// import that names the extension keeps its edge): the extension-less import
+// they came from now lands on the file that holds the plain key.
+func (g *Graph) retireStemImports(displaced []displacedNode, importers map[string]bool, revisionID int64) {
+	if len(displaced) == 0 || len(importers) == 0 {
+		return
+	}
+	on := true
+	for _, d := range displaced {
+		edges, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: d.id, Active: &on})
+		if err != nil {
+			continue
+		}
+		for _, e := range edges {
+			if e.LastSeenRevisionID == revisionID {
+				continue
+			}
+			from, err := g.store.GetNodeByID(e.FromNodeID)
+			if err != nil || !importers[from.FilePath] {
+				continue
+			}
+			g.noteEvidenceErr(g.store.DeactivateEdge(e.EdgeID, "extension-less import now resolves to the file that holds the plain key"))
+		}
+	}
 }

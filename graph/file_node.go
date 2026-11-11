@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -56,9 +57,9 @@ type fileTypes struct {
 	own map[string]string
 	// ownKeys: file -> the key its own facts go by in this resolve.
 	ownKeys map[string]string
-	// stems: stem -> the smallest indexed file path that has it (built on
+	// stems: stem -> the indexed files that have it (built on
 	// first use; see typedFileKey).
-	stems map[string]string
+	stems map[string][]string
 	// stored memoizes storedReading by the path asked for.
 	stored map[string]storedReading
 	// standing: file -> the type the structural phase's standing row states;
@@ -254,68 +255,268 @@ func extKeptNodeKey(domain, path, nodeType string) string {
 	return typedNodeKey(domain, norm, nodeType)
 }
 
+// stemExts are the extensions inferPathKey takes off a path: the spellings a
+// file of a stem may have.
+var stemExts = []string{".ts", ".tsx", ".js", ".jsx", ".go", ".py", ".json", ".yaml", ".yml", ".prisma", ".graphql", ".proto", ".csproj", ".cs", ".java", ".rb"}
+
+// plainKeyPrecedes is the one rule for which of two files that differ only in
+// their extension holds the plain key (src/handler) while the other keeps its
+// extension in the key (src/handler-js): the file whose extension an
+// extension-less import specifier tries first (moduleExts: .ts, .tsx, .js,
+// .jsx); of the rest, the lexically first extension. A file in that list
+// precedes one that is not. It does not depend on which file was scanned first,
+// so a fresh clone and a long-lived database hold the same keys.
+func plainKeyPrecedes(a, b string) bool {
+	rank := func(p string) (int, string) {
+		ext := filepath.Ext(p)
+		for i, e := range moduleExts {
+			if ext == e {
+				return i, ext
+			}
+		}
+		return len(moduleExts), ext
+	}
+	ra, ea := rank(a)
+	rb, eb := rank(b)
+	if ra != rb {
+		return ra < rb
+	}
+	if ea != eb {
+		return ea < eb
+	}
+	return a < b
+}
+
 // typedFileKey is typedNodeKeyFromFile for a real file, plus the one case the
 // stem cannot tell apart: two files that differ only in their extension. The
-// file that has a node keeps the key that node has. A file with none takes the
-// plain key unless another file holds it — a node of that file stands there, or
-// that file is indexed by this resolve, has no node yet and sorts first — and
-// then keeps its extension in the key. A file with no such clash is keyed
+// file that precedes the others by plainKeyPrecedes takes the plain key; every
+// other keeps its extension in the key. A file with no such clash is keyed
 // exactly as before.
 func (g *Graph) typedFileKey(domain, path, nodeType string) string {
 	plain := typedNodeKeyFromFile(domain, path, nodeType)
 	if path == "" || !pathHasStemExt(path) {
 		return plain
 	}
-	ext := extKeptNodeKey(domain, path, nodeType)
-	if n := g.codeNodeOfFile(domain, path); n != nil && n.FilePath == path {
-		if qualifiedNameOf(n.NodeKey) == qualifiedNameOf(ext) {
-			return ext
-		}
+	if g.plainKeyOwner(domain, path) == path {
 		return plain
 	}
-	if g.stemHeldByAnotherFile(domain, path) {
-		return ext
-	}
-	return plain
+	return extKeptNodeKey(domain, path, nodeType)
 }
 
-func (g *Graph) stemHeldByAnotherFile(domain, path string) bool {
+// stemNodes are the active code nodes of the files that share the stem of path
+// (path's own included), whatever type they are keyed as and whether the key
+// carries the extension.
+func (g *Graph) stemNodes(domain, path string) []store.NodeRow {
+	stem := inferPathKey(path)
 	types := g.codeTypeCandidates()
-	keys := make([]string, 0, len(types))
+	keys := make([]string, 0, len(types)*(len(stemExts)+1))
 	for _, t := range types {
 		keys = append(keys, typedNodeKeyFromFile(domain, path, t))
+		for _, e := range stemExts {
+			keys = append(keys, extKeptNodeKey(domain, stem+e, t))
+		}
 	}
-	if nodes, _, err := g.store.GetNodesByKeys(keys); err == nil {
-		for i := range nodes {
-			n := &nodes[i]
-			if n.Layer == "code" && n.FilePath != "" && n.FilePath != path && pathHasStemExt(n.FilePath) &&
-				inferPathKey(n.FilePath) == inferPathKey(path) {
-				return true
+	nodes, _, err := g.store.GetNodesByKeys(keys)
+	if err != nil {
+		return nil
+	}
+	var out []store.NodeRow
+	for _, n := range nodes {
+		if n.Layer == "code" && n.FilePath != "" && pathHasStemExt(n.FilePath) && inferPathKey(n.FilePath) == stem {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// stemFiles are the files of path's stem this resolve knows to exist: those
+// with an active node and those the resolve holds a reading of.
+func (g *Graph) stemFiles(domain, path string) []string {
+	stem := inferPathKey(path)
+	seen := map[string]bool{}
+	var out []string
+	add := func(f string) {
+		if !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	for _, n := range g.stemNodes(domain, path) {
+		add(n.FilePath)
+	}
+	if ft := g.fileTypes; ft != nil {
+		if ft.stems == nil {
+			ft.stems = map[string][]string{}
+			for f := range g.scanFileIndex.byPath {
+				if pathHasStemExt(f) {
+					st := inferPathKey(f)
+					ft.stems[st] = append(ft.stems[st], f)
+				}
+			}
+		}
+		for _, f := range ft.stems[stem] {
+			add(f)
+		}
+	} else {
+		for f := range g.scanFileIndex.byPath {
+			if pathHasStemExt(f) && inferPathKey(f) == stem {
+				add(f)
 			}
 		}
 	}
-	ft := g.fileTypes
-	if ft == nil {
-		return false
+	sort.Strings(out)
+	return out
+}
+
+// plainKeyOwner is the file of path's stem that holds the plain key: path
+// itself unless a known file of the stem precedes it.
+func (g *Graph) plainKeyOwner(domain, path string) string {
+	best := path
+	for _, f := range g.stemFiles(domain, path) {
+		if f != path && plainKeyPrecedes(f, best) {
+			best = f
+		}
 	}
-	if ft.stems == nil {
-		ft.stems = map[string]string{}
-		for f := range g.scanFileIndex.byPath {
-			if !pathHasStemExt(f) {
+	return best
+}
+
+// displacedNode is a node that left the plain key of its stem.
+type displacedNode struct {
+	id   int64
+	file string
+}
+
+// SettleStemKeys gives the plain key of every stem the files name to the file
+// that holds it by plainKeyPrecedes, and the extension key to the others, moving
+// the nodes that stand under the other spelling (each move is one node_rekey).
+// files are files known to exist (a resolve's readings); the active nodes
+// stand for the rest. It runs before a resolve names any node, so the file that
+// turns up later takes the plain key from the node that held it, and its new
+// node is born under that key. It returns the number of nodes moved.
+func (g *Graph) SettleStemKeys(domainKey string, files []string, revisionID int64) (int, error) {
+	moved, err := g.settleStemKeys(domainKey, files, revisionID)
+	return len(moved), err
+}
+
+func (g *Graph) settleStemKeys(domainKey string, files []string, revisionID int64) ([]displacedNode, error) {
+	byStem := map[string][]string{}
+	for _, f := range files {
+		if pathHasStemExt(f) {
+			byStem[inferPathKey(f)] = append(byStem[inferPathKey(f)], f)
+		}
+	}
+	stems := make([]string, 0, len(byStem))
+	for st := range byStem {
+		stems = append(stems, st)
+	}
+	sort.Strings(stems)
+	var displaced []displacedNode
+	for _, st := range stems {
+		known := byStem[st]
+		nodes := g.stemNodes(domainKey, known[0])
+		if len(nodes) == 0 {
+			continue
+		}
+		owner := ""
+		consider := func(f string) {
+			if owner == "" || plainKeyPrecedes(f, owner) {
+				owner = f
+			}
+		}
+		for _, f := range known {
+			consider(f)
+		}
+		for _, n := range nodes {
+			consider(n.FilePath)
+		}
+		sort.Slice(nodes, func(i, j int) bool { return nodes[i].NodeKey < nodes[j].NodeKey })
+		var toPlain []store.NodeRow
+		for _, n := range nodes {
+			if n.FilePath == owner {
+				toPlain = append(toPlain, n)
 				continue
 			}
-			st := inferPathKey(f)
-			if cur, ok := ft.stems[st]; !ok || f < cur {
-				ft.stems[st] = f
+			want := extKeptNodeKey(domainKey, n.FilePath, n.NodeType)
+			if n.NodeKey == want {
+				continue
+			}
+			if _, err := g.store.GetNodeIDByKey(want); err == nil {
+				continue
+			}
+			if err := g.store.RekeyNode(n.NodeID, n.NodeKey, want, n.FilePath, revisionID); err != nil {
+				return displaced, err
+			}
+			displaced = append(displaced, displacedNode{id: n.NodeID, file: n.FilePath})
+		}
+		for _, n := range toPlain {
+			want := typedNodeKeyFromFile(domainKey, n.FilePath, n.NodeType)
+			if n.NodeKey == want {
+				continue
+			}
+			if _, err := g.store.GetNodeIDByKey(want); err == nil {
+				continue
+			}
+			if err := g.store.RekeyNode(n.NodeID, n.NodeKey, want, n.FilePath, revisionID); err != nil {
+				return displaced, err
 			}
 		}
 	}
-	first := ft.stems[inferPathKey(path)]
-	if first == "" || first == path || first > path {
-		return false
+	if len(displaced) > 0 {
+		g.detResetNameIndex()
 	}
-	// The smaller file takes the plain key unless it already has a node.
-	return g.codeNodeOfFile(domain, first) == nil
+	return displaced, nil
+}
+
+// importerReadings are the readings of the files whose nodes have an active
+// edge into a node that just left the plain key: an extension-less import of
+// the stem now means the file that holds the plain key, and only the importer's
+// own reading says which of its edges came from such a specifier. The readings
+// are the ones the resolve would use for the file (the scan's newest at the
+// file's blob; the structural phase's standing row), minus the files the
+// resolve already holds.
+func (g *Graph) importerReadings(domainKey string, displaced []displacedNode, have map[string]bool, role string) []store.ExtractionRow {
+	var standing map[string]store.ExtractionRow
+	if role != "" {
+		rows, err := g.store.ListStandingExtractionsByRole(domainKey, role)
+		if err != nil {
+			return nil
+		}
+		standing = map[string]store.ExtractionRow{}
+		for _, r := range rows {
+			standing[r.FilePath] = r // oldest first: the newest wins
+		}
+	}
+	on := true
+	var out []store.ExtractionRow
+	for _, d := range displaced {
+		edges, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: d.id, Active: &on})
+		if err != nil {
+			continue
+		}
+		for _, e := range edges {
+			from, err := g.store.GetNodeByID(e.FromNodeID)
+			if err != nil || from.FilePath == "" || from.FilePath == d.file || have[from.FilePath] {
+				continue
+			}
+			have[from.FilePath] = true
+			if role != "" {
+				if r, ok := standing[from.FilePath]; ok && (r.Status == "extracted" || r.Status == "resolved") {
+					r.Status = "extracted"
+					out = append(out, r)
+				}
+				continue
+			}
+			blob, err := gitutil.FileBlobSHA(ProjectRoot(), from.FilePath)
+			if err != nil || blob == "" {
+				continue
+			}
+			if r, err := g.store.NewestScanExtractionAtBlob(domainKey, from.FilePath, blob); err == nil && r != nil && (r.Status == "extracted" || r.Status == "resolved") {
+				r.Status = "extracted"
+				out = append(out, *r)
+			}
+		}
+	}
+	return out
 }
 
 // hasModuleExt reports whether the path already names a file an import can
