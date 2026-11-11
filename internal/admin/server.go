@@ -426,9 +426,18 @@ func (s *Server) pollRequests() {
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	cwd, _ := os.Getwd()
 	domain := s.domainFromManifest()
+	// domain_keys: the domain keys the database has. The page asks for one of
+	// these; the manifest name is only a display label.
+	keys := []string{}
+	if st := s.getStore(); st != nil {
+		if ks, err := st.GetDomains(); err == nil && ks != nil {
+			keys = ks
+		}
+	}
 	httpJSON(w, map[string]any{
 		"project_dir":   cwd,
 		"domain":        domain,
+		"domain_keys":   keys,
 		"manifest_path": s.manifestPath,
 		"port":          s.port,
 		"version":       version.Version,

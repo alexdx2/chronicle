@@ -307,3 +307,16 @@ test('adaptView: a collapsed service group carries its signal into _signal', () 
   assert.equal(byKey['service:service:d:a']._signal, 'stale · evidence rejected');
   assert.equal(byKey['service:service:d:b']._signal, undefined);
 });
+
+// ── C6: the page asks for a domain key the database has ──
+test('pickDomain: manifest name is a label; the first graph request uses domain_keys', () => {
+  const { pickDomain } = globalThis.ViewAdapter;
+  const info = { name: 'okeep.auto (autocar)', domain: 'okeep.auto (autocar)', domain_keys: ['auto'] };
+  assert.equal(pickDomain(info, ''), 'auto');
+  assert.equal(pickDomain(info, 'stale-domain'), 'auto');
+  assert.equal('/api/graph?domain=' + pickDomain(info, ''), '/api/graph?domain=auto');
+  assert.equal(pickDomain({ domain_keys: ['a', 'b'] }, 'b'), 'b');
+  // no domain_keys (older/Pro server): behaviour unchanged
+  assert.equal(pickDomain({ domain: 'x' }, ''), 'x');
+  assert.equal(pickDomain({ domain_keys: [] }, 'r'), 'r');
+});

@@ -444,5 +444,18 @@ function edgeTrustLine(e) {
   return { kind: 'number', text: 'confidence ' + Math.round(n * 100) + '%', warn: n < 0.65, level: n >= 0.85 ? 'high' : (n >= 0.65 ? 'mid' : 'low') };
 }
 
-window.ViewAdapter = { edgeTrustLine, b64urlEncode, b64urlDecode, presetSpec, specPath, specFlow, presetTitle, shortName, adaptView, statsLine, pillsLabel };
+/* pickDomain: the domain key the page asks for. /api/info lists the keys the
+   database has (domain_keys); the manifest name is only a display label. A
+   remembered/declared domain that is not among the keys falls back to the
+   first key. Without domain_keys (an older or Pro server) the remembered
+   value, then info.domain, stand as before. */
+function pickDomain(info, remembered) {
+  const keys = (info && Array.isArray(info.domain_keys)) ? info.domain_keys.filter(Boolean) : [];
+  if (!keys.length) return remembered || (info && info.domain) || '';
+  if (remembered && keys.includes(remembered)) return remembered;
+  if (info && info.domain && keys.includes(info.domain)) return info.domain;
+  return keys[0];
+}
+
+window.ViewAdapter = { pickDomain, edgeTrustLine, b64urlEncode, b64urlDecode, presetSpec, specPath, specFlow, presetTitle, shortName, adaptView, statsLine, pillsLabel };
 })();

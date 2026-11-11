@@ -538,3 +538,37 @@ func TestHandleFreshnessFollowsSelectedDomain(t *testing.T) {
 		t.Fatalf("domain=old: got %v / %v", old["domain"], old["status"])
 	}
 }
+
+// C6: /api/info lists the domain keys the database has, even when the
+// manifest names the domain differently. (Handler tests live in this package;
+// there is no top-level admin/ handler.)
+func TestInfo_ListsDomainKeys(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	reg, _ := registry.LoadDefaults()
+	g := graph.New(s, reg)
+	manifestPath := filepath.Join(dir, "chronicle.domain.yaml")
+	os.WriteFile(manifestPath, []byte("domains:\n  - name: okeep.auto (autocar)\n"), 0644)
+	if _, err := s.UpsertNode(store.NodeRow{
+		NodeKey: "code:service:auto:web", Layer: "code", NodeType: "service",
+		DomainKey: "auto", Name: "web", Status: "active",
+	}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	srv := NewServer(g, s, 0, manifestPath, false, dir)
+	w := httptest.NewRecorder()
+	srv.handleInfo(w, httptest.NewRequest("GET", "/api/info", nil))
+	var resp struct {
+		DomainKeys []string `json:"domain_keys"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.DomainKeys) != 1 || resp.DomainKeys[0] != "auto" {
+		t.Fatalf("domain_keys = %v, want [auto]", resp.DomainKeys)
+	}
+}

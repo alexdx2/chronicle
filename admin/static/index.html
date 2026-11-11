@@ -1967,6 +1967,7 @@ function dashboard() {
     // --dev serves this file unrendered, so the slot placeholder may leak through.
     tab: (function(t) { return (t && t.indexOf('SLOT:') === -1) ? t : 'overview'; })(document.documentElement.dataset.defaultTab),
     domain: '',
+    domainKeys: [],
     settingsRepo: '',
     version: '',
     revision: '',
@@ -2211,6 +2212,10 @@ function dashboard() {
         }
       }
 
+      // The database's domain keys (not the manifest name) decide which
+      // domain the first graph request asks for.
+      await this.loadInfo();
+
       if (this.tab === 'graph') {
         // Graph tab on page load — fetch data
         this.loading.graph = true;
@@ -2256,9 +2261,6 @@ function dashboard() {
         await this.switchProject(lastProject);
       }
 
-      // Fetch version
-      try { const info = await (await fetch('/api/info')).json(); this.version = info.version || ''; } catch(e) {}
-
       // SLOT:EXTRA_INIT
 
       // Scan progress polling
@@ -2283,6 +2285,17 @@ function dashboard() {
 
       // Lazy load overview panels
       this.lazyLoadOverview();
+    },
+
+    // /api/info: version + the domain keys the database has. Missing
+    // domain_keys (older/Pro server) leaves the domain to fetchStats as before.
+    async loadInfo() {
+      try {
+        const info = await (await fetch('/api/info')).json();
+        this.version = info.version || '';
+        this.domainKeys = Array.isArray(info.domain_keys) ? info.domain_keys : [];
+        if (this.domainKeys.length) this.domain = window.ViewAdapter.pickDomain(info, this.domain);
+      } catch(e) {}
     },
 
     async lazyLoadOverview() {
@@ -2520,6 +2533,9 @@ function dashboard() {
         // Reload everything for new project
         this.projectName = data.name || data.path.split('/').pop() || '';
         this.domain = '';  // Let fetchStats discover the domain from the graph
+        this.domainKeys = [];
+        this.viewDomain = '';
+        await this.loadInfo();
         this.showProjectSwitcher = false;
         // Clear URL focus/preset params from previous project
         history.replaceState(null, '', window.location.pathname);
@@ -3639,7 +3655,8 @@ function dashboard() {
       const known = (this.graphData.nodes || []).length
         ? new Set(this.graphData.nodes.map(n => n.domain_key).filter(Boolean))
         : null;
-      const valid = d => !!d && (!known || known.has(d));
+      const keys = this.domainKeys || [];
+      const valid = d => !!d && (!known || known.has(d)) && (!keys.length || keys.includes(d));
       if (valid(this.viewDomain)) return this.viewDomain;
       if (valid(this.domain)) { this.viewDomain = this.domain; return this.viewDomain; }
       try {
