@@ -768,7 +768,8 @@ const ConfigValueRule = "config_value"
 // (stale, superseded or invalidated) and no live positive evidence at all: the
 // file was extracted again and no longer states them. A retired node takes the
 // evidence-free (derived) edges that touch it along, and a derived node left
-// without an active edge goes with them. A node that an active edge with
+// without an active edge goes with them, a boundary node (status external)
+// included. A node that an active edge with
 // evidence still reaches stays, as do entities still asserted by an importer.
 // Each transition is journaled like MarkStaleEdges and MarkStaleNodes. Returns
 // the number of edges and nodes retired.
@@ -842,7 +843,7 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 		return nil
 	}
 	retireNode := func(sub subject) error {
-		if _, err := s.db.Exec(`UPDATE graph_nodes SET status='stale' WHERE node_id=? AND status='active'`, sub.id); err != nil {
+		if _, err := s.db.Exec(`UPDATE graph_nodes SET status='stale' WHERE node_id=? AND status IN ('active','external')`, sub.id); err != nil {
 			return fmt.Errorf("RetireUnbackedByFiles node update: %w", err)
 		}
 		if err := s.appendEvent(journalEvent{
@@ -919,7 +920,10 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 			FROM graph_nodes WHERE node_id=?`, id).Scan(&key, &status, &dom, &evN); err != nil {
 			continue
 		}
-		if status != "active" || dom != domainKey || (evN > 0 && !deadSet[id]) {
+		// A boundary node (external: an endpoint of another repository's
+		// service that a call here named) lives by the calls that name it,
+		// like any node without evidence of its own.
+		if (status != "active" && status != "external") || dom != domainKey || (evN > 0 && !deadSet[id]) {
 			continue
 		}
 		var backed int

@@ -140,6 +140,10 @@ type pendingExtEndpoint struct {
 	ToNodeKey   string // external_system placeholder the call targets
 	Method      string
 	Path        string
+	// File is the file whose call this is. The endpoint edge the post-pass
+	// writes is stated by that file: its row goes stale when the file is read
+	// again and the edge is retired when the file no longer makes the call.
+	File string
 }
 
 // defaultEvidenceConfidence returns the confidence for an evidence row.

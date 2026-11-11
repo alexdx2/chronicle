@@ -1376,7 +1376,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				if p := extractPathFromURL(fact.Target); p != "" && !external && !g.detOn() {
 					g.pendingExtEndpoints = append(g.pendingExtEndpoints, pendingExtEndpoint{
 						FromNodeKey: fromNodeKey, FromNodeID: fromID,
-						ToNodeKey: toNodeKey, Method: callMethod, Path: p,
+						ToNodeKey: toNodeKey, Method: callMethod, Path: p, File: filePath,
 					})
 				}
 			}
@@ -3647,7 +3647,11 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 		if err == nil {
 			// The path is also something THIS domain exposes: the call's host is
 			// another service's, so the local endpoint is not its target.
-			if n, nerr := g.store.GetNodeByID(epID); nerr == nil && n.Status != "external" {
+			// A boundary endpoint that was retired when its last call went
+			// (stale) is none of that: the call written back states it again.
+			if n, nerr := g.store.GetNodeByID(epID); nerr == nil && n.Status == "stale" {
+				err = store.ErrNotFound
+			} else if nerr == nil && n.Status != "external" {
 				continue
 			}
 		}
@@ -3670,8 +3674,15 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 			LastSeenRevisionID: revisionID, Confidence: 0.80, Freshness: 1.0, TrustScore: 0.80,
 			Metadata: "{}", ValidFromRevisionID: 0,
 		})
-		if err := g.addEdgeCreationEvidence(edgeKey, revisionID, "",
-			"chronicle:resolve:external_endpoint", "system_generated", ""); err != nil {
+		// The row is anchored at the file that makes the call, like the
+		// CALLS_SERVICE row of the same fact: a re-read of the file marks it
+		// stale, this pass states it again while the call is there, and the
+		// retire step withdraws the edge when it is not. Stated as a new claim:
+		// what a verifier said of the row before the file changed is not said
+		// of this one.
+		if err := g.addEdgeCreationEvidenceAs(edgeKey, revisionID, p.File,
+			"chronicle:resolve:external_endpoint", "system_generated", "",
+			"unverified", "derived from the http call of this file"); err != nil {
 			return err
 		}
 	}
