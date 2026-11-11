@@ -816,9 +816,12 @@ func (s *Store) RetireUnbackedByFiles(domainKey string, files []string, revision
 // from the tree. A file that was only read again still has its node, and the
 // node stays while an active edge with evidence reaches it; a deleted file has
 // no node any more, so its own node (the one whose file_path is the deleted
-// file) is retired whatever other files still state about it, with the edges
-// that carry no evidence of other files. An edge another file still states
-// stays as that file states it.
+// file) is retired whatever other files still state about it, and every edge
+// that touches it goes inactive with it, also an edge that another, unchanged
+// file still states: an edge is active only while a live node stands at both
+// ends. Those edges are not forgotten; if the file comes back, the files that
+// state them are read again in the resolve that revives the node (see
+// graph.restoredFileReaders) and the edges become active as they state them.
 func (s *Store) RetireUnbackedByDeletedFiles(domainKey string, files []string, revisionID int64) (edges, nodes int64, err error) {
 	return s.retireUnbackedByFiles(domainKey, files, true, revisionID)
 }

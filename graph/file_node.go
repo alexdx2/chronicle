@@ -307,23 +307,47 @@ func (g *Graph) typedFileKey(domain, path, nodeType string) string {
 // (path's own included), whatever type they are keyed as and whether the key
 // carries the extension.
 func (g *Graph) stemNodes(domain, path string) []store.NodeRow {
-	stem := inferPathKey(path)
+	return g.stemNodesOf(domain, []string{path})[inferPathKey(path)]
+}
+
+// stemNodesOf is stemNodes for many paths at once, grouped by stem: the keys
+// of every stem go to the database in a few batched lookups, not one lookup
+// per file.
+func (g *Graph) stemNodesOf(domain string, paths []string) map[string][]store.NodeRow {
 	types := g.codeTypeCandidates()
-	keys := make([]string, 0, len(types)*(len(stemExts)+1))
-	for _, t := range types {
-		keys = append(keys, typedNodeKeyFromFile(domain, path, t))
-		for _, e := range stemExts {
-			keys = append(keys, extKeptNodeKey(domain, stem+e, t))
+	wanted := map[string]bool{}
+	var keys []string
+	for _, path := range paths {
+		stem := inferPathKey(path)
+		if wanted[stem] {
+			continue
+		}
+		wanted[stem] = true
+		for _, t := range types {
+			keys = append(keys, typedNodeKeyFromFile(domain, path, t))
+			for _, e := range stemExts {
+				keys = append(keys, extKeptNodeKey(domain, stem+e, t))
+			}
 		}
 	}
-	nodes, _, err := g.store.GetNodesByKeys(keys)
-	if err != nil {
-		return nil
-	}
-	var out []store.NodeRow
-	for _, n := range nodes {
-		if n.Layer == "code" && n.FilePath != "" && pathHasStemExt(n.FilePath) && inferPathKey(n.FilePath) == stem {
-			out = append(out, n)
+	out := map[string][]store.NodeRow{}
+	const batch = 400
+	for i := 0; i < len(keys); i += batch {
+		end := i + batch
+		if end > len(keys) {
+			end = len(keys)
+		}
+		nodes, _, err := g.store.GetNodesByKeys(keys[i:end])
+		if err != nil {
+			continue
+		}
+		for _, n := range nodes {
+			if n.Layer != "code" || n.FilePath == "" || !pathHasStemExt(n.FilePath) {
+				continue
+			}
+			if stem := inferPathKey(n.FilePath); wanted[stem] {
+				out[stem] = append(out[stem], n)
+			}
 		}
 	}
 	return out
@@ -419,9 +443,14 @@ func (g *Graph) settleStemKeys(domainKey string, files []string, live bool, revi
 	}
 	sort.Strings(stems)
 	var displaced []displacedNode
+	firsts := make([]string, 0, len(stems))
+	for _, st := range stems {
+		firsts = append(firsts, byStem[st][0])
+	}
+	stemNodes := g.stemNodesOf(domainKey, firsts)
 	for _, st := range stems {
 		known := byStem[st]
-		nodes := g.stemNodes(domainKey, known[0])
+		nodes := stemNodes[st]
 		if len(nodes) == 0 {
 			continue
 		}
