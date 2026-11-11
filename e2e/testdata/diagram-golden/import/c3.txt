@@ -54,7 +54,7 @@ level: c3 · domain: tomandjerry · 5 groups · 29 nodes · 23 arrows · 4 hidde
 - ArenaService → BattleEvent: uses
 - BattleResultConsumer → SpectatorService: injects
 - BattleResultProducer → battle-results: pub
-- JerryClient → JerryController: HTTP ×2 — 0 confirmed, 2 unconfirmed
+- JerryClient → JerryController: HTTP ×2 — ! 0 confirmed, 2 unconfirmed
 - JerryService → PrismaService (jerry): injects
 - JerryService → Mouse: uses
 - SpectatorService → jerry-api: HTTP
@@ -123,7 +123,7 @@ arenaservice -.->|"injects"| tomclient
 arenaservice -.->|"uses"| battleevent
 battleresultconsumer -.->|"injects"| spectatorservice
 battleresultproducer -.->|"pub"| battle_results
-jerryclient -.->|"HTTP ×2 — 0 confirmed, 2 unconfirmed"| jerrycontroller
+jerryclient -.->|"HTTP ×2 — ! 0 confirmed, 2 unconfirmed"| jerrycontroller
 jerryservice -.->|"injects"| prismaservice_jerry
 jerryservice -.->|"uses"| mouse
 spectatorservice -.->|"HTTP"| jerry_api_2

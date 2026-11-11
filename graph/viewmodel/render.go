@@ -97,6 +97,21 @@ func arrowCountsText(e *VEdge) string {
 	return t
 }
 
+// countsMarker prefixes the counts of a folded arrow that is mostly
+// unconfirmed, in the text and mermaid renderers (the dashboard uses a warning
+// style, mermaid also draws the arrow dashed).
+const countsMarker = "! "
+
+// arrowCountsMarked is arrowCountsText, marked when more than half of the
+// parts are unconfirmed.
+func arrowCountsMarked(e *VEdge) string {
+	c := arrowCountsText(e)
+	if c != "" && mostlyUnconfirmed(e) {
+		return countsMarker + c
+	}
+	return c
+}
+
 // statOrder is the fixed, meaningful order of frame stats: what a frame
 // holds first, then whom it talks to. Verbs read "publishes 2", nouns
 // "5 endpoints".
@@ -478,7 +493,7 @@ func RenderMermaid(v *View) string {
 			arrow = "-.->"
 		}
 		label := arrowLabel(e)
-		if c := arrowCountsText(e); c != "" {
+		if c := arrowCountsMarked(e); c != "" {
 			label += " — " + c
 		}
 		if k := StrongestMark(e.Marks); k != "" {
@@ -630,14 +645,11 @@ func edgeProvenanceText(e *VEdge) string {
 			parts = append(parts, "derived")
 		}
 	}
-	if mostlyUnconfirmed(e) {
-		parts = append([]string{fmt.Sprintf("%d of %d unconfirmed", e.Unconfirmed, e.Parts)}, parts...)
-	}
 	c := e.Trust
 	if c == 0 && e.Confidence > 0 {
 		c = e.Confidence
 	}
-	if c < evidenceBar && e.Parts <= 1 { // a folded arrow reports counts, not a number
+	if c < evidenceBar {
 		parts = append(parts, "confidence "+pct(c))
 	}
 	if e.EvidenceCount == 0 && (e.Derivation == "hard" || e.Derivation == "") {
@@ -911,7 +923,7 @@ func RenderText(v *View) string {
 				line += " " + arrowMarkText(e.Marks)
 			}
 			p := edgeProvenanceText(e)
-			c := arrowCountsText(e)
+			c := arrowCountsMarked(e)
 			if c != "" {
 				// the counts say what "N of M unconfirmed" says
 				p = strings.TrimPrefix(strings.TrimPrefix(p, fmt.Sprintf("%d of %d unconfirmed", e.Unconfirmed, e.Parts)), " · ")

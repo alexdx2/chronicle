@@ -188,13 +188,10 @@ func applyC1Product(view *View, in c1Input) {
 
 	// ---- external classes ----
 	vendors, suffixes := productExternals(product)
-	local := map[string]bool{}
-	for _, n := range in.Nodes {
-		if n.Layer == "code" {
-			local[strings.ToLower(n.Name)] = true
-		}
-	}
-	opts := manifestkind.ExternalOpts{Vendors: vendors, InternalSuffixes: suffixes, LocalNames: local}
+	// The same local names every other view classifies externals against: the
+	// domain's own code, not just the code that happens to be in this view.
+	opts := externalOptsFor(in.NodeByID, in.Domain)
+	opts.Vendors, opts.InternalSuffixes = vendors, suffixes
 
 	type classAgg struct {
 		names map[string]bool

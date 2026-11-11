@@ -26,7 +26,7 @@ func TestRenderMermaid_LiveC2(t *testing.T) {
 		// jerry.client's direct CALLS_SERVICE to jerry-api twins its own
 		// two resolved CALLS_ENDPOINT calls (fix round 1, rev3 task 2):
 		// weight counts the two real calls, not a third.
-		`|"HTTP ×2 — 0 confirmed, 2 unconfirmed"| jerry_api`,
+		`|"HTTP ×2 — ! 0 confirmed, 2 unconfirmed"| jerry_api`,
 		`battle_results -`, // consumption drawn topic → consumer
 		// The full hidden comment is one line (all reasons, biggest count
 		// first); check each reason's presence rather than the line's
