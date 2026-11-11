@@ -1092,6 +1092,10 @@ export class XService {
 	if len(forFile) != 1 {
 		t.Errorf("one file, %d active code nodes: %v", len(forFile), forFile)
 	}
+	// And it is the controller the file now is: the structural pass read it.
+	if len(forFile) == 1 && forFile[0] != "code:controller:d:src/x-service (controller)" {
+		t.Errorf("the file's node is %s, want code:controller:d:src/x-service (controller)", forFile[0])
+	}
 	// The row must not contradict its own key.
 	for _, n := range nodes {
 		if n.FilePath != "src/x.service.ts" {

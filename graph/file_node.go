@@ -18,16 +18,26 @@ import (
 //
 // The type, in order:
 //
-//  1. what the model's reading of the file states (file-level from_type, else
-//     derived from its facts — fileNodeType). The reading is the one this
-//     resolve holds, else the newest scan-owned reading stored for the file at
-//     its current blob in any revision, so an importer's rescan sees the type
-//     the file's own scan saw;
-//  2. else the type the file's active node already has;
-//  3. else the structural default, or what the class name suggests.
+//  1. what the model's reading of the file's CURRENT content states: the
+//     file-level from_type, else a type one of its facts carries
+//     (fileStatedType). A reading that has facts and names no type states
+//     nothing. The reading is the one this resolve holds, else the newest
+//     scan-owned reading stored for the file at the blob it has now, in any
+//     revision — so an importer's rescan, and the structural phase, see the
+//     type the file's own scan saw, for as long as the file does not change;
+//  2. else the type the structural reading of the file derives — the from_type
+//     the structural phase computes from decorators and the like: the row this
+//     resolve holds when it is the phase's own, else the phase's standing row.
+//     The structural pass is a reading of the file, not a default: a file
+//     whose decorator changed moves with it, until a model reads the new
+//     content. Where the phase derives nothing (a plain class) it states
+//     nothing, like a model's reading without a type;
+//  3. else the type the file's active node already has;
+//  4. else what the caller suggests: "provider" for a file whose reading has
+//     facts, or what a class name suggests.
 //
-// A resolve with no model reading in hand (the structural phase, the manifest
-// pass, a restored snapshot) therefore never changes the type of an existing
+// A resolve with neither reading of a file in hand (a restored snapshot, a
+// file nothing ever read) therefore never changes the type of an existing
 // node, and a second node is never minted for a file that has an active one.
 
 // moduleExts are the extensions an import specifier may stand for.
@@ -35,40 +45,118 @@ var moduleExts = []string{".ts", ".tsx", ".js", ".jsx"}
 
 // fileTypes is the state of the rule for one resolve.
 type fileTypes struct {
-	// readings: the resolve holds model readings (a scan's own resolve, not a
-	// role-scoped or deterministic one).
-	readings bool
-	// own: file -> the type the reading this resolve holds states ("" = the
-	// reading says nothing about the file).
+	// model: the resolve holds model readings (a scan's own resolve, not a
+	// role-scoped or deterministic one); the scan file index is of them.
+	model bool
+	// structural: the resolve is the structural phase's; the scan file index
+	// is of its standing rows.
+	structural bool
+	// own: file -> the type the model reading this resolve holds states (""
+	// = the reading states no type for the file).
 	own map[string]string
 	// ownKeys: file -> the key its own facts go by in this resolve.
 	ownKeys map[string]string
 	// stored memoizes storedReading by the path asked for.
 	stored map[string]storedReading
+	// standing: file -> the type the structural phase's standing row states;
+	// loaded once, by a resolve that is not the phase's own.
+	standing       map[string]string
+	standingLoaded bool
 }
 
 type storedReading struct{ file, typ string }
 
-func (g *Graph) fileTypesBegin(readings bool) func() {
+func (g *Graph) fileTypesBegin(model, structural bool) func() {
 	g.fileTypes = &fileTypes{
-		readings: readings,
-		own:      map[string]string{},
-		ownKeys:  map[string]string{},
-		stored:   map[string]storedReading{},
+		model:      model,
+		structural: structural,
+		own:        map[string]string{},
+		ownKeys:    map[string]string{},
+		stored:     map[string]storedReading{},
 	}
 	return func() { g.fileTypes = nil }
 }
 
-// noteOwnReading records what this resolve's reading of a file states. The
-// first reading of a file that states a type decides (the phase-1 row comes
-// before a flow row of the same file).
+// noteOwnReading records what this resolve's model reading of a file states.
+// The first reading of a file that states a type decides (the phase-1 row
+// comes before a flow row of the same file).
 func (g *Graph) noteOwnReading(filePath, typ string) {
-	if g.fileTypes == nil || !g.fileTypes.readings {
+	if g.fileTypes == nil || !g.fileTypes.model {
 		return
 	}
 	if cur, ok := g.fileTypes.own[filePath]; !ok || cur == "" {
 		g.fileTypes.own[filePath] = typ
 	}
+}
+
+// fileStatedType is the type a reading (a model's, or the structural phase's)
+// STATES for its file: the
+// file-level from_type, else the first type one of its facts carries, through
+// the registry. "" when the reading names no type — with or without facts.
+func (g *Graph) fileStatedType(fromType string, facts []Fact) string {
+	t := fromType
+	if t == "" {
+		for _, f := range facts {
+			if f.FromType != "" {
+				t = f.FromType
+				break
+			}
+		}
+	}
+	if t == "" {
+		return ""
+	}
+	t, _ = NormalizeNodeType(g.reg, "code", t)
+	return t
+}
+
+// pathCandidates are the files a path that may lack its extension can name.
+func pathCandidates(path string) []string {
+	out := []string{path}
+	if !hasModuleExt(path) {
+		for _, ext := range moduleExts {
+			out = append(out, path+ext)
+		}
+	}
+	return out
+}
+
+// structuralTypeOf is step 2: the type the structural reading of the file a
+// path names derives; "" when the phase has no reading of it.
+func (g *Graph) structuralTypeOf(domainKey, path string) string {
+	ft := g.fileTypes
+	if ft == nil || path == "" {
+		return ""
+	}
+	if ft.structural {
+		if file := g.importTargetFile(path); file != "" {
+			return g.scanFileIndex.stated[file]
+		}
+		return ""
+	}
+	if !ft.standingLoaded {
+		ft.standingLoaded = true
+		ft.standing = map[string]string{}
+		rows, _ := g.store.ListStandingExtractionsByRole(domainKey, store.StructuralExtractionRole)
+		for _, row := range rows {
+			if row.FilePath == "" || row.Status == "failed" {
+				continue
+			}
+			var facts []Fact
+			if row.FromType == "" && row.FactsJSON != "" {
+				_ = json.Unmarshal([]byte(normalizeFacts(row.FactsJSON)), &facts)
+			}
+			if t := g.fileStatedType(row.FromType, facts); t != "" {
+				ft.standing[row.FilePath] = t
+			}
+		}
+	}
+	for _, file := range pathCandidates(path) {
+		if t := ft.standing[file]; t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // codeTypeCandidates are the types a file's node may be keyed under.
@@ -142,8 +230,8 @@ func hasModuleExt(path string) bool {
 
 // storedReadingOf finds the newest scan-owned reading stored for the file a
 // path names, made from the content the file has now, in any revision. It
-// returns the real file and the type that reading states; ("", "") when there
-// is none. The path may lack its extension.
+// returns the real file and the type that reading states (which may be "");
+// ("", "") when there is none. The path may lack its extension.
 func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 	if g.fileTypes == nil || path == "" {
 		return "", ""
@@ -151,15 +239,9 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 	if r, ok := g.fileTypes.stored[path]; ok {
 		return r.file, r.typ
 	}
-	candidates := []string{path}
-	if !hasModuleExt(path) {
-		for _, ext := range moduleExts {
-			candidates = append(candidates, path+ext)
-		}
-	}
 	var out storedReading
 	root := ProjectRoot()
-	for _, file := range candidates {
+	for _, file := range pathCandidates(path) {
 		blob, err := gitutil.FileBlobSHA(root, file)
 		if err != nil || blob == "" {
 			continue
@@ -172,7 +254,7 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 		if row.FromType == "" && row.FactsJSON != "" {
 			_ = json.Unmarshal([]byte(normalizeFacts(row.FactsJSON)), &facts)
 		}
-		out = storedReading{file: file, typ: g.fileNodeType(row.FromType, facts)}
+		out = storedReading{file: file, typ: g.fileStatedType(row.FromType, facts)}
 		break
 	}
 	g.fileTypes.stored[path] = out
@@ -180,24 +262,21 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 }
 
 // readingOfFile is step 1: the real file a path names and the type the model's
-// reading of it states. Both are "" when no reading is in hand.
+// reading of its current content states. Both are "" when no reading is in
+// hand; the type alone is "" when the reading states none.
 func (g *Graph) readingOfFile(domainKey, path string) (string, string) {
-	if g.fileTypes == nil || !g.fileTypes.readings {
+	if g.fileTypes == nil {
 		return "", ""
 	}
-	candidates := []string{path}
-	if !hasModuleExt(path) {
-		for _, ext := range moduleExts {
-			candidates = append(candidates, path+ext)
+	if g.fileTypes.model {
+		for _, file := range pathCandidates(path) {
+			if t, ok := g.fileTypes.own[file]; ok {
+				return file, t
+			}
 		}
-	}
-	for _, file := range candidates {
-		if t, ok := g.fileTypes.own[file]; ok {
-			return file, t
+		if file := g.importTargetFile(path); file != "" {
+			return file, g.scanFileIndex.stated[file]
 		}
-	}
-	if file := g.importTargetFile(path); file != "" {
-		return file, g.scanFileIndex.byPath[file]
 	}
 	return g.storedReadingOf(domainKey, path)
 }
@@ -222,31 +301,17 @@ func (g *Graph) knownFile(domainKey, path string) string {
 }
 
 // fileKey is the key of the node of the source file a path names, by the rule
-// above. suggested is step 3: the structural default or the type a class name
-// suggests ("" = provider).
+// above. suggested is step 4 ("" = provider).
 func (g *Graph) fileKey(domainKey, path, suggested string) string {
-	if g.fileTypes != nil && g.fileTypes.readings {
+	if g.fileTypes != nil {
 		if _, t := g.readingOfFile(domainKey, path); t != "" {
 			return typedNodeKeyFromFile(domainKey, path, t)
 		}
-		if n := g.codeNodeOfFile(domainKey, path); n != nil {
-			return n.NodeKey
-		}
-		return typedNodeKeyFromFile(domainKey, path, suggested)
-	}
-	// No model reading in hand. A node that stands for the file keeps its
-	// type; a placeholder an import left behind (no file path yet) takes the
-	// type the structural reading gives the file when it is finally read.
-	n := g.codeNodeOfFile(domainKey, path)
-	if n != nil && n.FilePath != "" {
-		return n.NodeKey
-	}
-	if file := g.importTargetFile(path); file != "" {
-		if t := g.scanFileIndex.byPath[file]; t != "" {
+		if t := g.structuralTypeOf(domainKey, path); t != "" {
 			return typedNodeKeyFromFile(domainKey, path, t)
 		}
 	}
-	if n != nil {
+	if n := g.codeNodeOfFile(domainKey, path); n != nil {
 		return n.NodeKey
 	}
 	return typedNodeKeyFromFile(domainKey, path, suggested)

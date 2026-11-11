@@ -277,7 +277,7 @@ func TestFileKey_Precedence(t *testing.T) {
 	}
 	// A reading stored for the file at its blob, seen from a resolve that
 	// holds readings but not this one.
-	defer g.fileTypesBegin(true)()
+	defer g.fileTypesBegin(true, false)()
 	if file2, typ := g.readingOfFile(fnDomain, "src/pricing.client"); file2 != file || typ != "module" {
 		t.Errorf("stored reading of src/pricing.client = (%q, %q), want (%q, module)", file2, typ, file)
 	}
@@ -290,4 +290,96 @@ func TestFileKey_Precedence(t *testing.T) {
 		t.Errorf("after the file changed: stored reading = (%q, %q), want none", file2, typ)
 	}
 	st.verify()
+}
+
+// The structural reading says controller; the model's reading has facts and
+// names no type, on the file or on a fact. It states nothing about what the
+// file is, so the node stays the controller the structural pass made it:
+// when the scan reads the file, when it reads only an importer, and when the
+// structural phase runs again.
+func TestFileNodeType_ReadingWithoutTypeDoesNotOverrideAST(t *testing.T) {
+	const file = "src/orders.controller.ts"
+	const want = "code:controller:" + fnDomain + ":src/orders-controller"
+	st := newFileNodeStand(t, map[string]string{
+		file:       "@Controller('orders')\nexport class OrdersController {}\n",
+		fnImporter: "import { OrdersController } from './orders.controller';\n",
+	})
+	structural := map[string][2]string{
+		file:       {"controller", `[{"kind":"endpoint","method":"GET","target":"/orders"}]`},
+		fnImporter: {"provider", `[{"kind":"import","to":"./orders.controller","symbols":["OrdersController"]}]`},
+	}
+	untyped := [2]string{"", `[{"kind":"http_call","method":"GET","target":"https://stock.example.com/items"}]`}
+	check := func(when string) {
+		t.Helper()
+		got := st.nodesOf("src/orders-controller")
+		if len(got) != 1 || got[0].NodeKey != want || got[0].NodeType != "controller" {
+			t.Errorf("%s: nodes of %s = %v, want only %s", when, file, describe(got), want)
+		}
+		if n := st.rekeys(); n != 0 {
+			t.Errorf("%s: %d node_rekey events, want 0", when, n)
+		}
+		st.verify()
+	}
+	st.structural(structural)
+	check("the structural pass")
+	st.scan(map[string][2]string{file: untyped, fnImporter: fnImporterReading})
+	check("a scan whose reading of the file names no type")
+	st.scan(map[string][2]string{fnImporter: fnImporterReading})
+	check("a scan of the importer alone")
+	st.structural(structural)
+	check("a structural pass after the scans")
+}
+
+// The structural reading says provider (@Injectable), the model states
+// controller: the model's reading of the current content wins, and keeps
+// winning for as long as the file does not change — a structural pass over the
+// file or over its importer moves nothing. Once the content changes and only
+// the structural pass has read it, the structural type applies, until a model
+// reads the new blob.
+func TestFileNodeType_ModelStatedTypeBeatsAST(t *testing.T) {
+	const file = "src/inventory.service.ts"
+	const stem = "src/inventory-service"
+	const importer = "src/shelf.service.ts"
+	st := newFileNodeStand(t, map[string]string{
+		file:     "@Injectable()\nexport class InventoryService {}\n",
+		importer: "import { InventoryService } from './inventory.service';\n",
+	})
+	astFile := [2]string{"provider", `[{"kind":"export","to":"InventoryService"}]`}
+	astImporter := [2]string{"provider", `[{"kind":"import","to":"./inventory.service","symbols":["InventoryService"]}]`}
+	model := [2]string{"controller", `[{"kind":"endpoint","method":"GET","target":"/inventory/items"}]`}
+	modelImporter := [2]string{"provider", `[
+		{"kind":"import","to":"./inventory.service","symbols":["InventoryService"]},
+		{"kind":"injects","to":"InventoryService"}]`}
+	check := func(when, typ string, rekeys int) {
+		t.Helper()
+		want := "code:" + typ + ":" + fnDomain + ":" + stem
+		got := st.nodesOf(stem)
+		if len(got) != 1 || got[0].NodeKey != want || got[0].NodeType != typ {
+			t.Errorf("%s: nodes of %s = %v, want only %s", when, file, describe(got), want)
+		}
+		if n := st.rekeys(); n != rekeys {
+			t.Errorf("%s: %d node_rekey events in all, want %d", when, n, rekeys)
+		}
+		st.verify()
+	}
+	st.structural(map[string][2]string{file: astFile, importer: astImporter})
+	check("the structural pass", "provider", 0)
+	st.scan(map[string][2]string{file: model, importer: modelImporter})
+	check("the model states controller", "controller", 1)
+	st.structural(map[string][2]string{importer: astImporter})
+	check("a structural pass over the importer, file unchanged", "controller", 1)
+	st.structural(map[string][2]string{file: astFile, importer: astImporter})
+	check("a structural pass over the unchanged file", "controller", 1)
+	st.scan(map[string][2]string{importer: modelImporter})
+	check("a scan of the importer alone", "controller", 1)
+
+	if err := os.WriteFile(filepath.Join(st.root, file), []byte("@Injectable()\nexport class InventoryService { x = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.structural(map[string][2]string{file: astFile})
+	check("the content changed and only the structural pass read it", "provider", 2)
+	st.scan(map[string][2]string{importer: modelImporter})
+	check("a scan that did not read the changed file", "provider", 2)
+	st.scan(map[string][2]string{file: model})
+	check("the model read the new blob", "controller", 3)
 }

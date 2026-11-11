@@ -554,7 +554,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.fileModels = map[string]string{}
 	// A scan's own resolve holds model readings; a role-scoped or deterministic
 	// one (the structural phase, the manifest pass) holds none.
-	defer g.fileTypesBegin(!opts.Deterministic && opts.ExtractionRole == "")()
+	defer g.fileTypesBegin(!opts.Deterministic && opts.ExtractionRole == "",
+		opts.ExtractionRole == store.StructuralExtractionRole)()
 	defer func() { g.fileModels, g.currentModel = nil, "" }()
 
 	for _, ext := range extractions {
@@ -574,7 +575,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		}
 		allFiles = append(allFiles, fileFacts{extractionID: ext.ExtractionID, filePath: ext.FilePath, fromType: ext.FromType, facts: facts})
 		// What the reading itself states, before any pass adds facts to the file.
-		g.noteOwnReading(ext.FilePath, g.fileNodeType(ext.FromType, facts))
+		g.noteOwnReading(ext.FilePath, g.fileStatedType(ext.FromType, facts))
 	}
 
 	// Phase 1: Discover all entities mentioned across all files
@@ -645,10 +646,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	var parentRetries []pendingParentFact
 	for _, ff := range allFiles {
 		// The type of the file's node, by the one rule every reference to the
-		// file follows too (file_node.go): what the model's reading states
-		// (file-level from_type > first fact that states one > "provider",
-		// through the registry), else the type the node already has, else
-		// that default. Every fact of the file goes by the one key it gives.
+		// file follows too (file_node.go): what the model's reading of the
+		// current content states, else what the structural reading derives,
+		// else the type the node already has, else the default for a reading
+		// with facts. Every fact of the file goes by the one key it gives.
 		fileNodeType := g.decideOwnFileKey(domainKey, ff.filePath, g.fileNodeType(ff.fromType, ff.facts))
 		// Build the per-file import map: symbol → resolved file path (no ext).
 		// This allows provides/parent resolution to consult this file's imports first,
@@ -658,6 +659,16 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.currentFileImportSpecs = fileImportSpecifiers(ff.facts)
 		g.currentFilePath = ff.filePath
 		g.detSetFile(ff.filePath, ff.extractionID)
+		// The file's node stands under another type than the one just decided
+		// (its decorator changed, or a model now states what it is) and the
+		// reading may hold no fact that asks for the node: it moves here.
+		if fileNodeType != "" {
+			if n := g.codeNodeOfFile(domainKey, ff.filePath); n != nil && n.FilePath != "" {
+				if key := g.ownFileKey(domainKey, ff.filePath, fileNodeType); isCodeKey(key) && n.NodeKey != key {
+					g.ensureNodeID(domainKey, revisionID, key, inferNameFromPath(ff.filePath), ff.filePath)
+				}
+			}
+		}
 		// Definitions before references within a file: a model_relation processed
 		// before its enum/model definition materializes a phantom node.
 		sort.SliceStable(ff.facts, func(i, j int) bool {
@@ -4884,6 +4895,7 @@ type scanFileIndex struct {
 	byStem      map[string]string // normalized file stem → file_path
 	byPath      map[string]string // file_path → type of the file's node (fileNodeType); "" = the reading says nothing
 	typeStated  map[string]bool   // file_path → the reading states a type for the file itself
+	stated      map[string]string // file_path → the type the reading states (fileStatedType); "" = none
 }
 
 // buildScanFileIndex indexes the readings a resolve works from. The type it
@@ -4895,6 +4907,7 @@ func (g *Graph) buildScanFileIndex(extractions []store.ExtractionRow) scanFileIn
 		byStem:      make(map[string]string),
 		byPath:      make(map[string]string),
 		typeStated:  make(map[string]bool),
+		stated:      make(map[string]string),
 	}
 	for _, ext := range extractions {
 		if ext.FilePath == "" {
@@ -4907,6 +4920,7 @@ func (g *Graph) buildScanFileIndex(extractions []store.ExtractionRow) scanFileIn
 		}
 		idx.byPath[ext.FilePath] = g.fileNodeType(ext.FromType, facts)
 		idx.typeStated[ext.FilePath] = ext.FromType != ""
+		idx.stated[ext.FilePath] = g.fileStatedType(ext.FromType, facts)
 		stem := inferNameFromPath(ext.FilePath)
 		idx.byStem[strings.ToLower(stem)] = ext.FilePath
 		idx.byStem[flattenName(stem)] = ext.FilePath
