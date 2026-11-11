@@ -551,9 +551,9 @@ func nodeProvenanceText(n *VNode) string {
 		(n.Layer == "infra" || n.Type == "external_system")
 	if declared {
 		if n.Status != "" && n.Status != "active" && n.Status != "stale" && n.Status != "external" {
-			return n.Status + " · declared"
+			return n.Status + " · " + declaredText
 		}
-		return "declared"
+		return declaredText
 	}
 	var parts []string
 	if n.Status != "" && n.Status != "active" && !(n.Domain != "" && n.Status == "external") {
@@ -581,6 +581,20 @@ func nodeProvenanceText(n *VNode) string {
 		}
 	}
 	return strings.Join(parts, " · ")
+}
+
+// declaredText ends the signal of a card the manifest declared and no scan
+// proved ("declared", "<status> · declared"): information, not doubt.
+const declaredText = "declared"
+
+// nodeDoubt reports whether the card's signal is doubt — evidence rejected,
+// derived, inferred, confidence N%, no evidence — which is all that demotes
+// a card under the readability budget and counts as "with a signal".
+// "declared" is a statement of origin and never demotes. It reads the
+// signal text itself so the two cannot drift.
+func nodeDoubt(n *VNode) bool {
+	t := nodeProvenanceText(n)
+	return t != "" && !strings.HasSuffix(t, declaredText)
 }
 
 // edgeProvenanceText is the evidence line of an arrow, on signal only:

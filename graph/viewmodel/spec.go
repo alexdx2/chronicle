@@ -103,4 +103,6 @@ type GroupSpec struct {
 // LayoutSpec is only a rendering hint (e.g. "c1", "c2", "c3", "flow").
 type LayoutSpec struct {
 	Preset string `json:"preset,omitempty"`
+	// Budget overrides the preset's card budget (0 = PresetBudget).
+	Budget int `json:"budget,omitempty"`
 }

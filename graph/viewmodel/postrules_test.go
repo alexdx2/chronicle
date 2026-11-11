@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexdx2/chronicle-core/manifestkind"
 	"github.com/alexdx2/chronicle-core/store"
 )
 
@@ -489,10 +490,16 @@ func TestPostRules_MixedClasslessAndLocalIsNotHidden(t *testing.T) {
 
 // ---- Task 14: the budget demotes the doubtful first ----
 
-func withBudget(t *testing.T, n int) {
+// buildBudget builds a preset view with the card budget set through the spec.
+func buildBudget(t *testing.T, f *prFixture, preset string, budget int) *View {
 	t.Helper()
-	budgetOverride = n
-	t.Cleanup(func() { budgetOverride = 0 })
+	spec := PresetSpec(preset, "d", "")
+	spec.Layout.Budget = budget
+	v, err := BuildView(f.st, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
 
 // proven gives a node one valid evidence row, so its card carries no signal.
@@ -522,11 +529,7 @@ func TestBudget_SignalledCardsGoFirst(t *testing.T) {
 			f.proven(k)
 		}
 	}
-	withBudget(t, 3)
-	v, err := BuildPreset(f.st, "c3", "d", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := buildBudget(t, f, "c3", 3)
 	got := drawnNames(v)
 	for _, n := range []string{"p0", "p1", "p2"} {
 		if !got[n] {
@@ -551,11 +554,7 @@ func TestBudget_VendorsOutliveUnresolved(t *testing.T) {
 		f.proven(e.key)
 		f.edge("service:service:d:svc", e.key, "CALLS_SERVICE")
 	}
-	withBudget(t, 2)
-	v, err := BuildPreset(f.st, "c2", "d", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := buildBudget(t, f, "c2", 2)
 	if got := drawnNames(v); !got["api.stripe.com"] {
 		t.Errorf("vendor demoted before unresolved names; drawn=%v hidden=%+v", got, v.Hidden)
 	}
@@ -571,11 +570,7 @@ func TestBudget_HiddenLineNamesDemotedAndCountsSignals(t *testing.T) {
 			f.proven(k)
 		}
 	}
-	withBudget(t, 5)
-	v, err := BuildPreset(f.st, "c3", "d", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := buildBudget(t, f, "c3", 5)
 	var h HiddenEntry
 	for _, e := range v.Hidden {
 		if e.Reason == reasonBudget {
@@ -606,11 +601,7 @@ func TestBudget_DoesNotChangeQuality(t *testing.T) {
 	}
 	var qs []FactQuality
 	for _, b := range []int{5, 500} {
-		withBudget(t, b)
-		v, err := BuildPreset(f.st, "c3", "d", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		v := buildBudget(t, f, "c3", b)
 		if b == 5 && hiddenCount(v, reasonBudget) == 0 {
 			t.Fatal("budget 5 hid nothing; the test proves nothing")
 		}
@@ -618,5 +609,59 @@ func TestBudget_DoesNotChangeQuality(t *testing.T) {
 	}
 	if qs[0] != qs[1] {
 		t.Errorf("quality moved with the budget: %+v vs %+v", qs[0], qs[1])
+	}
+}
+
+// Declared externals (no rows) are not doubtful: Stripe outlives two
+// unresolved names that each carry one valid row.
+func TestBudget_DeclaredVendorIsNotDemotedAsDoubt(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	for _, e := range []struct {
+		key, name string
+		rows      bool
+	}{
+		{"service:external_system:d:z-stripe", "api.stripe.com", false},
+		{"service:external_system:d:a-connection", "connection", true},
+		{"service:external_system:d:b-payment", "payment", true},
+	} {
+		f.node(e.key, "service", "external_system", e.name, "")
+		if e.rows {
+			f.proven(e.key)
+		}
+		f.edge("service:service:d:svc", e.key, "CALLS_SERVICE")
+	}
+	v := buildBudget(t, f, "c2", 2)
+	if got := drawnNames(v); !got["api.stripe.com"] {
+		t.Errorf("declared vendor demoted; drawn=%v hidden=%+v", got, v.Hidden)
+	}
+	for _, h := range v.Hidden {
+		if h.Reason == reasonBudget && h.Signalled != 0 {
+			t.Errorf("declared counted as a signal: %+v", h)
+		}
+	}
+}
+
+// Same tier, no doubt: a non-external card with three arrows loses to a
+// vendor or an outside-the-fleet service with one, and beats an unresolved
+// name (budget keeps one card).
+func TestBudget_ClassOrderAroundPlainCards(t *testing.T) {
+	for _, c := range []struct{ name, keep string }{
+		{"api.stripe.com", "api.stripe.com"}, // vendor beats plain
+		{"legacy.vendor-x.com", "plain"},     // plain beats unresolved
+		{"connection", "connection"},         // outside the fleet beats plain
+	} {
+		v := &View{
+			Nodes: []VNode{
+				{Key: "k:ext", Name: c.name, Type: "external_system", Tier: "primary", RenderMode: "box", Confidence: 0.9, Trust: 0.9, EvidenceCount: 1},
+				{Key: "k:plain", Name: "plain", Type: "provider", Layer: "code", Tier: "primary", RenderMode: "box", Confidence: 0.9, Trust: 0.9, EvidenceCount: 1},
+			},
+			Edges: []VEdge{{From: "k:ext", To: "x1"}, {From: "k:plain", To: "x1"}, {From: "k:plain", To: "x2"}, {From: "k:plain", To: "x3"}},
+		}
+		applyBudget(v, "c2", nil, manifestkind.ExternalOpts{}, 1)
+		got := drawnNames(v)
+		if len(got) != 1 || !got[c.keep] {
+			t.Errorf("%s: drawn=%v, want only %s", c.name, got, c.keep)
+		}
 	}
 }

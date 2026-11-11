@@ -120,14 +120,11 @@ func applyLocalChannelRule(view *View, keep map[string]bool) {
 	stripEdgesTouching(view, hidden)
 }
 
-// budgetOverride replaces PresetBudget in tests that need a tiny budget.
-var budgetOverride int
-
 // applyBudget keeps the number of drawn cards within PresetBudget(preset).
 // Frames — expanded or collapsed — are containers, not cards: they are
 // never demoted and do not count (a graph with ninety services is ninety
 // boxes however it is drawn; the budget is about what fills them). Among
-// cards the doubtful go first: (1) cards that carry a provenance signal,
+// cards the doubtful go first: (1) cards that carry a doubt signal (nodeDoubt; "declared" is not doubt),
 // (2) detail before secondary before primary, (3) external systems by
 // class, noise < unresolved < outside the fleet < vendor, (4) the fewest
 // arrows, (5) the key (reverse, so the order is deterministic). The fact
@@ -136,10 +133,10 @@ var budgetOverride int
 // and focus nodes). Demoted cards are hidden with reason "budget", in
 // demotion order (budgetRank), their arrows stripped, and one Note says how
 // many and what to do instead. ext classifies the external systems.
-func applyBudget(view *View, preset string, keep map[string]bool, ext manifestkind.ExternalOpts) {
+func applyBudget(view *View, preset string, keep map[string]bool, ext manifestkind.ExternalOpts, override int) {
 	budget := PresetBudget(preset)
-	if budgetOverride > 0 {
-		budget = budgetOverride
+	if override > 0 {
+		budget = override
 	}
 	if budget <= 0 {
 		return
@@ -170,11 +167,11 @@ func applyBudget(view *View, preset string, keep map[string]bool, ext manifestki
 		}
 		return 0
 	}
-	// classRank orders external systems; a card that is not an external
-	// has no class and ranks with vendors (neither trusted less nor more).
+	// classRank orders cards: noise < unresolved < a card that is not an
+	// external (no class) < outside the fleet < vendor.
 	classRank := func(n *VNode) int {
 		if n.Type != "external_system" {
-			return 3
+			return 2
 		}
 		switch manifestkind.ClassifyExternal(n.Name, ext) {
 		case manifestkind.ExternalNoise:
@@ -182,13 +179,13 @@ func applyBudget(view *View, preset string, keep map[string]bool, ext manifestki
 		case manifestkind.ExternalUnresolved:
 			return 1
 		case manifestkind.ExternalOutside:
-			return 2
+			return 3
 		}
-		return 3
+		return 4
 	}
 	signalled := map[string]bool{}
 	for _, i := range visible {
-		if nodeProvenanceText(&view.Nodes[i]) != "" {
+		if nodeDoubt(&view.Nodes[i]) {
 			signalled[view.Nodes[i].Key] = true
 		}
 	}

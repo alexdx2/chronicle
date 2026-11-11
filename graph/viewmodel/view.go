@@ -3052,7 +3052,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 		}
 		ext.Vendors, ext.InternalSuffixes = productExternals(product)
-		applyBudget(view, spec.Layout.Preset, keepKeys, ext)
+		applyBudget(view, spec.Layout.Preset, keepKeys, ext, spec.Layout.Budget)
 	}
 
 	view.Hidden = append(hiddenSummary(view.Nodes), filteredOut...)
@@ -3374,7 +3374,7 @@ func hiddenSummary(nodes []VNode) []HiddenEntry {
 		names[kk] = append(names[kk], n.Name)
 		if reason == reasonBudget {
 			ranked[kk] = append(ranked[kk], n)
-			if nodeProvenanceText(n) != "" {
+			if nodeDoubt(n) {
 				signalled[kk]++
 			}
 		}
