@@ -486,3 +486,137 @@ func TestPostRules_MixedClasslessAndLocalIsNotHidden(t *testing.T) {
 		t.Errorf("%+v", o)
 	}
 }
+
+// ---- Task 14: the budget demotes the doubtful first ----
+
+func withBudget(t *testing.T, n int) {
+	t.Helper()
+	budgetOverride = n
+	t.Cleanup(func() { budgetOverride = 0 })
+}
+
+// proven gives a node one valid evidence row, so its card carries no signal.
+func (f *prFixture) proven(key string) {
+	f.t.Helper()
+	if _, err := f.st.AddEvidence(store.EvidenceRow{TargetKind: "node", NodeID: f.ids[key], SourceKind: "file", FilePath: "x.ts", LineStart: 1,
+		ExtractorID: "ts", ExtractorVersion: "1", Confidence: 0.9, EvidenceStatus: "valid", EvidencePolarity: "positive", Metadata: "{}"}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func drawnNames(v *View) map[string]bool {
+	m := map[string]bool{}
+	for _, n := range drawn(v) {
+		m[n.Name] = true
+	}
+	return m
+}
+
+func TestBudget_SignalledCardsGoFirst(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	for i := 0; i < 6; i++ {
+		k := fmt.Sprintf("code:provider:d:svc/src/p%d", i)
+		f.node(k, "code", "provider", fmt.Sprintf("p%d", i), fmt.Sprintf("svc/src/p%d.ts", i))
+		if i < 3 { // p0..p2 proven; p3..p5 carry "no evidence"
+			f.proven(k)
+		}
+	}
+	withBudget(t, 3)
+	v, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := drawnNames(v)
+	for _, n := range []string{"p0", "p1", "p2"} {
+		if !got[n] {
+			t.Errorf("proven card %s demoted before a signalled one; drawn=%v", n, got)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("drawn %d, want 3: %v", len(got), got)
+	}
+}
+
+func TestBudget_VendorsOutliveUnresolved(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	// Keys chosen so the plain key order would demote stripe first.
+	for _, e := range []struct{ key, name string }{
+		{"service:external_system:d:z-stripe", "api.stripe.com"},
+		{"service:external_system:d:a-connection", "connection"},
+		{"service:external_system:d:b-payment", "payment"},
+	} {
+		f.node(e.key, "service", "external_system", e.name, "")
+		f.proven(e.key)
+		f.edge("service:service:d:svc", e.key, "CALLS_SERVICE")
+	}
+	withBudget(t, 2)
+	v, err := BuildPreset(f.st, "c2", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drawnNames(v); !got["api.stripe.com"] {
+		t.Errorf("vendor demoted before unresolved names; drawn=%v hidden=%+v", got, v.Hidden)
+	}
+}
+
+func TestBudget_HiddenLineNamesDemotedAndCountsSignals(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("code:provider:d:svc/src/p%02d", i)
+		f.node(k, "code", "provider", fmt.Sprintf("p%02d", i), fmt.Sprintf("svc/src/p%02d.ts", i))
+		if i < 5 {
+			f.proven(k)
+		}
+	}
+	withBudget(t, 5)
+	v, err := BuildPreset(f.st, "c3", "d", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h HiddenEntry
+	for _, e := range v.Hidden {
+		if e.Reason == reasonBudget {
+			h = e
+		}
+	}
+	if h.Count != 15 || h.Signalled != 15 || len(h.Names) != 8 || h.More != 7 {
+		t.Fatalf("budget entry = %+v", h)
+	}
+	want := "15 provider — budget (15 with a signal): p19, p18, p17, p16, p15, p14, p13, p12, … +7"
+	if !strings.Contains(RenderText(v), want) {
+		t.Errorf("text lacks %q:\n%s", want, RenderText(v))
+	}
+	if !strings.Contains(RenderMermaid(v), "budget (15 with a signal): p19") {
+		t.Errorf("mermaid disagrees with text")
+	}
+}
+
+func TestBudget_DoesNotChangeQuality(t *testing.T) {
+	f := newPRFixture(t)
+	f.node("service:service:d:svc", "service", "service", "svc", "svc/package.json")
+	for i := 0; i < 12; i++ {
+		k := fmt.Sprintf("code:provider:d:svc/src/p%02d", i)
+		f.node(k, "code", "provider", fmt.Sprintf("p%02d", i), fmt.Sprintf("svc/src/p%02d.ts", i))
+		if i > 0 {
+			f.edge("code:provider:d:svc/src/p00", k, "INJECTS")
+		}
+	}
+	var qs []FactQuality
+	for _, b := range []int{5, 500} {
+		withBudget(t, b)
+		v, err := BuildPreset(f.st, "c3", "d", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b == 5 && hiddenCount(v, reasonBudget) == 0 {
+			t.Fatal("budget 5 hid nothing; the test proves nothing")
+		}
+		qs = append(qs, v.Quality)
+	}
+	if qs[0] != qs[1] {
+		t.Errorf("quality moved with the budget: %+v vs %+v", qs[0], qs[1])
+	}
+}

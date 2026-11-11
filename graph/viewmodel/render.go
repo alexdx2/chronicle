@@ -39,6 +39,20 @@ func arrowLabel(e *VEdge) string {
 // "private: battle-queue" — a bulk reason with no Names (above the cutoff,
 // see hiddenEntryNames) prints just the reason, unchanged.
 func hiddenReasonText(h HiddenEntry) string {
+	if h.Reason == reasonBudget {
+		r := h.Reason
+		if h.Signalled > 0 {
+			r += fmt.Sprintf(" (%d with a signal)", h.Signalled)
+		}
+		if len(h.Names) == 0 {
+			return r
+		}
+		r += ": " + strings.Join(h.Names, ", ")
+		if h.More > 0 {
+			r += fmt.Sprintf(", … +%d", h.More)
+		}
+		return r
+	}
 	if len(h.Names) == 0 {
 		return h.Reason
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/graph/salience"
+	"github.com/alexdx2/chronicle-core/manifestkind"
 	"github.com/alexdx2/chronicle-core/store"
 )
 
@@ -91,7 +92,15 @@ type HiddenEntry struct {
 	// is still a summary, not a wall of text: "1 service — empty: shared",
 	// not "33 field — filter:layers: a, b, c, …".
 	Names []string `json:"names,omitempty"`
+	// More counts hidden nodes beyond Names (budget entries list up to
+	// budgetNameLimit names in demotion order); Signalled counts, for a
+	// budget entry, the hidden cards that carried a provenance signal.
+	More      int `json:"more,omitempty"`
+	Signalled int `json:"signalled,omitempty"`
 }
+
+// budgetNameLimit is how many demoted cards a budget Hidden line names.
+const budgetNameLimit = 8
 
 // Group kinds the product-model C1 adds to "domain"/"service"/"unknown".
 const (
@@ -175,6 +184,9 @@ type VNode struct {
 	// never disagree; empty for a healthy card.
 	Signal string    `json:"signal,omitempty"`
 	Marks  []MarkRef `json:"marks,omitempty"`
+	// budgetRank is 1-based order of demotion by the readability budget
+	// (0 = not demoted by it); the Hidden line lists the first demoted.
+	budgetRank int
 	// ChannelClass is, for a topic, what the scan proved about its
 	// transport: "broker", "local" or "unknown". Empty on a graph scanned
 	// before channels were classified.
@@ -3026,7 +3038,21 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// the reader asked for — pinned, focus and path nodes — is kept
 	// whatever the budget says. A list view has no cards to budget.
 	if spec.Layout.Preset != "flows" {
-		applyBudget(view, spec.Layout.Preset, keepKeys)
+		ext := manifestkind.ExternalOpts{LocalNames: map[string]bool{}}
+		var product *store.NodeRow
+		for _, n := range nodeByID {
+			if n.DomainKey != domain {
+				continue
+			}
+			if n.Layer == "code" {
+				ext.LocalNames[strings.ToLower(n.Name)] = true
+			}
+			if isProductNode(n) && (product == nil || n.NodeKey < product.NodeKey) {
+				product = n
+			}
+		}
+		ext.Vendors, ext.InternalSuffixes = productExternals(product)
+		applyBudget(view, spec.Layout.Preset, keepKeys, ext)
 	}
 
 	view.Hidden = append(hiddenSummary(view.Nodes), filteredOut...)
@@ -3332,6 +3358,8 @@ func hiddenSummary(nodes []VNode) []HiddenEntry {
 	type k struct{ layer, typ, reason string }
 	acc := make(map[k]int)
 	names := make(map[k][]string)
+	signalled := make(map[k]int)
+	ranked := make(map[k][]*VNode)
 	for i := range nodes {
 		n := &nodes[i]
 		if n.RenderMode != string(salience.RenderHidden) {
@@ -3344,13 +3372,33 @@ func hiddenSummary(nodes []VNode) []HiddenEntry {
 		kk := k{n.Layer, n.Type, reason}
 		acc[kk]++
 		names[kk] = append(names[kk], n.Name)
+		if reason == reasonBudget {
+			ranked[kk] = append(ranked[kk], n)
+			if nodeProvenanceText(n) != "" {
+				signalled[kk]++
+			}
+		}
 	}
 	if len(acc) == 0 {
 		return nil
 	}
 	out := make([]HiddenEntry, 0, len(acc))
 	for kk, c := range acc {
-		out = append(out, HiddenEntry{Layer: kk.layer, Type: kk.typ, Reason: kk.reason, Count: c, Names: hiddenEntryNames(c, names[kk])})
+		he := HiddenEntry{Layer: kk.layer, Type: kk.typ, Reason: kk.reason, Count: c, Names: hiddenEntryNames(c, names[kk])}
+		if kk.reason == reasonBudget {
+			rs := ranked[kk]
+			sort.SliceStable(rs, func(a, b int) bool { return rs[a].budgetRank < rs[b].budgetRank })
+			he.Names = nil
+			for _, n := range rs {
+				if len(he.Names) == budgetNameLimit {
+					break
+				}
+				he.Names = append(he.Names, n.Name)
+			}
+			he.More = c - len(he.Names)
+			he.Signalled = signalled[kk]
+		}
+		out = append(out, he)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Count != out[j].Count {
