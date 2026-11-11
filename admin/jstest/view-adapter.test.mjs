@@ -209,3 +209,24 @@ test('adaptView c2: the Unassigned card with services is expandable, on c1 it is
   g[0].stats.services = 0;
   assert.ok(!byKey(adaptView(fleetView('c2', g), {}), 'product:unassigned')._expandable);
 });
+
+// ── B2: a folded arrow carries counts, not a trust number ──
+
+test('adaptView: a folded arrow keeps its counts and a missing trust is not zero', () => {
+  const view = baseView({
+    nodes: [
+      { key: 'svc:a', name: 'A', type: 'service', layer: 'service' },
+      { key: 'svc:b', name: 'B', type: 'service', layer: 'service' },
+    ],
+    edges: [
+      { from: 'svc:a', to: 'svc:b', kind: 'CALLS_SERVICE', weight: 10, parts: 10, confirmed: 6, unconfirmed: 4, derived: 0 },
+      { from: 'svc:b', to: 'svc:a', kind: 'CALLS_SERVICE', weight: 1, parts: 1, confirmed: 0, unconfirmed: 1, derived: 0 },
+    ],
+  });
+  const [folded, single] = adaptView(view, {}).edges;
+  assert.equal(folded._parts, 10);
+  assert.equal(folded._confirmed, 6);
+  assert.equal(folded._unconfirmed, 4);
+  assert.equal(folded.trust_score, 1, 'no trust number on a folded arrow');
+  assert.equal(single.trust_score, 0, 'an omitted trust on a single arrow is a real 0');
+});

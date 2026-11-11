@@ -1,6 +1,8 @@
 package viewmodel
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -132,4 +134,88 @@ func TestProvenance_RejectedRowsReachTheArrow(t *testing.T) {
 		}
 	}
 	t.Fatal("no CALLS_SERVICE arrow")
+}
+
+// foldParts folds n component edges into one arrow the way BuildView does.
+func foldParts(proofs ...EdgeProof) VEdge {
+	ve := VEdge{From: "a", To: "b", Kind: "CALLS_SERVICE", Transport: "http"}
+	for _, p := range proofs {
+		ve.Weight++
+		addEdgeProvenance(&ve, &store.EdgeRow{Confidence: 0.65, TrustScore: 0.65, DerivationKind: "hard"}, store.EvidenceSummary{Count: 1}, p)
+	}
+	finishFoldedArrow(&ve)
+	ve.Signal = edgeProvenanceText(&ve)
+	return ve
+}
+
+func repeatProof(p EdgeProof, n int) []EdgeProof {
+	out := make([]EdgeProof, n)
+	for i := range out {
+		out[i] = p
+	}
+	return out
+}
+
+func TestFoldedArrow_CountsAlwaysPresent(t *testing.T) {
+	ve := foldParts(append(repeatProof(ProofStructural, 6), repeatProof(ProofAsserted, 4)...)...)
+	if ve.Parts != 10 || ve.Confirmed != 6 || ve.Unconfirmed != 4 || ve.Derived != 0 {
+		t.Fatalf("counts = %d/%d/%d/%d", ve.Parts, ve.Confirmed, ve.Unconfirmed, ve.Derived)
+	}
+	if ve.Signal != "" {
+		t.Errorf("Signal = %q, want none (4 of 10 is not most)", ve.Signal)
+	}
+	if ve.Trust != 0 || ve.Confidence != 0 {
+		t.Errorf("folded arrow keeps trust %v confidence %v", ve.Trust, ve.Confidence)
+	}
+	v := &View{Nodes: []VNode{{Key: "a", Name: "a"}, {Key: "b", Name: "b"}}, Edges: []VEdge{ve}}
+	for name, out := range map[string]string{"text": RenderText(v), "mermaid": RenderMermaid(v)} {
+		if !strings.Contains(out, "6 confirmed, 4 unconfirmed") {
+			t.Errorf("%s lacks the counts:\n%s", name, out)
+		}
+	}
+	if arrowWeak(&ve) {
+		t.Error("6 of 10 confirmed must not be dashed")
+	}
+}
+
+func TestFoldedArrow_MostlyUnconfirmedIsSignalled(t *testing.T) {
+	ve := foldParts(append(repeatProof(ProofStructural, 3), repeatProof(ProofTokenMatch, 7)...)...)
+	if ve.Signal != "7 of 10 unconfirmed" {
+		t.Errorf("Signal = %q", ve.Signal)
+	}
+	if !arrowWeak(&ve) {
+		t.Error("7 of 10 unconfirmed must be dashed")
+	}
+}
+
+func TestFoldedArrow_AssertedPartsAreNotConfirmed(t *testing.T) {
+	ve := foldParts(repeatProof(ProofAsserted, 10)...)
+	if ve.Confirmed != 0 || ve.Unconfirmed != 10 {
+		t.Errorf("confirmed %d unconfirmed %d", ve.Confirmed, ve.Unconfirmed)
+	}
+}
+
+func TestFoldedArrow_DerivedIsNotUnconfirmed(t *testing.T) {
+	ve := foldParts(append(repeatProof(ProofDerived, 8), repeatProof(ProofStructural, 2)...)...)
+	if ve.Derived != 8 || ve.Unconfirmed != 0 || ve.Signal != "" {
+		t.Errorf("derived %d unconfirmed %d signal %q", ve.Derived, ve.Unconfirmed, ve.Signal)
+	}
+}
+
+func TestSingleArrow_HasParts1(t *testing.T) {
+	ve := foldParts(ProofStructural)
+	if ve.Parts != 1 || ve.Confirmed != 1 || ve.Trust != 0.65 || ve.Confidence != 0.65 {
+		t.Errorf("single arrow = %+v", ve)
+	}
+	b, _ := json.Marshal(ve)
+	if !strings.Contains(string(b), `"parts":1`) {
+		t.Errorf("json lacks parts: %s", b)
+	}
+	z := VEdge{}
+	b, _ = json.Marshal(z)
+	for _, k := range []string{`"parts":0`, `"confirmed":0`, `"unconfirmed":0`, `"derived":0`} {
+		if !strings.Contains(string(b), k) {
+			t.Errorf("json lacks %s: %s", k, b)
+		}
+	}
 }

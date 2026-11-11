@@ -26,8 +26,8 @@ level: c3 · domain: tomandjerry · 2 groups · 11 nodes · 9 arrows · 0 hidden
 - ArenaService → TomClient: injects
 - ArenaService → BattleEvent: uses
 - BattleResultProducer → battle-results: pub (kafka)
-- JerryClient → jerry-api: HTTP ×2
-- TomClient → tom-api: HTTP
+- JerryClient → jerry-api: HTTP ×2 — 0 confirmed, 3 unconfirmed
+- TomClient → tom-api: HTTP — 0 confirmed, 2 unconfirmed
 
 ## Boundary
 - out: battle-results [topic] (async) via BattleResultProducer
@@ -59,6 +59,6 @@ arenaservice -.->|"injects"| prismaservice_arena
 arenaservice -.->|"injects"| tomclient
 arenaservice -.->|"uses"| battleevent
 battleresultproducer -.->|"pub"| battle_results
-jerryclient -.->|"HTTP ×2"| jerry_api
-tomclient -.->|"HTTP"| tom_api
+jerryclient -.->|"HTTP ×2 — 0 confirmed, 3 unconfirmed"| jerry_api
+tomclient -.->|"HTTP — 0 confirmed, 2 unconfirmed"| tom_api
 classDef boundary stroke-dasharray:4 2,opacity:0.6

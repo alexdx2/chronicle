@@ -55,10 +55,32 @@ func arrowWeak(e *VEdge) bool {
 	case "":
 		return false
 	}
+	if e.Parts > 1 {
+		return mostlyUnconfirmed(e) || e.EvidenceCount == 0
+	}
 	if e.EvidenceCount == 0 {
 		return true
 	}
 	return e.Confidence < 0.7
+}
+
+// mostlyUnconfirmed holds for a folded arrow whose unconfirmed parts are
+// more than half of its parts.
+func mostlyUnconfirmed(e *VEdge) bool {
+	return e.Parts > 1 && e.Unconfirmed*2 > e.Parts
+}
+
+// arrowCountsText is the counts line of a folded arrow that has an
+// unconfirmed part: "6 confirmed, 4 unconfirmed" (plus ", N derived").
+func arrowCountsText(e *VEdge) string {
+	if e.Parts <= 1 || e.Unconfirmed == 0 {
+		return ""
+	}
+	t := fmt.Sprintf("%d confirmed, %d unconfirmed", e.Confirmed, e.Unconfirmed)
+	if e.Derived > 0 {
+		t += fmt.Sprintf(", %d derived", e.Derived)
+	}
+	return t
 }
 
 // statOrder is the fixed, meaningful order of frame stats: what a frame
@@ -442,6 +464,9 @@ func RenderMermaid(v *View) string {
 			arrow = "-.->"
 		}
 		label := arrowLabel(e)
+		if c := arrowCountsText(e); c != "" {
+			label += " — " + c
+		}
 		if k := StrongestMark(e.Marks); k != "" {
 			label += " · " + k
 			linkLines = append(linkLines, fmt.Sprintf("linkStyle %d stroke:%s,stroke-width:3px", drawnIdx, markColors[k]))
@@ -566,11 +591,14 @@ func edgeProvenanceText(e *VEdge) string {
 			parts = append(parts, "derived")
 		}
 	}
+	if mostlyUnconfirmed(e) {
+		parts = append([]string{fmt.Sprintf("%d of %d unconfirmed", e.Unconfirmed, e.Parts)}, parts...)
+	}
 	c := e.Trust
 	if c == 0 && e.Confidence > 0 {
 		c = e.Confidence
 	}
-	if c < evidenceBar {
+	if c < evidenceBar && e.Parts <= 1 { // a folded arrow reports counts, not a number
 		parts = append(parts, "confidence "+pct(c))
 	}
 	if e.EvidenceCount == 0 && (e.Derivation == "hard" || e.Derivation == "") {
@@ -843,8 +871,17 @@ func RenderText(v *View) string {
 			if len(e.Marks) > 0 {
 				line += " " + arrowMarkText(e.Marks)
 			}
-			if p := edgeProvenanceText(e); p != "" {
+			p := edgeProvenanceText(e)
+			c := arrowCountsText(e)
+			if c != "" {
+				// the counts say what "N of M unconfirmed" says
+				p = strings.TrimPrefix(strings.TrimPrefix(p, fmt.Sprintf("%d of %d unconfirmed", e.Unconfirmed, e.Parts)), " · ")
+			}
+			if p != "" {
 				line += " — " + p
+			}
+			if c != "" {
+				line += " — " + c
 			}
 			b.WriteString(line + "\n")
 		}

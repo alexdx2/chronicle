@@ -10,8 +10,8 @@ level: services · domain: tomandjerry · 4 groups · 0 nodes · 4 arrows · 22 
 ## tom-api (service) — 3 endpoints · 3 components · 2 models
 
 ## Arrows
-- arena-api → jerry-api: HTTP ×2
-- arena-api → tom-api: HTTP
+- arena-api → jerry-api: HTTP ×2 — 0 confirmed, 3 unconfirmed
+- arena-api → tom-api: HTTP — 0 confirmed, 2 unconfirmed
 - spectators-api → jerry-api: HTTP
 - spectators-api → tom-api: HTTP
 
@@ -32,8 +32,8 @@ arena_api["arena-api<br/>4 endpoints · 6 components · 1 model · publishes 1 �
 jerry_api["jerry-api<br/>3 endpoints · 3 components · 1 model"]
 spectators_api["spectators-api<br/>2 endpoints · 3 components · consumes 1 · calls 2 services"]
 tom_api["tom-api<br/>3 endpoints · 3 components · 2 models"]
-arena_api -.->|"HTTP ×2"| jerry_api
-arena_api -.->|"HTTP"| tom_api
+arena_api -.->|"HTTP ×2 — 0 confirmed, 3 unconfirmed"| jerry_api
+arena_api -.->|"HTTP — 0 confirmed, 2 unconfirmed"| tom_api
 spectators_api -.->|"HTTP"| jerry_api
 spectators_api -.->|"HTTP"| tom_api
 %% hidden: 12 endpoint (filter:layers), 5 model (filter:layers), 4 enum (filter:layers), 1 topic (filter:layers: battle-results)

@@ -74,8 +74,16 @@ function nodeSignalLine(d, esc) {
   if (!parts.length) return '';
   return '<div class="nht-type nht-signal">' + parts.join(' · ') + (d._evidenceRef ? ' · ' + esc(d._evidenceRef) : '') + '</div>';
 }
+// A folded arrow that has an unconfirmed part says how its parts are known:
+// "6 confirmed, 4 unconfirmed". Same words as the text and mermaid renderers.
+function edgeCountsLine(e) {
+  if (!(e._parts > 1) || !e._unconfirmed) return '';
+  return e._confirmed + ' confirmed, ' + e._unconfirmed + ' unconfirmed' +
+    (e._derived ? ', ' + e._derived + ' derived' : '');
+}
 function edgeSignalLine(e, esc) {
-  if (typeof e._signal === 'string') return e._signal ? esc(e._signal) : '';
+  const counts = edgeCountsLine(e);
+  if (typeof e._signal === 'string') return [e._signal ? esc(e._signal) : '', counts].filter(Boolean).join(' — ');
   if (!e.derivation || e.derivation === 'view') return '';
   const parts = [];
   if (e.derivation === 'synthesized') return 'synthesized (no graph edge)';
@@ -394,6 +402,8 @@ export class GraphRenderer {
       if (e.derivation === 'synthesized') return '2,3';
       if (e.derivation === 'inferred' || e.derivation === 'unknown') return '6,3';
       if (e.derivation !== 'view' && e._evidenceCount === 0) return '6,3';
+      // Folded: dashed when more than half of the parts are unconfirmed.
+      if (e._parts > 1) return e._unconfirmed * 2 > e._parts ? '6,3' : null;
       if (typeof e.confidence === 'number' && e.confidence < 0.7) return '6,3';
       return null;
     };

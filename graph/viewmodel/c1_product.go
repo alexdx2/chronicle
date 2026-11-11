@@ -57,6 +57,7 @@ type c1Input struct {
 	InView     map[int64]bool
 	EdgePasses func(*store.EdgeRow) bool
 	EdgeSum    map[int64]store.EvidenceSummary
+	EdgeProof  map[int64]EdgeProof
 }
 
 func isProductNode(n *store.NodeRow) bool { return n.Layer == "ui" && n.NodeType == "product" }
@@ -261,7 +262,7 @@ func applyC1Product(view *View, in c1Input) {
 			ca.kinds[kind] = map[int64]bool{}
 		}
 		ve.Weight++
-		addEdgeProvenance(ve, e, in.EdgeSum[e.EdgeID])
+		addEdgeProvenance(ve, e, in.EdgeSum[e.EdgeID], in.EdgeProof[e.EdgeID])
 		ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		ca.kinds[kind][to.NodeID] = true
 	}

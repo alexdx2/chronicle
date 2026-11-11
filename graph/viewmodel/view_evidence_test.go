@@ -45,8 +45,16 @@ func TestViewEdgesCarryEvidence(t *testing.T) {
 		if e.Kind == "uses_infra" {
 			continue
 		}
-		if e.Confidence <= 0 || e.Trust <= 0 {
+		// A single arrow carries its edge's confidence and trust; a folded
+		// arrow carries counts instead (Parts, Confirmed, Unconfirmed).
+		if e.Parts < 1 || e.Confirmed+e.Unconfirmed+e.Derived != e.Parts {
+			t.Errorf("%s→%s %s: parts=%d confirmed=%d unconfirmed=%d derived=%d", e.From, e.To, e.Kind, e.Parts, e.Confirmed, e.Unconfirmed, e.Derived)
+		}
+		if e.Parts == 1 && (e.Confidence <= 0 || e.Trust <= 0) {
 			t.Errorf("%s→%s %s: confidence=%v trust=%v", e.From, e.To, e.Kind, e.Confidence, e.Trust)
+		}
+		if e.Parts > 1 && (e.Confidence != 0 || e.Trust != 0) {
+			t.Errorf("%s→%s %s: folded arrow carries confidence=%v trust=%v", e.From, e.To, e.Kind, e.Confidence, e.Trust)
 		}
 		if e.Derivation == "" {
 			t.Errorf("%s→%s %s: derivation missing", e.From, e.To, e.Kind)

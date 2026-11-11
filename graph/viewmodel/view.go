@@ -201,8 +201,20 @@ type VEdge struct {
 	// trust and derivation (hard < linked < inferred < unknown), and the
 	// SUM of evidence rows behind all components. Synthesized arrows
 	// (uses_infra, "via" bypass) carry Derivation "synthesized".
-	Confidence       float64   `json:"confidence"`
-	Trust            float64   `json:"trust"`
+	//
+	// A folded arrow (Parts > 1) carries counts instead of a number: Trust
+	// and Confidence are omitted (0) and Parts/Confirmed/Unconfirmed/Derived
+	// say how the folded edges are known. Parts is the number of graph
+	// edges behind the arrow (0 only for a synthesized arrow, which has no
+	// graph edge); Confirmed counts ProofStructural parts, Unconfirmed the
+	// token_match, asserted and rejected ones, Derived the parts without a
+	// row of their own.
+	Confidence       float64   `json:"confidence,omitempty"`
+	Trust            float64   `json:"trust,omitempty"`
+	Parts            int       `json:"parts"`
+	Confirmed        int       `json:"confirmed"`
+	Unconfirmed      int       `json:"unconfirmed"`
+	Derived          int       `json:"derived"`
 	Derivation       string    `json:"derivation,omitempty"`
 	EvidenceCount    int       `json:"evidence_count"`
 	EvidenceRejected int       `json:"evidence_rejected,omitempty"`
@@ -225,10 +237,19 @@ func derivationRank(d string) int {
 
 // addEdgeProvenance folds one component edge into an arrow: weakest
 // confidence/trust/derivation, summed evidence. Call after Weight++.
-func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, sum store.EvidenceSummary) {
+func addEdgeProvenance(ve *VEdge, e *store.EdgeRow, sum store.EvidenceSummary, proof EdgeProof) {
+	ve.Parts++
+	switch proof {
+	case ProofStructural:
+		ve.Confirmed++
+	case ProofTokenMatch, ProofAsserted, ProofRejected:
+		ve.Unconfirmed++
+	default:
+		ve.Derived++
+	}
 	evidence := sum.Count
 	ve.EvidenceRejected += sum.Rejected
-	if ve.Weight <= 1 || ve.Derivation == "" {
+	if ve.Parts <= 1 || ve.Derivation == "" {
 		ve.Confidence, ve.Trust, ve.Derivation = e.Confidence, e.TrustScore, e.DerivationKind
 		if ve.Derivation == "" {
 			ve.Derivation = "unknown"
@@ -674,6 +695,13 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			continue
 		}
 		domEdges = append(domEdges, e)
+	}
+
+	// How each arrow part is known (ProofOf, from its evidence rows): the
+	// counts a folded arrow carries. An edge with no row is derived.
+	edgeProof, err := proofsOfEdges(st, domEdges, edgeSum)
+	if err != nil {
+		return nil, fmt.Errorf("edge proofs: %w", err)
 	}
 
 	owned := ownershipMap(nodes, active)
@@ -1754,7 +1782,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		if !callsServiceCovered(e) {
 			ve.Weight++
 		}
-		addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
+		addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 		ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 	}
 
@@ -1877,7 +1905,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 			// Component edge keys ride along in every view (not only
 			// collapsed ones): an arrow is inspectable — "why does this
 			// exist" resolves to graph edges and their evidence.
@@ -2023,7 +2051,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			ve.Weight++
 		}
 		if e != nil {
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		} else if ve.Derivation == "" {
 			ve.Derivation = "synthesized"
@@ -2197,7 +2225,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				ve.Weight++
 			}
-			addEdgeProvenance(ve, e, edgeSum[e.EdgeID])
+			addEdgeProvenance(ve, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 			ve.CollapsedFrom = append(ve.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2393,6 +2421,10 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 							target.Trust = ve.Trust
 						}
 						target.EvidenceCount += ve.EvidenceCount
+						target.Parts += ve.Parts
+						target.Confirmed += ve.Confirmed
+						target.Unconfirmed += ve.Unconfirmed
+						target.Derived += ve.Derived
 						continue
 					}
 				}
@@ -2499,7 +2531,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			if !callsServiceCovered(e) {
 				a.callsVE.Weight++
 			}
-			addEdgeProvenance(a.callsVE, e, edgeSum[e.EdgeID])
+			addEdgeProvenance(a.callsVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 			a.callsVE.CollapsedFrom = append(a.callsVE.CollapsedFrom, e.EdgeKey)
 		}
 		for i := range domEdges {
@@ -2532,7 +2564,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.pubVE == nil {
 					a.pubVE = &VEdge{From: domain, To: fn.DomainKey, Kind: "PUBLISHES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.pubVE, e, edgeSum[e.EdgeID])
+				addEdgeProvenance(a.pubVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 				a.pubVE.CollapsedFrom = append(a.pubVE.CollapsedFrom, e.EdgeKey)
 				a.pubTopics[fn.NodeKey] = fn.Name
 			case "CONSUMES_TOPIC":
@@ -2543,7 +2575,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 				if a.subVE == nil {
 					a.subVE = &VEdge{From: fn.DomainKey, To: domain, Kind: "CONSUMES_TOPIC", Transport: edgeTransport(e, nodeByID)}
 				}
-				addEdgeProvenance(a.subVE, e, edgeSum[e.EdgeID])
+				addEdgeProvenance(a.subVE, e, edgeSum[e.EdgeID], edgeProof[e.EdgeID])
 				a.subVE.CollapsedFrom = append(a.subVE.CollapsedFrom, e.EdgeKey)
 				a.subTopics[fn.NodeKey] = fn.Name
 			}
@@ -2606,7 +2638,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// The product model on C1: product-named box, actor cards, external
 	// systems folded into class cards (c1_product.go).
 	if spec.Layout.Preset == "c1" && groupsByKey[domain] != nil {
-		in := c1Input{Domain: domain, NodeByID: nodeByID, InView: inView, EdgePasses: edgePasses, EdgeSum: edgeSum, Edges: domEdges}
+		in := c1Input{Domain: domain, NodeByID: nodeByID, InView: inView, EdgePasses: edgePasses, EdgeSum: edgeSum, EdgeProof: edgeProof, Edges: domEdges}
 		for id := range inView {
 			if n := nodeByID[id]; n != nil && !isForeign(id) {
 				in.Nodes = append(in.Nodes, n)
@@ -3100,6 +3132,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// for every drawn arrow. Both renderers read it through arrowLabel
 	// (render.go), which adds the weight suffix on top, fresh, every call.
 	for i := range view.Edges {
+		finishFoldedArrow(&view.Edges[i])
 		view.Edges[i].Label = defaultArrowLabel(&view.Edges[i])
 		view.Edges[i].Signal = edgeProvenanceText(&view.Edges[i])
 	}
@@ -3342,4 +3375,34 @@ func pathPos2bool(pos map[int64]int) map[int64]bool {
 		out[id] = true
 	}
 	return out
+}
+
+// proofsOfEdges decides, for every edge that has evidence rows, how it is
+// known. Edges without a row are absent from the map and read as derived.
+func proofsOfEdges(st *store.Store, edges []store.EdgeRow, edgeSum map[int64]store.EvidenceSummary) (map[int64]EdgeProof, error) {
+	var ids []int64
+	for i := range edges {
+		s := edgeSum[edges[i].EdgeID]
+		if s.Count > 0 || s.Rejected > 0 {
+			ids = append(ids, edges[i].EdgeID)
+		}
+	}
+	ev, err := st.ListEvidenceByEdgeIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]EdgeProof, len(ids))
+	for _, id := range ids {
+		out[id] = ProofOf(ev[id])
+	}
+	return out, nil
+}
+
+// finishFoldedArrow runs once the arrow is complete. A folded arrow (more
+// than one graph edge behind it) reports its counts instead of the minimum
+// of its parts' trust and confidence.
+func finishFoldedArrow(e *VEdge) {
+	if e.Parts > 1 {
+		e.Trust, e.Confidence = 0, 0
+	}
 }

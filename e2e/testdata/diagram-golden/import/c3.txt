@@ -54,12 +54,12 @@ level: c3 · domain: tomandjerry · 5 groups · 29 nodes · 23 arrows · 4 hidde
 - ArenaService → BattleEvent: uses
 - BattleResultConsumer → SpectatorService: injects
 - BattleResultProducer → battle-results: pub (kafka)
-- JerryClient → JerryController: HTTP ×2
+- JerryClient → JerryController: HTTP ×2 — 0 confirmed, 3 unconfirmed
 - JerryService → PrismaService (jerry): injects
 - JerryService → Mouse: uses
 - SpectatorService → jerry-api: HTTP
 - SpectatorService → tom-api: HTTP
-- TomClient → TomController: HTTP
+- TomClient → TomController: HTTP — 0 confirmed, 2 unconfirmed
 - TomService → PrismaService (tom): injects
 - TomService → Cat: uses
 - TomService → CatWeapon: uses
@@ -123,12 +123,12 @@ arenaservice -.->|"injects"| tomclient
 arenaservice -.->|"uses"| battleevent
 battleresultconsumer -.->|"injects"| spectatorservice
 battleresultproducer -.->|"pub"| battle_results
-jerryclient -.->|"HTTP ×2"| jerrycontroller
+jerryclient -.->|"HTTP ×2 — 0 confirmed, 3 unconfirmed"| jerrycontroller
 jerryservice -.->|"injects"| prismaservice_jerry
 jerryservice -.->|"uses"| mouse
 spectatorservice -.->|"HTTP"| jerry_api_2
 spectatorservice -.->|"HTTP"| tom_api_2
-tomclient -.->|"HTTP"| tomcontroller
+tomclient -.->|"HTTP — 0 confirmed, 2 unconfirmed"| tomcontroller
 tomservice -.->|"injects"| prismaservice_tom
 tomservice -.->|"uses"| cat
 tomservice -.->|"uses"| catweapon

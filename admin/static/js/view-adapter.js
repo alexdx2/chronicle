@@ -387,8 +387,15 @@ function adaptView(view, baseLookup) {
       // Provenance of the arrow: weakest component's derivation/confidence/
       // trust, summed evidence. Synthesized arrows (uses_infra, via) say so.
       derivation: e.derivation || 'view',
-      confidence: (e.confidence === undefined || e.confidence === null) ? 1 : e.confidence,
-      trust_score: (e.trust === undefined || e.trust === null) ? 1 : e.trust,
+      // A folded arrow (parts > 1) carries counts instead of a number, so a
+      // missing confidence there means "see the counts", not zero. On a
+      // single arrow the field is omitted only when it is a real 0.
+      confidence: (e.confidence === undefined || e.confidence === null) ? (e.parts === 1 ? 0 : 1) : e.confidence,
+      trust_score: (e.trust === undefined || e.trust === null) ? (e.parts === 1 ? 0 : 1) : e.trust,
+      _parts: e.parts || 0,
+      _confirmed: e.confirmed || 0,
+      _unconfirmed: e.unconfirmed || 0,
+      _derived: e.derived || 0,
       _evidenceCount: e.evidence_count || 0,
       _signal: e.signal === undefined ? undefined : (e.signal || ''),
       _kind: e.kind,
