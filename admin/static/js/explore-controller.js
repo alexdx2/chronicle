@@ -4,7 +4,7 @@
 // view bar (All·C1·C2·C3·Data·API·Services·Flows), which renders through
 // the server view engine instead of this controller.
 
-import { filterGraph } from './graph-filter.js';
+import { filterGraph, estimateLayoutCost } from './graph-filter.js';
 
 export class ExploreController {
   constructor({ store, renderer, selection, onStateChange }) {
@@ -70,6 +70,12 @@ export class ExploreController {
 
   // Nodes the current filters would draw (no layout).
   visibleNodeCount() { return this._getViewData().nodes.length; }
+
+  // What dagre would have to lay out for the current filters (no layout).
+  layoutCost() {
+    const { nodes, edges } = this._getViewData();
+    return estimateLayoutCost(nodes, edges);
+  }
 
   // --- Rendering ---
 

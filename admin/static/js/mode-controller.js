@@ -10,8 +10,15 @@ import { ExploreController } from './explore-controller.js';
 
 export class ModeController {
   // Everything (the unfiltered explore render) lays the whole graph out with
-  // dagre in the browser; past this many visible nodes that never finishes.
+  // dagre in the browser, synchronously. Two guards, both before any layout:
+  // a hard upper bound on visible nodes, and a limit on the measured cost
+  // driver — nodes plus the dummy nodes dagre adds for every rank an edge
+  // crosses (estimateLayoutCost). Measured: 1229 shallow nodes cost less than
+  // 485 nodes with deep chains, so node count alone admits graphs that block
+  // the page for a minute. At 3000 dagre takes about 3 s in node, 1.5 s in
+  // the browser; 4300 already takes 10 s.
   static EVERYTHING_LAYOUT_LIMIT = 1500;
+  static EVERYTHING_LAYOUT_COST_LIMIT = 3000;
 
   constructor({ onStateChange } = {}) {
     this.store = new GraphStore();
@@ -72,11 +79,21 @@ export class ModeController {
   render() {
     if (!this.explore) return;
     const n = this.explore.visibleNodeCount();
+    let tooLarge = null;
     if (n > ModeController.EVERYTHING_LAYOUT_LIMIT) {
+      tooLarge = n + ' nodes';
+    } else if (this.explore.layoutCost) {
+      const c = this.explore.layoutCost();
+      if (c.cost > ModeController.EVERYTHING_LAYOUT_COST_LIMIT) {
+        tooLarge = c.nodes + ' nodes, ' + c.edges + ' edges (layout size ' + c.cost +
+          ', limit ' + ModeController.EVERYTHING_LAYOUT_COST_LIMIT + ')';
+      }
+    }
+    if (tooLarge) {
       if (this.renderer) this.renderer.destroy();
       if (this.container) {
-        this.container.innerHTML = '<div class="empty-state">Too large to lay out: ' + n +
-          ' nodes. Use System, Services or Components, or filter.</div>';
+        this.container.innerHTML = '<div class="empty-state">Too large to lay out: ' + tooLarge +
+          '. Use System, Services or Components, or filter.</div>';
       }
       return;
     }
