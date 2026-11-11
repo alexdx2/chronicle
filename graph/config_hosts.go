@@ -381,7 +381,11 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 	}
 	// The same read with an expression around it that leaves it the whole
 	// value (`os.environ.get("X") or "http://localhost"`, `String(x)`).
-	if name, rest, ok, glue := envHostRead(b); ok && !glue && strings.TrimSpace(rest) == "" {
+	// What is left after it is the path of the address, if anything.
+	if name, _, ok, glue := envHostRead(b); ok {
+		if glue {
+			return SymUnknown, ""
+		}
 		return SymEnv, name
 	}
 	// A source expression that reads a variable among other things
@@ -389,8 +393,11 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 	// config pass passes those. The read must not be glued to more text —
 	// `process.env.X.acme.com`, `process.env.X-v2`, `${…X}${…Y}` are templates
 	// of an address, not a read of X.
+	// A call around the read that is not a value-preserving wrapper
+	// (`Number(…)`, `fetch(…)`, `path.join(…, 'a')`) makes something else of
+	// it: the address parser does not read those as the variable either.
 	if loc := envAccessRe.FindStringSubmatchIndex(inner); loc != nil {
-		if tail := inner[loc[1]:]; !envReadGlued(tail) {
+		if tail := inner[loc[1]:]; envReadEnclosed(inner[:loc[0]], tail) && !envReadGlued(tail) {
 			m := envAccessRe.FindStringSubmatch(inner)
 			for _, g := range m[1:] {
 				if g != "" {

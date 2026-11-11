@@ -252,22 +252,36 @@ const peerEnvVar = `[A-Z][A-Z0-9_]*`
 // peerEnvReadRe matches, at the start of a string, one read of an env variable
 // in any of the forms code writes it. Quotes are optional: an http_call target
 // has lost them (cleanCallTarget), a calls_service target has not.
+//
+// This list of accessors is the whole of it. A call counts as a read of NAME
+// only when its callee is one of them: an env accessor, or a getter of a
+// config service (receiver ending in config, configService, cfg or settings,
+// method get or getOrThrow) given an UPPER_SNAKE name — a dotted key path
+// ('pricing.url') is a config key, not an env variable. `redis.get(NAME)` and
+// `localStorage.getItem('NAME')` read a cache and a browser store.
 var peerEnvReadRe = regexp.MustCompile(`^(?:` +
 	`\$(` + peerEnvVar + `)` + // $NAME
 	`|(?:process\.env|import\.meta\.env|os\.environ|ENV|env)\.(` + peerEnvVar + `)` + // process.env.NAME
-	`|(?:process\.env|import\.meta\.env|os\.environ|ENV)\[["']?(` + peerEnvVar + `)["']?\]` + // os.environ["NAME"]
-	`|(?:os\.environ\.get|os\.getenv|System\.getenv|Environment\.GetEnvironmentVariable|env)\(["']?(` + peerEnvVar + `)["']?(?:,[^)]*)?\)` + // os.getenv("NAME")
+	`|(?:process\.env|import\.meta\.env|os\.environ|ENV)\[\s*["']?(` + peerEnvVar + `)["']?\s*\]` + // os.environ["NAME"]
+	`|(?:os\.environ\.get|os\.getenv|os\.Getenv|System\.getenv|Environment\.GetEnvironmentVariable|ENV\.fetch|getenv|env)` + peerEnvCallArg + // os.getenv("NAME")
+	`|(?:[A-Za-z_$][\w$]*\.)*(?:config|configService|cfg|settings)\.(?:get|getOrThrow)(?:<[^<>()]*>)?` + peerEnvCallArg + // this.configService.get<string>('NAME')
 	`|(` + peerEnvVar + `)` + // NAME
 	`)`)
+
+// peerEnvCallArg is the argument list of an accessor call: the name, quoted or
+// not, and optionally a default, which says nothing of which variable is read.
+const peerEnvCallArg = `\(\s*["']?(` + peerEnvVar + `)["']?\s*(?:,[^)]*)?\)`
 
 // envReadName reads ONE env-variable read off the front of s and returns the
 // variable's name and what follows it. Both the gate (networkPeer) and the
 // naming (inferExternalSystemName) go through it, so a form the gate accepts
 // is a form the name is taken from. The forms: ${NAME} (and ${NAME:-default},
 // ${process.env.NAME}), $NAME, process.env.NAME, process.env["NAME"],
-// os.environ["NAME"], os.environ.get("NAME"), os.getenv("NAME"),
-// System.getenv("NAME"), Environment.GetEnvironmentVariable("NAME"),
-// env("NAME"), and NAME itself when it has an underscore (a bare all-caps word
+// import.meta.env.NAME, os.environ["NAME"], os.environ.get("NAME"),
+// os.getenv("NAME"), os.Getenv("NAME"), System.getenv("NAME"),
+// Environment.GetEnvironmentVariable("NAME"), env("NAME"), getenv("NAME"),
+// ENV["NAME"], ENV.fetch("NAME"), a config-service getter
+// (this.configService.get<string>('NAME')), and NAME itself when it has an underscore (a bare all-caps word
 // without one — LOCALHOST — is a host).
 func envReadName(s string) (name, rest string, ok bool) {
 	if strings.HasPrefix(s, "${") {
@@ -480,10 +494,14 @@ var (
 	callSpaceRunRe   = regexp.MustCompile(`\s+`)
 	callOpenSpaceRe  = regexp.MustCompile(`([(\[,])\s+`)
 	callCloseSpaceRe = regexp.MustCompile(`\s+([)\],])`)
-	envWrapperRe     = regexp.MustCompile(`^(?:new\s+)?(?:[A-Za-z_$][\w$.]*)?\(`)
-	envTypeAssertRe  = regexp.MustCompile(`^(?:as|satisfies)\s+[A-Za-z_$][\w$.<>\[\]|&]*`)
-	envTailLabelRe   = regexp.MustCompile(`^\??\.([A-Za-z0-9_$\-]+)`)
-	envTailMemberRe  = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
+	// The wrappers that do not change which host an env read stands for:
+	// String(x), new URL(x), encodeURI(x) and plain parentheses. Any other
+	// callee (Number, JSON.parse, path.join, fetch, redis.get, …) makes
+	// something else of the value, and the target is not a read of it.
+	envWrapperRe    = regexp.MustCompile(`^(?:String|new\s+URL|encodeURI)?\(`)
+	envTypeAssertRe = regexp.MustCompile(`^(?:as|satisfies)\s+[A-Za-z_$][\w$.<>\[\]|&]*`)
+	envTailLabelRe  = regexp.MustCompile(`^\??\.([A-Za-z0-9_$\-]+)`)
+	envTailMemberRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
 )
 
 // cleanCallAddress is cleanCallTarget for the address parser: quotes and
@@ -502,9 +520,9 @@ func cleanCallAddress(target string) string {
 
 // envHostRead reads ONE env-variable read in host position together with the
 // expression written around it, and says whether that expression extends the
-// host. The read is envReadName's, bare or inside a wrapping call or
-// parentheses whose whole content it is: String(x), new URL(x), (x || 'd'),
-// (x as string). rest is what follows the expression: "", a port, a path.
+// host. The read is envReadName's, bare or inside a value-preserving wrapper
+// or parentheses whose one argument it is: String(x), new URL(x),
+// encodeURI(x), (x || 'd'), (x as string). No other callee wraps a read. rest is what follows the expression: "", a port, a path.
 // glue: see envReadTail.
 func envHostRead(s string) (name, rest string, ok, glue bool) {
 	if n, r, rok := envReadName(s); rok {
@@ -519,8 +537,9 @@ func envHostRead(s string) (name, rest string, ok, glue bool) {
 	if end < 0 {
 		return "", "", false, false
 	}
-	n, r, iok, g := envHostRead(s[len(open):end])
-	if !iok || (!g && strings.TrimSpace(r) != "") {
+	inner := s[len(open):end]
+	n, r, iok, g := envHostRead(inner)
+	if !iok || (!g && strings.TrimSpace(r) != "") || commaAtTopLevel(inner) {
 		return "", "", false, false
 	}
 	if g {
@@ -529,6 +548,68 @@ func envHostRead(s string) (name, rest string, ok, glue bool) {
 	rest, glue = envReadTail(s[end+1:])
 	return n, rest, true, glue
 }
+
+// commaAtTopLevel reports whether s holds a comma outside every bracket: a
+// second argument of the call s is the argument list of. A wrapper preserves
+// the value only of its one argument.
+func commaAtTopLevel(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// envReadEnclosed says whether the text written before an env read leaves it
+// the value of the expression: every call still open there is a
+// value-preserving wrapper (envWrapperRe) and the read is its one argument
+// (after is the text that follows the read). `Number(`, `fetch(`,
+// `path.join(a, ` and `new URL(x, base)` are not.
+func envReadEnclosed(before, after string) bool {
+	var opens []int
+	for i := 0; i < len(before); i++ {
+		switch before[i] {
+		case '(':
+			opens = append(opens, i)
+		case ')':
+			if len(opens) > 0 {
+				opens = opens[:len(opens)-1]
+			}
+		}
+	}
+	if len(opens) > 0 && commaAtTopLevel(after) {
+		return false
+	}
+	for k, o := range opens {
+		callee := envCalleeRe.FindString(before[:o])
+		if w := strings.Join(strings.Fields(callee), " "); w != "" && w != "String" && w != "new URL" && w != "encodeURI" {
+			return false
+		}
+		until := len(before)
+		if k+1 < len(opens) {
+			until = opens[k+1] - len(envCalleeRe.FindString(before[:opens[k+1]]))
+		}
+		if strings.Trim(before[o+1:until], envTailSpace+"\"'`${") != "" {
+			return false // the read is not the wrapper's first argument
+		}
+	}
+	return true
+}
+
+// envCalleeRe reads the callee written right before an opening parenthesis.
+var envCalleeRe = regexp.MustCompile(`(?:new\s+)?[A-Za-z_$][\w$.]*(?:<[^<>()]*>)?$`)
 
 // balancedEnd gives the index of the bracket that closes the one at s[open],
 // or -1.
