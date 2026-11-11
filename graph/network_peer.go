@@ -550,6 +550,10 @@ func balancedEnd(s string, open int) int {
 
 const envTailClosers = "\"'`)]}"
 
+// envTailSpace is the whitespace an expression may be wrapped with: a tail on
+// the next line is the same tail.
+const envTailSpace = " \t\r\n"
+
 // envReadTail reads the expression written after an env read and returns what
 // follows it in the address (rest: "", ":port…", "/path…", "?query…").
 //
@@ -559,24 +563,45 @@ const envTailClosers = "\"'`)]}"
 //   - a method call or property access on the value: `.replace(…)`, `.trim()`,
 //     `.length`, `.origin`, `[0]`;
 //   - a default or any other operator with its right-hand side, to the end:
-//     `|| 'x'`, `?? 'x'`, ` or "x"`, ` if c else "x"`, ` in y`, ` instanceof Y`.
+//     `|| 'x'`, `?? 'x'`, ` or "x"`, ` if c else "x"`, ` in y`, ` instanceof Y`;
+//   - a concatenated path, query or port, with or without spaces around the
+//     sign: `+'/v1'`, ` + '/v1'` (rest is the path).
 //
 // Glue — the text extends the HOST, and the target is a template:
 //   - a second variable written right after it (`${A}${B}`);
-//   - a suffix right after it (`${A}-v2`, `${A}v2`);
+//   - a suffix right after it or concatenated to it (`${A}-v2`, `${A}v2`,
+//     `A+'-v2'`);
 //   - dot-labels right after it whose last label is a top-level or internal
 //     domain of the fixed list (`process.env.A.acme.com`, `${A}.internal`).
 //
 // A word needs whitespace before it to be an operator: the caller passes text
-// whose whitespace is kept (cleanCallAddress, or source code).
+// whose whitespace is kept (cleanCallAddress, or source code). Whitespace is
+// any of it, a line break included: a wrapped expression reads the same.
 func envReadTail(tail string) (rest string, glue bool) {
 	for {
-		t := strings.TrimLeft(tail, " \t")
+		t := strings.TrimLeft(tail, envTailSpace)
 		spaced := len(t) != len(tail)
 		if t == "" {
 			return "", false
 		}
 		switch c := t[0]; {
+		case c == '+' && !strings.HasPrefix(t, "++") && !strings.HasPrefix(t, "+="):
+			// A concatenation, with or without spaces around the sign. What is
+			// concatenated decides: a path, query or port follows the host; a
+			// "-suffix" or ".domain" extends it; anything else (a variable, a
+			// word) is an operand the read does not depend on.
+			next := strings.TrimLeft(t[1:], envTailSpace+"\"'`")
+			if next == "" {
+				return "", false
+			}
+			switch next[0] {
+			case '/', '?', '#', ':':
+				return next, false
+			case '-', '.':
+				tail = next
+				continue
+			}
+			return "", false
 		case c == '/' || c == '#' || c == ':':
 			return t, false
 		case strings.IndexByte(envTailClosers, c) >= 0:

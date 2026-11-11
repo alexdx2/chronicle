@@ -396,3 +396,41 @@ func TestTypeAssertedEnvReadReachesTheClient(t *testing.T) {
 		})
 	}
 }
+
+// A path concatenated without spaces and an expression wrapped onto the next
+// line are still the env variable the client is built from.
+func TestUnspacedPlusAndWrappedEnvReadReachTheClient(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"unspaced +, through a constant",
+			"const apiUrl = process.env.API_URL+'/v1'\nexport const api = axios.create({ baseURL: apiUrl })\n",
+			"axios.create|apiUrl|process.env.API_URL+'/v1'"},
+		{"unspaced +, in place",
+			"export const api = axios.create({ baseURL: process.env.API_URL+'/v1' })\n",
+			"axios.create|process.env.API_URL+'/v1'|process.env.API_URL+'/v1'"},
+		{"wrapped default, in place",
+			"export const api = axios.create({\n  baseURL: process.env.API_URL\n    ?? 'http://localhost',\n})\n",
+			"axios.create|process.env.API_URL|process.env.API_URL"},
+		{"wrapped method, in place",
+			"export const api = axios.create({\n  baseURL: process.env.API_URL\n    .replace(/\\/$/, ''),\n})\n",
+			"axios.create|process.env.API_URL\n    .replace(/\\/$/, '')|process.env.API_URL\n    .replace(/\\/$/, '')"},
+		{"wrapped default, through a constant",
+			"const apiUrl = process.env.API_URL\n  ?? 'http://localhost'\nexport const api = axios.create({ baseURL: apiUrl })\n",
+			"axios.create|apiUrl|process.env.API_URL"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tab := &graph.ConfigHosts{}
+			parseConfigUses(tab, "web/src/api.ts", []byte(c.body))
+			var got []string
+			for _, u := range tab.Uses {
+				got = append(got, u.Callee+"|"+u.Text+"|"+u.Symbol)
+			}
+			if len(got) != 1 || got[0] != c.want {
+				t.Fatalf("uses = %q, want [%q]", got, c.want)
+			}
+			if kind, key := graph.ClassifyCallBase(tab.Uses[0].Symbol); kind != graph.SymEnv || key != "API_URL" {
+				t.Errorf("symbol %q -> %v %q, want env API_URL", tab.Uses[0].Symbol, kind, key)
+			}
+		})
+	}
+}
