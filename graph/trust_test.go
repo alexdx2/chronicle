@@ -2,8 +2,11 @@ package graph
 
 import (
 	"math"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
 )
@@ -691,5 +694,118 @@ func TestComputeTrust_ModelVerifiedImportEdgeIs085(t *testing.T) {
 	conf, trust := edgeTrustFor(t, "chronicle-scan", "import_specifier")
 	if math.Abs(conf-0.85) > 0.001 || math.Abs(trust-0.85) > 0.001 {
 		t.Errorf("conf=%v trust=%v, want 0.85", conf, trust)
+	}
+}
+
+func TestCertifyTargetAndCertificationStatus(t *testing.T) {
+	if got := ComputeCertificationStatus(nil); got != "draft" {
+		t.Fatalf("empty status = %q, want draft", got)
+	}
+	if got := ComputeCertificationStatus([]store.EvidenceRow{{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file", ExtractorID: "chronicle-scan"}}); got != "draft" {
+		t.Fatalf("scan status = %q, want draft", got)
+	}
+	if got := ComputeCertificationStatus([]store.EvidenceRow{{EvidencePolarity: "positive", EvidenceStatus: "valid", SourceKind: "file", ExtractorID: "chronicle-scan", VerificationStatus: "verified"}}); got != "verified" {
+		t.Fatalf("verified status = %q, want verified", got)
+	}
+
+	s, err := store.Open(filepath.Join(t.TempDir(), "certify.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	reg, err := registry.LoadDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(s, reg)
+	revID, err := s.CreateRevision("orders", "", "sha1", "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcA := "service:service:orders:orders-api"
+	svcB := "service:service:orders:billing-api"
+	for _, k := range []string{svcA, svcB} {
+		if _, err := g.UpsertNode(validate.NodeInput{
+			NodeKey: k, Layer: "service", NodeType: "service", DomainKey: "orders", Name: k,
+		}, revID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edgeID, err := g.UpsertEdge(validate.EdgeInput{
+		FromNodeKey: svcA, ToNodeKey: svcB, EdgeType: "CALLS_SERVICE",
+		DerivationKind: "hard", FromLayer: "service", ToLayer: "service",
+	}, revID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.ListEdges(store.EdgeFilter{})
+	if err != nil || len(edges) == 0 {
+		t.Fatalf("ListEdges: len=%d err=%v", len(edges), err)
+	}
+	var edgeKey string
+	for _, e := range edges {
+		if e.EdgeID == edgeID {
+			edgeKey = e.EdgeKey
+			break
+		}
+	}
+	if edgeKey == "" {
+		t.Fatalf("edge %d not found in store", edgeID)
+	}
+
+	if _, err := g.CertifyTarget("table", svcA, "certified", "alex", "bad kind", revID); err == nil {
+		t.Fatal("expected invalid target_kind error")
+	}
+	if _, err := g.CertifyTarget("node", svcA, "maybe", "alex", "bad decision", revID); err == nil {
+		t.Fatal("expected invalid decision error")
+	}
+
+	nodeBefore, err := s.GetNodeByKey(svcA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A target nobody observed has nothing to certify.
+	if _, err := g.CertifyTarget("node", svcA, "certified", "alex", "architect confirmed", revID); err == nil || !strings.Contains(err.Error(), "nothing to certify") {
+		t.Fatalf("certifying an unobserved node: err = %v, want nothing to certify", err)
+	}
+	if _, err := g.CertifyTarget("edge", edgeKey, "certified", "alex", "confirmed call", revID); err == nil || !strings.Contains(err.Error(), "nothing to certify") {
+		t.Fatalf("certifying an unobserved edge: err = %v, want nothing to certify", err)
+	}
+	if _, err := g.AddNodeEvidence(svcA, validate.EvidenceInput{SourceKind: "file", ExtractorID: "chronicle-ast", ExtractorVersion: "1", FilePath: "a.go", LineStart: 1, Confidence: 0.85, Polarity: "positive", RevisionID: revID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.AddEdgeEvidence(edgeKey, validate.EvidenceInput{SourceKind: "file", ExtractorID: "chronicle-ast", ExtractorVersion: "1", FilePath: "a.go", LineStart: 2, Confidence: 0.85, Polarity: "positive", RevisionID: revID}); err != nil {
+		t.Fatal(err)
+	}
+	nodeBefore, err = s.GetNodeByKey(svcA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := g.CertifyTarget("node", svcA, "certified", "alex", "architect confirmed", revID)
+	if err != nil {
+		t.Fatalf("CertifyTarget(node certified): %v", err)
+	}
+	// Certification is a label, not proof: the trust score did not move.
+	if res.CertificationStatus != "certified" || res.EvidenceID == 0 {
+		t.Fatalf("unexpected certify node result: %+v", res)
+	}
+	if res.TrustScore != nodeBefore.TrustScore {
+		t.Fatalf("certification moved trust %v -> %v", nodeBefore.TrustScore, res.TrustScore)
+	}
+
+	edgeRes, err := g.CertifyTarget("edge", edgeKey, "certified", "alex", "confirmed call", revID)
+	if err != nil {
+		t.Fatalf("CertifyTarget(edge certified): %v", err)
+	}
+	if edgeRes.CertificationStatus != "certified" || edgeRes.TrustScore >= 0.90 {
+		t.Fatalf("unexpected certify edge result: %+v", edgeRes)
+	}
+
+	rejRes, err := g.CertifyTarget("node", svcB, "rejected", "alex", "stale decommissioned service", revID)
+	if err != nil {
+		t.Fatalf("CertifyTarget(node rejected): %v", err)
+	}
+	if rejRes.CertificationStatus != "rejected" || rejRes.Decision != "rejected" {
+		t.Fatalf("unexpected reject result: %+v", rejRes)
 	}
 }

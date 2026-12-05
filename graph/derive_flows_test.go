@@ -1,7 +1,10 @@
 package graph
 
 import (
+	"encoding/json"
+	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -429,6 +432,314 @@ func TestDeriveFlowName(t *testing.T) {
 		got := deriveFlowName(tc.endpointName)
 		if got != tc.want {
 			t.Errorf("deriveFlowName(%q) = %q, want %q", tc.endpointName, got, tc.want)
+		}
+	}
+}
+
+func TestDeriveFlows_SkipsStaticAssetsAndGuardsMegaControllerDI(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "guarddom"
+
+	ctrlKey := "code:controller:" + domain + ":megactrl"
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "MegaController")
+
+	diOnlyKey := "code:provider:" + domain + ":dionlysvc"
+	upsertTestNode(t, g, revID, diOnlyKey, "code", "provider", domain, "DIOnlyService")
+	upsertTestEdge(t, g, revID, ctrlKey, diOnlyKey, "INJECTS", "code", "code")
+
+	directOutKey := "service:service:" + domain + ":directservice"
+	upsertTestNode(t, g, revID, directOutKey, "service", "service", domain, "DirectService")
+	upsertTestEdge(t, g, revID, ctrlKey, directOutKey, "CALLS_SERVICE", "code", "service")
+
+	// Static asset endpoints must not generate flow nodes.
+	for _, ep := range []struct{ key, name string }{
+		{"contract:endpoint:" + domain + ":ui:/mobile/android-icon-144.png", "UI /mobile/android-icon-144.png"},
+		{"contract:endpoint:" + domain + ":get:/assets/logo.svg", "GET /assets/logo.svg?v=1"},
+	} {
+		upsertTestNode(t, g, revID, ep.key, "contract", "endpoint", domain, ep.name)
+		upsertTestEdge(t, g, revID, ctrlKey, ep.key, "EXPOSES_ENDPOINT", "code", "contract")
+	}
+
+	// 10 real endpoints on one controller (> maxUnscopedControllerEndpoints = 8).
+	for i := 0; i < 10; i++ {
+		epKey := fmt.Sprintf("contract:endpoint:%s:get:/items/%d", domain, i)
+		upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, fmt.Sprintf("GET /items/%d", i))
+		upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+	}
+
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatalf("DeriveFlows: %v", err)
+	}
+
+	flows := listFlowNodes(t, g, domain)
+	if len(flows) != 10 {
+		t.Fatalf("want 10 flows (static assets excluded), got %d", len(flows))
+	}
+	for _, f := range flows {
+		if strings.Contains(f.NodeKey, ".png") || strings.Contains(f.NodeKey, ".svg") {
+			t.Errorf("static asset spawned flow: %s", f.NodeKey)
+		}
+		var meta map[string]any
+		_ = json.Unmarshal([]byte(f.Metadata), &meta)
+		if meta["requires_mode"] != "controller_ambiguous" {
+			t.Errorf("expected requires_mode=controller_ambiguous in %s metadata, got %s", f.NodeKey, f.Metadata)
+		}
+	}
+
+	// Each flow REQUIRES the controller and nothing else: no cloned DI closure,
+	// no cloned outbound targets.
+	reqs := listEdgesOfType(t, g, "REQUIRES")
+	if len(reqs) != 10 {
+		t.Fatalf("expected 10 REQUIRES edges (one per flow, to the controller), got %d", len(reqs))
+	}
+	for _, r := range reqs {
+		if r.ToNodeKey != ctrlKey {
+			t.Fatalf("mega-controller flow %s REQUIRES %s, want only the controller", r.FromNodeKey, r.ToNodeKey)
+		}
+	}
+}
+
+func hasImpact(t *testing.T, g *Graph, seed, wantPrefix string) []string {
+	t.Helper()
+	res, err := g.QueryImpact(seed, ImpactOptions{TopK: -1})
+	if err != nil {
+		t.Fatalf("QueryImpact(%s): %v", seed, err)
+	}
+	var hits []string
+	for _, im := range res.Impacts {
+		if strings.HasPrefix(im.NodeKey, wantPrefix) {
+			hits = append(hits, im.NodeKey)
+		}
+	}
+	return hits
+}
+
+// A derived REQUIRES must not give reverse reachability that the underlying
+// edge kind forbids: PUBLISHES_TOPIC is in no_reverse_impact, so impact(topic)
+// must not reach the publisher's flows, mega-controller or not. A reverse-
+// traversable target (CALLS_SERVICE) still reaches the flows, through the
+// controller.
+func TestDeriveFlows_MegaControllerImpactKeepsNoReverseKinds(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "megaimpact"
+	ctrlKey := "code:controller:" + domain + ":megactrl"
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "MegaController")
+	topicKey := "contract:topic:" + domain + ":orders-created"
+	upsertTestNode(t, g, revID, topicKey, "contract", "topic", domain, "orders-created")
+	upsertTestEdge(t, g, revID, ctrlKey, topicKey, "PUBLISHES_TOPIC", "code", "contract")
+	svcKey := "service:service:" + domain + ":billing"
+	upsertTestNode(t, g, revID, svcKey, "service", "service", domain, "Billing")
+	upsertTestEdge(t, g, revID, ctrlKey, svcKey, "CALLS_SERVICE", "code", "service")
+	for i := 0; i < 10; i++ {
+		epKey := fmt.Sprintf("contract:endpoint:%s:get:/items/%d", domain, i)
+		upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, fmt.Sprintf("GET /items/%d", i))
+		upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+	}
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(listFlowNodes(t, g, domain)); n != 10 {
+		t.Fatalf("want 10 flows, got %d", n)
+	}
+
+	if hits := hasImpact(t, g, topicKey, "flow:"); len(hits) != 0 {
+		t.Errorf("impact(topic) reaches the publisher's flows: %v", hits)
+	}
+	if hits := hasImpact(t, g, topicKey, "contract:endpoint:"); len(hits) != 0 {
+		t.Errorf("impact(topic) reaches the publisher's endpoints: %v", hits)
+	}
+	// Real transitive reachability is kept: billing -> controller -> flows.
+	if hits := hasImpact(t, g, svcKey, "flow:"); len(hits) != 10 {
+		t.Errorf("impact(service called by the controller) reaches %d flows, want 10: %v", len(hits), hits)
+	}
+}
+
+// When a controller drops back under the threshold (or a traced flow claims
+// endpoints) the previous pass's REQUIRES edges are retired and requires_mode
+// is removed; going back over restores both.
+func TestDeriveFlows_ModeChangeRetiresStaleRequiresAndFixesMetadata(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "modechg"
+	ctrlKey := "code:controller:" + domain + ":ctrl"
+	provKey := "code:provider:" + domain + ":prov"
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "Ctrl")
+	upsertTestNode(t, g, revID, provKey, "code", "provider", domain, "Prov")
+	upsertTestEdge(t, g, revID, ctrlKey, provKey, "INJECTS", "code", "code")
+	var eps []string
+	for i := 0; i < 9; i++ {
+		epKey := fmt.Sprintf("contract:endpoint:%s:get:/r/%d", domain, i)
+		eps = append(eps, epKey)
+		upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, fmt.Sprintf("GET /r/%d", i))
+		upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+	}
+	derive := func() {
+		t.Helper()
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The flows of the endpoints this test deletes are no longer derived over;
+	// their leftovers are not what the test is about.
+	deleted := map[string]bool{}
+	requiresTargets := func() map[string]int {
+		out := map[string]int{}
+		for _, r := range listEdgesOfType(t, g, "REQUIRES") {
+			if deleted[r.FromNodeKey] {
+				continue
+			}
+			out[r.ToNodeKey]++
+		}
+		return out
+	}
+	modes := func() (mega, plain int) {
+		for _, f := range listFlowNodes(t, g, domain) {
+			if deleted[f.NodeKey] {
+				continue
+			}
+			var meta map[string]any
+			_ = json.Unmarshal([]byte(f.Metadata), &meta)
+			if _, ok := meta["requires_mode"]; ok {
+				mega++
+			} else {
+				plain++
+			}
+		}
+		return
+	}
+	setStatus := func(i int, status string) {
+		t.Helper()
+		n, err := g.store.GetNodeByKey(eps[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Status = status
+		if _, err := g.store.UpsertNode(*n); err != nil {
+			t.Fatal(err)
+		}
+		deleted[fmt.Sprintf("flow:use_case:%s:get:/r/%d", domain, i)] = status == "deleted"
+	}
+
+	derive() // 9 endpoints > 8: mega
+	if got := requiresTargets(); got[ctrlKey] != 9 || got[provKey] != 0 {
+		t.Fatalf("mega mode: REQUIRES targets = %v", got)
+	}
+	if m, p := modes(); m != 9 || p != 0 {
+		t.Fatalf("mega mode metadata: mega=%d plain=%d", m, p)
+	}
+
+	// Two endpoints removed: 7 left. Between the thresholds the mode that was
+	// stored stays (hysteresis).
+	setStatus(8, "deleted")
+	setStatus(7, "deleted")
+	derive()
+	if got := requiresTargets(); got[ctrlKey] != 7 || got[provKey] != 0 {
+		t.Fatalf("7 endpoints after mega must stay mega: %v", got)
+	}
+
+	// One more removed: 6 left, at or below the leave threshold. Closure mode again.
+	setStatus(6, "deleted")
+	derive()
+	if got := requiresTargets(); got[ctrlKey] != 0 || got[provKey] != 6 {
+		t.Fatalf("closure mode must retire the controller REQUIRES edges: %v", got)
+	}
+	if m, _ := modes(); m != 0 {
+		t.Fatalf("requires_mode left behind on %d flows after leaving mega mode", m)
+	}
+
+	// Back over the threshold: closure edges retired, mode restored.
+	setStatus(6, "active")
+	setStatus(7, "active")
+	setStatus(8, "active")
+	derive()
+	if got := requiresTargets(); got[ctrlKey] != 9 || got[provKey] != 0 {
+		t.Fatalf("re-entering mega mode: REQUIRES targets = %v", got)
+	}
+	if m, _ := modes(); m != 9 {
+		t.Fatalf("requires_mode missing after re-entering mega mode: %d", m)
+	}
+}
+
+// The threshold counts every endpoint of the controller, traced ones included:
+// tracing three of ten flows must not move the other seven out of mega mode.
+func TestDeriveFlows_ThresholdCountsTracedFlowEndpoints(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "tracedthr"
+	ctrlKey := "code:controller:" + domain + ":ctrl"
+	provKey := "code:provider:" + domain + ":prov"
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "Ctrl")
+	upsertTestNode(t, g, revID, provKey, "code", "provider", domain, "Prov")
+	upsertTestEdge(t, g, revID, ctrlKey, provKey, "INJECTS", "code", "code")
+	for i := 0; i < 10; i++ {
+		epKey := fmt.Sprintf("contract:endpoint:%s:get:/r/%d", domain, i)
+		upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, fmt.Sprintf("GET /r/%d", i))
+		upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+		if i < 3 { // a traced flow already owns these: renamed node
+			upsertTestNode(t, g, revID, "flow:use_case:"+domain+":get:/r/"+fmt.Sprint(i), "flow", "use_case", domain, "traced checkout "+fmt.Sprint(i))
+		}
+	}
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range listFlowNodes(t, g, domain) {
+		if strings.HasPrefix(f.Name, "traced") {
+			continue
+		}
+		var meta map[string]any
+		_ = json.Unmarshal([]byte(f.Metadata), &meta)
+		if _, ok := meta["requires_mode"]; !ok {
+			t.Errorf("%s is not in mega mode though its controller exposes 10 endpoints", f.NodeKey)
+		}
+	}
+	got := map[string]int{}
+	for _, r := range listEdgesOfType(t, g, "REQUIRES") {
+		got[r.ToNodeKey]++
+	}
+	if got[ctrlKey] != 7 || got[provKey] != 0 {
+		t.Fatalf("REQUIRES targets = %v, want the 7 derived flows to require the controller only", got)
+	}
+}
+
+// IsStaticAssetEndpointPath names literal static files only. A route that
+// merely ends in a file extension is a route.
+func TestIsStaticAssetEndpointPath(t *testing.T) {
+	assets := []string{
+		"UI /mobile/android-icon-144.png",
+		"GET /assets/logo.svg?v=1",
+		"GET /static/js/app.js",
+		"GET /favicon.ico",
+		"GET /public/fonts/inter.woff2",
+		"GET /assets/app.mjs",
+		"GET /static/app.js.map",
+		"UI /bundle.cjs",
+	}
+	routes := []string{
+		"GET /invoices/:id.pdf",
+		"GET /invoices/{id}.pdf",
+		"GET /export.zip",
+		"GET /reports/2024.pdf",
+		"GET /api/users.json",
+		"GET /static/:name.png",
+		"POST /upload/avatar.png",
+		"GET /items/12",
+		"UI /pricing.html", // a page entry
+		"UI /docs/index.htm",
+		"UI /manifest.webmanifest",
+		"GET /static/manual.pdf", // documents and media are routes under a static dir too
+		"GET /assets/export.csv",
+		"GET /media/intro.mp4",
+		"GET /public/bundle.zip",
+		"GET /static/page.html",
+		"GET /sw.js", // a root-level script may be a route
+		"",
+	}
+	for _, a := range assets {
+		if !IsStaticAssetEndpointPath(a) {
+			t.Errorf("%q should be a static asset", a)
+		}
+	}
+	for _, r := range routes {
+		if IsStaticAssetEndpointPath(r) {
+			t.Errorf("%q is a route, not a static asset", r)
 		}
 	}
 }

@@ -199,6 +199,7 @@ func (s *Store) RemoveAlias(aliasID int64) error {
 func scanAliases(rows interface {
 	Next() bool
 	Scan(...any) error
+	Err() error
 }) ([]AliasRow, error) {
 	var out []AliasRow
 	for rows.Next() {
@@ -207,6 +208,9 @@ func scanAliases(rows interface {
 			return nil, fmt.Errorf("scanAliases: %w", err)
 		}
 		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("scanAliases rows: %w", err)
 	}
 	return out, nil
 }

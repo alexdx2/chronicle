@@ -1,0 +1,14 @@
+schema_version: 2
+id: rust
+language: rust
+frameworks: [axum, actix-web, tonic]
+match:
+  exts: [.rs]
+  manifests: [Cargo.toml]
+sanitize:
+  strip_handler_loopback_calls: true
+  manifest_basenames: [Cargo.toml]
+package_identity:
+  ecosystem: cargo
+  publisher_pattern: '^[a-z0-9][a-z0-9_-]+$'
+  module_root_mode: first_segment

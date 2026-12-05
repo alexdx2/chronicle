@@ -170,6 +170,10 @@ func (g *Graph) BuildReviewReport(q GraphQuerier, domainKey string, opts ReviewR
 	return report, nil
 }
 
+// Every impact query below asks for all results (TopK -1): a review report
+// states a blast radius, and the default top-50 cut would silently shrink it.
+// If a querier still truncates, ImpactResult.Truncated is carried through.
+//
 // mergeImpacts runs impact for each seed and merges results (dedup by node,
 // keep highest score). Field seeds that don't resolve (field nodes not scanned
 // yet) fall back to the owning node's impact.
@@ -179,7 +183,7 @@ func mergeImpacts(q GraphQuerier, seeds []string, fallbackKey string, depth int)
 	anySeedResolved := false
 
 	for _, seed := range seeds {
-		res, err := q.QueryImpact(seed, ImpactOptions{MaxDepth: depth})
+		res, err := q.QueryImpact(seed, ImpactOptions{MaxDepth: depth, TopK: -1})
 		if err != nil {
 			continue
 		}
@@ -195,6 +199,7 @@ func mergeImpacts(q GraphQuerier, seeds []string, fallbackKey string, depth int)
 		if res.PrecisionNote != "" {
 			merged.PrecisionNote = res.PrecisionNote
 		}
+		merged.Truncated = merged.Truncated || res.Truncated
 		for _, imp := range res.Impacts {
 			if idx, ok := seen[imp.NodeKey]; ok {
 				if imp.ImpactScore > merged.Impacts[idx].ImpactScore {
@@ -210,7 +215,7 @@ func mergeImpacts(q GraphQuerier, seeds []string, fallbackKey string, depth int)
 	}
 
 	if !anySeedResolved && fallbackKey != "" && len(seeds) > 0 && seeds[0] != fallbackKey {
-		res, err := q.QueryImpact(fallbackKey, ImpactOptions{MaxDepth: depth})
+		res, err := q.QueryImpact(fallbackKey, ImpactOptions{MaxDepth: depth, TopK: -1})
 		if err == nil {
 			merged = res
 		}
@@ -235,10 +240,11 @@ func expandTopicConsumers(q GraphQuerier, impact *ImpactResult) {
 		seen[imp.NodeKey] = true
 	}
 	for _, topic := range impact.AffectedSurface.Topics {
-		res, err := q.QueryImpact(topic.NodeKey, ImpactOptions{MaxDepth: 2})
+		res, err := q.QueryImpact(topic.NodeKey, ImpactOptions{MaxDepth: 2, TopK: -1})
 		if err != nil {
 			continue
 		}
+		impact.Truncated = impact.Truncated || res.Truncated
 		for _, imp := range res.Impacts {
 			if seen[imp.NodeKey] {
 				continue

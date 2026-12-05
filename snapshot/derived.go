@@ -2,29 +2,8 @@ package snapshot
 
 import "github.com/alexdx2/chronicle-core/store"
 
-// derivedSourceKinds is the closed set of evidence source_kinds a later,
-// deterministic pass over a checkout regenerates from scratch (complexity,
-// git churn/co-change, test-link, near-duplicate detection — see
-// CLAUDE.md's "Signal pipeline" table and the design spec's Global
-// Constraints, §4.7/§2). None of it can be missing from a fresh clone: it
-// is recomputed lazily on load (Task 4), so keeping it in the committed
-// snapshot would only be redundant bytes that can also go stale relative to
-// the checkout they were measured against.
-//
-// The names are the signal pipeline's, kept in one list: store.SignalExtractorIDs.
-var derivedSourceKinds = func() map[string]bool {
-	m := make(map[string]bool, len(store.SignalExtractorIDs))
-	for _, id := range store.SignalExtractorIDs {
-		m[id] = true
-	}
-	return m
-}()
-
-// derivedFlowExtractor is DeriveFlows' extractor id. Flow evidence isn't
-// distinguished by an unusual source_kind — it is distinguished by having
-// been produced by this one deterministic pass over the graph itself
-// (re-run on every Load, Task 4), so it is keyed by extractor_id here
-// rather than added to derivedSourceKinds.
+// derivedFlowExtractor identifies the deterministic pass that rebuilds
+// flow evidence from the graph on load.
 const derivedFlowExtractor = "chronicle:derive_flows"
 
 // derivedEdgeTypes is the closed set of edge types that only ever exist as
@@ -40,13 +19,11 @@ var derivedEdgeTypes = map[string]bool{
 	"SIMILAR_TO":   true,
 }
 
-// IsDerivedEvidence reports whether one evidence row is derived — computed
-// from a checkout and the graph rather than extracted from source — and so
-// must be left out of the committed snapshot. Either closed criterion is
-// sufficient on its own: a signal-pipeline source_kind, or DeriveFlows'
-// extractor_id.
+// IsDerivedEvidence reports whether one evidence row came from a signal pass
+// or the flow derivation pass. Older signal rows can use the signal's name as
+// their source kind. Current writers identify the signal by extractor ID.
 func IsDerivedEvidence(sourceKind, extractorID string) bool {
-	return derivedSourceKinds[sourceKind] || extractorID == derivedFlowExtractor
+	return store.IsSignalExtractor(sourceKind) || store.IsSignalExtractor(extractorID) || extractorID == derivedFlowExtractor
 }
 
 // IsDerivedEdgeType reports whether edgeType is one of the analytical edge

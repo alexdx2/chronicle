@@ -3,11 +3,13 @@ package review
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/validate"
 )
 
 // openTomAndJerryFixture opens a throwaway COPY of the real, committed
@@ -252,4 +254,136 @@ func TestCoreImpactQuerier_Collapse(t *testing.T) {
 			t.Error("Collapse(unknown key) = nil error, want an error")
 		}
 	})
+
+	t.Run("async topic flow collapses to owning consumer service", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "async-flow.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		reg, err := registry.LoadDefaults()
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := graph.New(st, reg)
+		rev, _ := st.CreateRevision("billing", "", "sha1", "manual", "full", "{}")
+		for _, n := range []validate.NodeInput{
+			{NodeKey: "service:service:billing:billing-api", Layer: "service", NodeType: "service", DomainKey: "billing", Name: "billing-api"},
+			{NodeKey: "code:provider:billing:consumer", Layer: "code", NodeType: "provider", DomainKey: "billing", Name: "OrderConsumer"},
+			{NodeKey: "contract:topic:billing:order.created", Layer: "contract", NodeType: "topic", DomainKey: "billing", Name: "order.created"},
+			{NodeKey: "flow:use_case:billing:topic:order.created", Layer: "flow", NodeType: "use_case", DomainKey: "billing", Name: "Handle Order Created"},
+		} {
+			if _, err := g.UpsertNode(n, rev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, e := range []validate.EdgeInput{
+			{FromNodeKey: "service:service:billing:billing-api", ToNodeKey: "code:provider:billing:consumer", EdgeType: "CONTAINS", DerivationKind: "hard", FromLayer: "service", ToLayer: "code"},
+			{FromNodeKey: "code:provider:billing:consumer", ToNodeKey: "contract:topic:billing:order.created", EdgeType: "CONSUMES_TOPIC", DerivationKind: "hard", FromLayer: "code", ToLayer: "contract"},
+			{FromNodeKey: "contract:topic:billing:order.created", ToNodeKey: "flow:use_case:billing:topic:order.created", EdgeType: "TRIGGERS_FLOW", DerivationKind: "hard", FromLayer: "contract", ToLayer: "flow"},
+		} {
+			if _, err := g.UpsertEdge(e, rev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cq := CoreImpactQuerier{Graph: g}
+		ref, err := cq.Collapse(graph.CanonicalNodeKey("flow:use_case:billing:topic:order.created"))
+		if err != nil {
+			t.Fatalf("Collapse async flow: %v", err)
+		}
+		if ref.Kind != kindService || ref.Key != "service:service:billing:billing-api" {
+			t.Fatalf("got %+v, want billing-api service", ref)
+		}
+	})
+}
+
+// A flow triggered by a topic that two services consume belongs to both: the
+// batch path (QueryImpact) reports both, and the single path agrees (Collapse
+// is the first of CollapseAll, which is the same list).
+func TestCoreImpactQuerier_TopicFlowKeepsAllConsumers(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "two-consumers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	reg, err := registry.LoadDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New(st, reg)
+	rev, _ := st.CreateRevision("billing", "", "sha1", "manual", "full", "{}")
+	const (
+		svcA  = "service:service:billing:billing-api"
+		svcB  = "service:service:billing:ledger-api"
+		conA  = "code:provider:billing:consumera"
+		conB  = "code:provider:billing:consumerb"
+		topic = "contract:topic:billing:order.created"
+		flow  = "flow:use_case:billing:topic:order.created"
+		dep   = "code:provider:billing:shared"
+	)
+	for _, n := range []validate.NodeInput{
+		{NodeKey: svcA, Layer: "service", NodeType: "service", DomainKey: "billing", Name: "billing-api"},
+		{NodeKey: svcB, Layer: "service", NodeType: "service", DomainKey: "billing", Name: "ledger-api"},
+		{NodeKey: conA, Layer: "code", NodeType: "provider", DomainKey: "billing", Name: "ConsumerA"},
+		{NodeKey: conB, Layer: "code", NodeType: "provider", DomainKey: "billing", Name: "ConsumerB"},
+		{NodeKey: topic, Layer: "contract", NodeType: "topic", DomainKey: "billing", Name: "order.created"},
+		{NodeKey: flow, Layer: "flow", NodeType: "use_case", DomainKey: "billing", Name: "Handle Order Created"},
+		{NodeKey: dep, Layer: "code", NodeType: "provider", DomainKey: "billing", Name: "Shared"},
+	} {
+		if _, err := g.UpsertNode(n, rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range []validate.EdgeInput{
+		{FromNodeKey: svcA, ToNodeKey: conA, EdgeType: "CONTAINS", DerivationKind: "hard", FromLayer: "service", ToLayer: "code"},
+		{FromNodeKey: svcB, ToNodeKey: conB, EdgeType: "CONTAINS", DerivationKind: "hard", FromLayer: "service", ToLayer: "code"},
+		{FromNodeKey: conB, ToNodeKey: topic, EdgeType: "CONSUMES_TOPIC", DerivationKind: "hard", FromLayer: "code", ToLayer: "contract"},
+		{FromNodeKey: conA, ToNodeKey: topic, EdgeType: "CONSUMES_TOPIC", DerivationKind: "hard", FromLayer: "code", ToLayer: "contract"},
+		{FromNodeKey: topic, ToNodeKey: flow, EdgeType: "TRIGGERS_FLOW", DerivationKind: "hard", FromLayer: "contract", ToLayer: "flow"},
+		{FromNodeKey: flow, ToNodeKey: dep, EdgeType: "REQUIRES", DerivationKind: "hard", FromLayer: "flow", ToLayer: "code"},
+	} {
+		if _, err := g.UpsertEdge(e, rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cq := CoreImpactQuerier{Graph: g}
+	flowKey := graph.CanonicalNodeKey(flow)
+	want := []string{svcA, svcB}
+
+	batch, err := cq.QueryImpact(graph.CanonicalNodeKey(dep), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBatch []string
+	for _, im := range batch {
+		if im.System.Kind == kindService {
+			gotBatch = append(gotBatch, im.System.Key)
+		}
+	}
+	if !reflect.DeepEqual(gotBatch, want) {
+		t.Fatalf("batch path systems = %v, want both consumers %v", gotBatch, want)
+	}
+
+	all, err := cq.CollapseAll(flowKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotAll []string
+	for _, r := range all {
+		gotAll = append(gotAll, r.Key)
+	}
+	if !reflect.DeepEqual(gotAll, want) {
+		t.Fatalf("CollapseAll = %v, want %v", gotAll, want)
+	}
+	one, err := cq.Collapse(flowKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Key != want[0] {
+		t.Fatalf("Collapse = %s, want the first consumer %s", one.Key, want[0])
+	}
+	subs, err := cq.TopicSubscribers(graph.CanonicalNodeKey(topic))
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("TopicSubscribers = %+v, %v", subs, err)
+	}
 }

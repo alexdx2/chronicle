@@ -184,9 +184,15 @@ type OutboxCommitResult struct {
 	// ModelEmpty lists the files whose answer held no fact and to which the
 	// deterministic merge added at least one.
 	ModelEmpty []string `json:"model_empty,omitempty"`
+	// EmptyRereads lists the files whose fresh answer was empty where the stored
+	// reading of the same revision and blob held facts: that reading was kept
+	// (and its row's metadata.empty_rereads incremented), not overwritten.
+	EmptyRereads []string `json:"empty_rereads,omitempty"`
 	// ModelFacts is, per file, how many of the model's facts survived the
 	// cleaner (counted before the parser's facts are merged in).
 	ModelFacts map[string]int `json:"model_facts,omitempty"`
+	// ModelFactKinds is, per file, how many of those facts there are of each kind.
+	ModelFactKinds map[string]map[string]int `json:"model_fact_kinds,omitempty"`
 	// DroppedByFile is, per file, how many of the model's facts the cleaner
 	// removed (the sum is DroppedFacts).
 	DroppedByFile map[string]int `json:"dropped_by_file,omitempty"`
@@ -203,6 +209,16 @@ type OutboxCommitResult struct {
 // request context, no paths globals) so the MCP handler and a headless CLI
 // share one commit path.
 func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID int64, removeAfter bool) (*OutboxCommitResult, error) {
+	return commitScanOutbox(g, chronicleDir, domain, revisionID, removeAfter, false)
+}
+
+// CommitFreshScanOutbox replaces prior readings when a headless run explicitly
+// rereads a file. The default agent outbox retains first-writer deduplication.
+func CommitFreshScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID int64, removeAfter bool) (*OutboxCommitResult, error) {
+	return commitScanOutbox(g, chronicleDir, domain, revisionID, removeAfter, true)
+}
+
+func commitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID int64, removeAfter, fresh bool) (*OutboxCommitResult, error) {
 	outboxDir := filepath.Join(chronicleDir, "scan-outbox", fmt.Sprintf("%d", revisionID))
 	entries, err := os.ReadDir(outboxDir)
 	if err != nil {
@@ -221,7 +237,9 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	deduped := 0
 	droppedFacts := 0
 	var modelEmpty []string
+	var emptyRereads []string
 	modelFactCounts := map[string]int{}
+	modelFactKinds := map[string]map[string]int{}
 	droppedByFile := map[string]int{}
 	stated := map[string]bool{}   // a non-flow row was written for the file
 	answered := map[string]bool{} // an answer for the file reached the store
@@ -288,6 +306,9 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		// runs for those too, and a file that then holds facts is "extracted".
 		if overCap == nil {
 			modelFactCounts[ext.FilePath] = countFactsJSON(factsJSON)
+			if kinds := countFactKinds(factsJSON); len(kinds) > 0 {
+				modelFactKinds[ext.FilePath] = kinds
+			}
 		}
 		if mergesASTFacts[ext.Status] && !isFlow {
 			modelFacts := countFactsJSON(factsJSON)
@@ -322,7 +343,20 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 			// never reused by another revision).
 			blob, _ = gitutil.FileBlobSHA(graph.ProjectRoot(), ext.FilePath)
 		}
-		extID, written, err := g.Store().SaveExtractionAt(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
+		var extID int64
+		var written bool
+		if fresh {
+			var keptPrior bool
+			extID, written, keptPrior, err = g.Store().ReplaceExtractionAtReport(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
+			if keptPrior {
+				// An empty re-read of unchanged content: the reading that held
+				// facts stays; the discrepancy is on its row and in the result.
+				emptyRereads = append(emptyRereads, ext.FilePath)
+				fmt.Fprintf(os.Stderr, "[chronicle] empty re-read of %s (revision %d): kept the earlier reading that held facts\n", ext.FilePath, revisionID)
+			}
+		} else {
+			extID, written, err = g.Store().SaveExtractionAt(revisionID, dom, ext.FilePath, blob, ext.Status, ext.FromType, factsJSON, errMsg, role, ext.VoteGroup, ext.VoteIndex)
+		}
 		if err != nil {
 			errors++
 			if len(errMsgs) < 3 {
@@ -382,17 +416,19 @@ func CommitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 	}
 	sort.Strings(unstated)
 	return &OutboxCommitResult{
-		UnstatedFiles: unstated,
-		Imported:      imported,
-		RowsWritten:   rowsWritten,
-		Deduped:       deduped,
-		Errors:        errors,
-		Dir:           outboxDir,
-		ErrorMsgs:     errMsgs,
-		DroppedFacts:  droppedFacts,
-		DroppedByFile: droppedByFile,
-		ModelEmpty:    modelEmpty,
-		ModelFacts:    modelFactCounts,
+		UnstatedFiles:  unstated,
+		Imported:       imported,
+		RowsWritten:    rowsWritten,
+		Deduped:        deduped,
+		Errors:         errors,
+		Dir:            outboxDir,
+		ErrorMsgs:      errMsgs,
+		DroppedFacts:   droppedFacts,
+		DroppedByFile:  droppedByFile,
+		ModelEmpty:     modelEmpty,
+		EmptyRereads:   emptyRereads,
+		ModelFacts:     modelFactCounts,
+		ModelFactKinds: modelFactKinds,
 	}, nil
 }
 
@@ -445,6 +481,24 @@ func hasNonImportFact(factsJSON string) bool {
 }
 
 // countFactsJSON is the number of elements of a JSON array of facts.
+// countFactKinds counts the facts of an answer by their "kind" (the model's
+// facts only: it is called before the parser's facts are merged in).
+func countFactKinds(factsJSON string) map[string]int {
+	var fs []struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal([]byte(factsJSON), &fs) != nil {
+		return nil
+	}
+	out := map[string]int{}
+	for _, f := range fs {
+		if f.Kind != "" {
+			out[f.Kind]++
+		}
+	}
+	return out
+}
+
 func countFactsJSON(factsJSON string) int {
 	var fs []json.RawMessage
 	if json.Unmarshal([]byte(factsJSON), &fs) != nil {

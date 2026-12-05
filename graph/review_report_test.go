@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -128,5 +129,27 @@ func TestBuildReviewReport(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Errorf("markdown missing %q", want)
 		}
+	}
+}
+
+// The report's blast radius is not cut at the default top 50.
+func TestMergeImpacts_NotTruncatedAtDefaultTopK(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	d := "wide"
+	seed := "code:provider:" + d + ":core"
+	upsertTestNode(t, g, revID, seed, "code", "provider", d, "Core")
+	const n = 60
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("code:provider:%s:user%03d", d, i)
+		upsertTestNode(t, g, revID, k, "code", "provider", d, fmt.Sprintf("User%03d", i))
+		upsertTestEdge(t, g, revID, k, seed, "INJECTS", "code", "code")
+	}
+	// Precondition: the default form really does truncate here.
+	if def, err := g.QueryImpact(seed, ImpactOptions{MaxDepth: 4}); err != nil || !def.Truncated || len(def.Impacts) != 50 {
+		t.Fatalf("premise: default query should truncate to 50, got %+v err %v", def, err)
+	}
+	res := mergeImpacts(g, []string{seed}, "", 4)
+	if res == nil || len(res.Impacts) != n || res.TotalImpacted != n || res.Truncated {
+		t.Fatalf("report impact = %+v, want all %d dependents untruncated", res, n)
 	}
 }

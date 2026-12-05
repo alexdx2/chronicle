@@ -118,6 +118,7 @@ __STAGES__`,
 3. Report the blast radius — impacted services, endpoints (from affected_surface), models
 4. Trust results with impact_score >= 80. For scores < 50, verify by reading source.
 5. If the result is empty or surprisingly small, search source code — graph may be incomplete.
+   chronicle_check_answerable lists what makes the graph incomplete right now (stale, failed or unread files, unfinished scan, unresolved extractions).
 6. Only verify against code when the answer matters for a real decision (refactor, deletion, etc.)
 7. If you verified something by reading code, persist the finding:
    - Confirmed: chronicle_evidence_add(target_kind="edge", edge_key, source_kind="file", file_path, line_start, line_end, confidence=0.95, polarity="positive")

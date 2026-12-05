@@ -3,20 +3,23 @@ package scan
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/graph/viewmodel"
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
@@ -39,6 +42,10 @@ type Base struct {
 
 // BuildInput describes one snapshot build (see BuildSnapshot).
 type BuildInput struct {
+	planOnly bool
+	// OnStage reports work before inventory, dependencies, profiling, packs
+	// and when dispatching files into extraction layers.
+	OnStage       func(string)
 	Repo          string // repository name (for metrics and the default ProjectPath)
 	CodeRepo      string // any git directory (bare included) holding Sha and the history down to Base.CodeSha
 	Sha           string // 40/64 hex
@@ -70,6 +77,8 @@ type BuildInput struct {
 	StateDir string
 	// OnPlan is called once per domain, before the first request to the model.
 	OnPlan func(Plan)
+	// OnFacts: see FullOptions.OnFacts.
+	OnFacts func(path string, groups map[string]int)
 	// RetryPaths are files that failed in a partial Base. An incremental build
 	// sends them to the model although they did not change since the base (when
 	// still present, regular and in scope). Ignored by a full scan, which sends
@@ -79,6 +88,12 @@ type BuildInput struct {
 	// takes the deterministic seed on a full scan and inherits the base's
 	// profile on an incremental one.
 	Profile ProfileOptions
+}
+
+func (in BuildInput) stage(name string) {
+	if in.OnStage != nil {
+		in.OnStage(name)
+	}
 }
 
 // BuildResult is what BuildSnapshot produced. On error it is the partial
@@ -107,15 +122,28 @@ type BuildResult struct {
 	QualityWarnings []string      `json:"quality_warnings"`
 }
 
-// buildMu serialises builds: paths is process-global state (project root), so
-// two builds in one process would read each other's working copy.
-var buildMu sync.Mutex
+// buildMu serializes builds because paths holds the process-global project root.
+var buildMu = make(chan struct{}, 1)
+
+// PlanSnapshot runs the build's file selection against a fixed profile and an
+// optional base. Temporary build state is discarded after planning.
+func PlanSnapshot(ctx context.Context, in BuildInput) ([]Plan, error) {
+	if in.Profile.Fixed == nil {
+		return nil, errors.New("scan: planning a snapshot needs a fixed profile")
+	}
+	in.planOnly, in.StateDir = true, ""
+	in.Profile.OnPrepared, in.Profile.OnProfile, in.Profile.OnFixedPacks = nil, nil, nil
+	var plans []Plan
+	in.OnPlan = func(p Plan) { plans = append(plans, p) }
+	_, err := BuildSnapshot(ctx, in)
+	return plans, err
+}
 
 // BuildSnapshot builds the snapshot of code sha in.Sha. With a Base it restores
 // the base graph, brings it to Sha deterministically (verification and
-// structure) and sends to the model only the files that changed between the
-// two commits (not their neighbours, not a capped number: spec 5.2). Without a
-// Base, or when the base commit is not in the repository, it is a full scan.
+// structure) and sends files with missing or stale coverage, including edited
+// files, changed pack selections and explicit retries. Without a usable base
+// it is a full scan.
 //
 // The build works in a temporary git worktree of in.CodeRepo, removed on every
 // exit path, and never writes to the code repository or to in.Base.
@@ -129,13 +157,17 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	if in.Base != nil && !snapshot.ValidCodeSha(in.Base.CodeSha) {
 		return nil, fmt.Errorf("scan: base code sha: %w", snapshot.ErrBadSha)
 	}
-	if in.Backend == nil || in.CodeRepo == "" {
+	if (in.Backend == nil && !in.planOnly) || in.CodeRepo == "" {
 		return nil, errors.New("scan: BuildSnapshot needs a backend and a code repository")
 	}
-	buildMu.Lock()
-	defer buildMu.Unlock()
-
 	res := &BuildResult{CodeSha: in.Sha, Failed: []FailedFile{}, Skipped: []FailedFile{}, Limitations: []string{}, QualityWarnings: []string{}, Metrics: []FileMetric{}, Profile: &ProfileFile{}}
+	select {
+	case buildMu <- struct{}{}:
+		defer func() { <-buildMu }()
+	case <-ctx.Done():
+		return res, ctx.Err()
+	}
+
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
@@ -198,7 +230,14 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 		baseSha = base.CodeSha
 	}
 	var restored bool
-	if in.StateDir != "" {
+	if in.StateDir != "" && in.Profile.Fixed != nil {
+		raw, err := json.Marshal(in.Profile.Fixed)
+		if err != nil {
+			return res, err
+		}
+		in.StateDir += "-profile-" + fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	if in.StateDir != "" && (in.Profile.OnPrepared == nil || in.Profile.Fixed != nil) {
 		had := stateHasContent(in.StateDir)
 		var rerr error
 		restored, rerr = restoreState(in.StateDir, wt, in.Sha, baseSha)
@@ -222,6 +261,19 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	manifestGenerated, err := prepareConfigFiles(depDir, manPath, typesPath, base, projectPath, wt, stage.writeManifest)
 	if err != nil {
 		return res, err
+	}
+	if in.Profile.OnPrepared != nil {
+		pf := stage.file
+		stage.effectiveProfile(manPath, &pf)
+		pf.Limitations = append(append([]string(nil), pf.Limitations...), stage.limitations...)
+		observed, err := stage.observation(manPath)
+		if err != nil {
+			return res, err
+		}
+		observed.PackFiles, observed.CoreOnlyFiles = stage.packCounts(wt, manPath, pf.Packs)
+		if err := in.Profile.OnPrepared(ctx, pf, observed); err != nil {
+			return res, err
+		}
 	}
 	if restored {
 		if _, serr := os.Stat(filepath.Join(in.StateDir, stateManifest)); serr == nil {
@@ -328,9 +380,10 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 
 	// 4/5. Scan.
 	opts := FullOptions{
+		planOnly: in.planOnly,
 		RepoRoot: wt, ProjectPath: projectPath, Backend: in.Backend, Concurrency: in.Concurrency,
-		ContextWindow: in.ContextWindow, FileTimeout: in.FileTimeout, OnFiles: onFiles, OnFileDone: in.OnFileDone, OnPlan: in.OnPlan,
-		Catalog: stage.catalog, Deps: &stage.deps, Profile: &stage.file.Profile, Inventory: stage.inv, ScopeSource: stage.file.ScopeSource,
+		ContextWindow: in.ContextWindow, FileTimeout: in.FileTimeout, OnFiles: onFiles, OnFileDone: in.OnFileDone, OnPlan: in.OnPlan, OnFacts: in.OnFacts,
+		Catalog: stage.catalog, Deps: &stage.deps, Profile: &stage.file.Profile, Inventory: stage.inv, ScopeSource: stage.file.ScopeSource, packIDs: stage.fixedPackIDs, OnStage: in.OnStage,
 	}
 	var (
 		rep    *FullReport
@@ -341,6 +394,9 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	} else {
 		res.Incremental, res.BaseSha = true, base.CodeSha
 		rep, runErr = incrementalScan(ctx, g, opts, base.CodeSha, manPath, base.Files.Domain, in.RetryPaths)
+	}
+	if in.planOnly {
+		return res, runErr
 	}
 	if rep != nil {
 		res.Failed = append(res.Failed, rep.Failed...)
@@ -371,6 +427,9 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	if err != nil {
 		return res, fmt.Errorf("scan: export graph: %w", err)
 	}
+	if rep != nil && len(rep.droppedScope) > 0 {
+		omitDroppedScope(snapOut, rep.droppedScope)
+	}
 	var buf bytes.Buffer
 	if err := snapshot.Encode(&buf, snapOut); err != nil {
 		return res, fmt.Errorf("scan: encode graph: %w", err)
@@ -382,8 +441,20 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	if res.Files.Types, _, err = regularFile(typesPath); err != nil {
 		return res, err
 	}
+	if q, err := viewmodel.RepositoryFactQuality(g.Store()); err == nil {
+		stage.file.FactQuality = &q
+	}
+	if m, err := manifest.Load(res.Files.Domain); err == nil {
+		recordSnapshotModelCoverage(&stage.file, snapOut, m, wt, res.Failed)
+		if stage.file.ModelCoverage != nil && stage.file.ModelCoverage.Sent == 0 && res.ModelCoverage.Sent > 0 {
+			stage.file.CoverageScope = "run"
+			stage.file.ModelCoverage = &res.ModelCoverage
+			stage.file.ModelCoverageUnknown = 0
+		}
+	}
+	stage.file.EvidenceCoverage = RepositoryEvidenceCoverage(g.Store(), snapOut.Header.Domains)
 	var checkLims []string
-	if res.Files.Profile, checkLims, err = stage.finish(manPath, checks); err != nil {
+	if res.Files.Profile, checkLims, err = stage.finish(wt, manPath, checks); err != nil {
 		return res, fmt.Errorf("scan: profile file: %w", err)
 	}
 	res.Limitations = append(res.Limitations, checkLims...)
@@ -391,6 +462,105 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 		return res, fmt.Errorf("scan: snapshot id: %w", err)
 	}
 	return res, nil
+}
+
+// omitDroppedScope removes withdrawn facts from the new snapshot; the
+// preceding snapshot still carries their history. Live facts backed elsewhere
+// keep their nodes and edges.
+func omitDroppedScope(s *snapshot.Snapshot, dropped map[string]bool) {
+	hasDroppedEvidence := func(rows []snapshot.Evidence) bool {
+		return slices.ContainsFunc(rows, func(e snapshot.Evidence) bool { return dropped[e.File] })
+	}
+	removed := map[string]bool{}
+	s.Nodes = slices.DeleteFunc(s.Nodes, func(n snapshot.Node) bool {
+		if (n.Status == "stale" || n.Status == "deleted") && (dropped[n.File] || hasDroppedEvidence(n.Evidence)) {
+			removed[n.ID] = true
+			return true
+		}
+		return false
+	})
+	s.Edges = slices.DeleteFunc(s.Edges, func(e snapshot.Edge) bool {
+		return removed[e.From] || removed[e.To] || !e.Active && hasDroppedEvidence(e.Evidence)
+	})
+	s.Coverage = slices.DeleteFunc(s.Coverage, func(c snapshot.Coverage) bool { return dropped[c.Path] })
+}
+
+// recordSnapshotModelCoverage folds the current blob's file outcomes from
+// the signed graph. It includes earlier readings that survived an incremental
+// build and marks old, skipped, or missing observations separately.
+func recordSnapshotModelCoverage(pf *ProfileFile, snap *snapshot.Snapshot, m *manifest.Manifest, root string, failed []FailedFile) {
+	files, err := trackedIndex(root)
+	if err != nil {
+		return
+	}
+	paths := make([]string, 0, len(files))
+	for p, entry := range files {
+		if entry.mode == "100644" || entry.mode == "100755" {
+			paths = append(paths, p)
+		}
+	}
+	coverage := make(map[string]string, len(snap.Coverage))
+	for _, c := range snap.Coverage {
+		for _, ex := range c.Extractors {
+			if ex.ID == snapshot.ModelExtractorID && ex.Blob != "" && ex.Blob == files[c.Path].blob {
+				coverage[c.Path] = ex.Status
+			}
+		}
+	}
+	reasons := make(map[string]FailedFile, len(failed))
+	for _, f := range failed {
+		reasons[f.Path] = f
+	}
+	sort.Strings(paths)
+	pf.CoverageScope = "snapshot"
+	pf.ModelCoverage = &ModelCoverage{}
+	pf.ModelCoverageUnknown = 0
+	pf.FailedFiles = nil
+	for _, p := range scopedFiles(m, paths) {
+		c := pf.ModelCoverage
+		if f, failed := reasons[p]; failed {
+			c.Failed++
+			c.Sent++
+			if len(pf.FailedFiles) < 50 {
+				pf.FailedFiles = append(pf.FailedFiles, f)
+			}
+			continue
+		}
+		switch coverage[p] {
+		case store.ModelCoverageFacts:
+			c.WithFacts++
+		case store.ModelCoverageEmpty:
+			c.Empty++
+		case store.ModelCoverageEmptyWithCandidates:
+			c.Empty++
+			c.EmptyWithCandidates++
+
+		default:
+			pf.ModelCoverageUnknown++
+			continue
+		}
+		c.Sent++
+	}
+}
+
+// RepositoryEvidenceCoverage summarizes scan evidence for the supplied graph domains.
+func RepositoryEvidenceCoverage(st *store.Store, domains []string) *store.CoverageReport {
+	if len(domains) == 0 {
+		return nil
+	}
+	samples := 0
+	out := &store.CoverageReport{Samples: &samples}
+	for _, domain := range domains {
+		c, err := st.EvidenceCoverageReport(domain)
+		if err != nil {
+			return nil
+		}
+		out.NodesWithoutEvidence += c.NodesWithoutEvidence
+		out.EdgesWithoutEvidence += c.EdgesWithoutEvidence
+		out.IncompleteEvidence += c.IncompleteEvidence
+		samples += *c.Samples
+	}
+	return out
 }
 
 // regularFile reads path when it is a regular file. A symlink or anything else
@@ -511,17 +681,19 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	defer func() { r.rep.Domains = append(r.rep.Domains, dr) }()
 	r.noteDomain(d.Key)
 
-	if _, _, _, err := r.env.VerifyPhase(r.g, d.Key, baseSha, r.head, false); err != nil {
-		return fmt.Errorf("scan: verify domain %s: %w", d.Key, err)
-	}
-	sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, false)
-	dr.Structural = sr
-	switch {
-	case serr != nil:
-		r.structuralOK = false
-		r.addExtra("structural pass failed: " + serr.Error())
-	case sr != nil && !sr.Complete:
-		r.structuralOK = false
+	if !r.o.planOnly {
+		if _, _, _, err := r.env.VerifyPhase(r.g, d.Key, baseSha, r.head, false); err != nil {
+			return fmt.Errorf("scan: verify domain %s: %w", d.Key, err)
+		}
+		sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, false)
+		dr.Structural = sr
+		switch {
+		case serr != nil:
+			r.structuralOK = false
+			r.addExtra("structural pass failed: " + serr.Error())
+		case sr != nil && !sr.Complete:
+			r.structuralOK = false
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -596,8 +768,10 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 			candidates = append(candidates, p)
 		}
 	}
-	if err := r.invalidateDropped(d, multi); err != nil {
-		return err
+	if !r.o.planOnly {
+		if err := r.invalidateDropped(d, multi); err != nil {
+			return err
+		}
 	}
 	st := r.g.Store()
 	guide, err := r.guide()
@@ -649,11 +823,14 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 		sort.Strings(todo)
 	}
 	dr.InScope, dr.AlreadyCovered, dr.Sent = len(candidates), len(done), len(todo)
+	if r.o.OnPlan != nil {
+		r.o.OnPlan(Plan{Domain: d.Key, InScope: len(candidates), AlreadyCovered: len(done), ToSend: len(todo), Layers: layerCounts(todo)})
+	}
+	if r.o.planOnly {
+		return nil
+	}
 	if err := reopenObligations(st, d.Key, r.head, done); err != nil {
 		return err
-	}
-	if r.o.OnPlan != nil {
-		r.o.OnPlan(Plan{Domain: d.Key, InScope: len(candidates), AlreadyCovered: len(done), ToSend: len(todo)})
 	}
 	if len(todo) > 0 || len(r.pendingReadings(d)) > 0 {
 		r.extracted = nil
@@ -739,6 +916,12 @@ func (r *fullRun) invalidateDropped(d manifest.DomainEntry, multi bool) error {
 		return nil
 	}
 	sort.Strings(dropped)
+	if r.rep.droppedScope == nil {
+		r.rep.droppedScope = map[string]bool{}
+	}
+	for _, p := range dropped {
+		r.rep.droppedScope[p] = true
+	}
 	// Stale-mark directly: InvalidateChanged would also re-verify each path
 	// against the process cwd and could mark an unchanged file valid again.
 	// No verify step, no obligations; trust is recomputed for the owners.
@@ -765,27 +948,43 @@ func (r *fullRun) invalidateDropped(d manifest.DomainEntry, multi bool) error {
 			return fmt.Errorf("scan: node trust %d: %w", id, err)
 		}
 	}
-	return nil
+	return r.retireVanished(d, dropped)
 }
 
 // trackedModes maps every path tracked at HEAD of root to its git file mode
 // (100644/100755 regular, 120000 symlink, 160000 submodule).
 func trackedModes(root string) (map[string]string, error) {
+	files, err := trackedIndex(root)
+	if err != nil {
+		return nil, err
+	}
+	modes := make(map[string]string, len(files))
+	for p, entry := range files {
+		modes[p] = entry.mode
+	}
+	return modes, nil
+}
+
+type trackedEntry struct{ mode, blob string }
+
+func trackedIndex(root string) (map[string]trackedEntry, error) {
 	out, err := gitutil.RunRaw(root, "-c", "core.quotePath=false", "ls-files", "-s", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("scan: list tracked files: %w", err)
 	}
-	modes := map[string]string{}
+	files := map[string]trackedEntry{}
 	for _, rec := range strings.Split(out, "\x00") {
 		meta, p, ok := strings.Cut(rec, "\t")
 		if !ok {
 			continue
 		}
-		if mode, _, _ := strings.Cut(meta, " "); mode != "" {
-			modes[p] = mode
+		mode, rest, _ := strings.Cut(meta, " ")
+		blob, stage, _ := strings.Cut(rest, " ")
+		if mode != "" && stage == "0" {
+			files[p] = trackedEntry{mode, blob}
 		}
 	}
-	return modes, nil
+	return files, nil
 }
 
 // StoreBuildOptions steer BuildWithStore.

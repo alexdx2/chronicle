@@ -88,6 +88,7 @@ type FlowContext struct {
 
 // ReachableNode is a node reachable from the trigger via INJECTS/CALLS edges.
 type ReachableNode struct {
+	NodeKey  string   `json:"node_key,omitempty"`
 	Name     string   `json:"name"`
 	NodeType string   `json:"type"`
 	File     string   `json:"file,omitempty"`
@@ -793,6 +794,7 @@ func (g *Graph) buildFlowContext(domainKey, triggerFilePath string) *FlowContext
 
 		n := nodeMap[item.key]
 		ctx.Reachable = append(ctx.Reachable, ReachableNode{
+			NodeKey:  n.NodeKey,
 			Name:     n.Name,
 			NodeType: n.NodeType,
 			File:     n.FilePath,

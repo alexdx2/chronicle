@@ -177,11 +177,21 @@ type ResolveExtractionsResult struct {
 	// count in Reason, so nothing is only a number.
 	UnresolvedCount int `json:"unresolved_count,omitempty"`
 
+	// UnresolvedRequires counts the names traced flows listed under requires
+	// that matched no node of the domain (or matched several). Each is also in
+	// Unresolved with kind "flow_requires".
+	UnresolvedRequires int `json:"unresolved_requires,omitempty"`
+
 	// EvidenceIDsByFile lists the node AND edge evidence rows this resolve
 	// created (or re-observed), keyed by the file path of the extraction
 	// being resolved when the row was written. The caller supersedes the
 	// evidence it is NOT handed back for those files. Nil in legacy mode.
 	EvidenceIDsByFile map[string][]int64 `json:"evidence_ids_by_file,omitempty"`
+}
+
+func (r *ResolveExtractionsResult) addUnresolvedRequires(refs []UnresolvedRef) {
+	r.UnresolvedRequires += len(refs)
+	r.Unresolved = append(r.Unresolved, refs...)
 }
 
 // UnresolvedRef is a reference that couldn't be automatically resolved.
@@ -719,6 +729,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			result.NodesCreated += created.nodes
 			result.EdgesCreated += created.edges
 			result.EvidenceCreated += created.evidence
+			result.addUnresolvedRequires(created.unresolvedRequires)
 			if unresolved != nil {
 				if fact.Kind == "parent" {
 					// Parent node may simply not exist yet (created by a file
@@ -746,6 +757,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		result.NodesCreated += created.nodes
 		result.EdgesCreated += created.edges
 		result.EvidenceCreated += created.evidence
+		result.addUnresolvedRequires(created.unresolvedRequires)
 		if unresolved != nil {
 			result.Unresolved = append(result.Unresolved, *unresolved)
 		}
@@ -771,6 +783,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			result.NodesCreated += created.nodes
 			result.EdgesCreated += created.edges
 			result.EvidenceCreated += created.evidence
+			result.addUnresolvedRequires(created.unresolvedRequires)
 			if unresolved != nil {
 				result.Unresolved = append(result.Unresolved, *unresolved)
 			}
@@ -896,6 +909,9 @@ type createdCounts struct {
 	nodes    int
 	edges    int
 	evidence int
+	// unresolvedRequires: names a traced flow's requires list gave that match
+	// no node of the domain. No node is minted for them; they are reported.
+	unresolvedRequires []UnresolvedRef
 }
 
 type fileFacts struct {
@@ -2585,40 +2601,37 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.FlowName == "" {
 			return counts, nil, nil
 		}
-		// Key from trigger, UNIFIED with DeriveFlows' endpoint-suffix format:
-		// "POST /tom/arm" → flow:use_case:<dom>:post:/tom/arm — the same key the
-		// derived flow for that endpoint uses. A traced flow therefore lands on
-		// (and claims) the derived node instead of creating a duplicate.
-		triggerForKey := fact.Trigger
-		if triggerForKey == "" {
-			triggerForKey = fact.FlowName
-		}
-		triggerMethod, triggerPath := "GET", triggerForKey
-		if parts := strings.SplitN(triggerForKey, " ", 2); len(parts) == 2 {
-			triggerMethod = parts[0]
-			triggerPath = parts[1]
-		}
-		triggerKey, triggerName := normalizeEndpointKey(domainKey, triggerMethod, triggerPath)
-		flowKey := canonicalNodeKey("flow:use_case:" + domainKey + ":" + strings.TrimPrefix(triggerKey, "contract:endpoint:"+domainKey+":"))
+		triggerKind, triggerKey, triggerName, triggerSubstr, flowKey := g.classifyFlowTrigger(domainKey, revisionID, fact.Trigger, fact.FlowName)
+		metaJSON := mergeFlowMetadata("", fact, triggerKind)
 		if existing, gerr := g.store.GetNodeByKey(flowKey); gerr == nil && existing != nil {
-			// Claim the derived node: the traced name and file path win.
-			if existing.Name != fact.FlowName || existing.FilePath == "" {
+			// Claim the derived node: the traced name, file path, and steps metadata win.
+			mergedMeta := mergeFlowMetadata(existing.Metadata, fact, triggerKind)
+			if existing.Name != fact.FlowName || existing.FilePath == "" || existing.Metadata != mergedMeta {
 				existing.Name = fact.FlowName
 				if existing.FilePath == "" {
 					existing.FilePath = filePath
 				}
+				existing.Metadata = mergedMeta
 				existing.LastSeenRevisionID = revisionID
 				if _, uerr := g.store.UpsertNode(*existing); uerr != nil {
 					return counts, nil, uerr
 				}
 			}
-		} else if err := g.ensureNode(domainKey, revisionID, flowKey, fact.FlowName, filePath); err != nil {
-			return counts, nil, err
+		} else {
+			if err := g.ensureNode(domainKey, revisionID, flowKey, fact.FlowName, filePath); err != nil {
+				return counts, nil, err
+			}
+			if created, gerr := g.store.GetNodeByKey(flowKey); gerr == nil && created != nil && metaJSON != "{}" {
+				created.Metadata = metaJSON
+				created.LastSeenRevisionID = revisionID
+				if _, uerr := g.store.UpsertNode(*created); uerr != nil {
+					return counts, nil, uerr
+				}
+			}
 		}
 		counts.nodes++
 
-		// Evidence: the orchestrating method exists in the file
-		// Use text_contains for the method name or flow name
+		// Evidence: the orchestrating method exists in the file.
 		methodName := fact.Method
 		if methodName == "" {
 			methodName = fact.FlowName
@@ -2634,11 +2647,11 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		})
 		counts.evidence++
 
-		// Trigger → TRIGGERS_FLOW edge (triggerKey/triggerName parsed above,
-		// same normalization that produced the flow key)
-		if fact.Trigger != "" {
+		flowID, _ := g.store.GetNodeIDByKey(flowKey)
+
+		// Trigger → TRIGGERS_FLOW edge (typed endpoint OR async topic/queue trigger).
+		if fact.Trigger != "" && flowID != 0 {
 			triggerID := g.ensureNodeID(domainKey, revisionID, triggerKey, triggerName, "")
-			flowID, _ := g.store.GetNodeIDByKey(flowKey)
 			edgeKey := triggerKey + "->" + flowKey + ":TRIGGERS_FLOW"
 			_, err := g.store.UpsertEdge(store.EdgeRow{
 				EdgeKey: edgeKey, FromNodeID: triggerID, ToNodeID: flowID,
@@ -2650,7 +2663,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			if err == nil {
 				counts.edges++
 			}
-			triggerAssertion, _ := json.Marshal(map[string]any{"substring": triggerPath})
+			triggerAssertion, _ := json.Marshal(map[string]any{"substring": triggerSubstr})
 			if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 				ExtractorID: extractorID, ExtractorVersion: "1.0",
@@ -2662,34 +2675,57 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			counts.evidence++
 		}
 
-		// Requirements → REQUIRES edges
-		flowID, _ := g.store.GetNodeIDByKey(flowKey)
-		for _, req := range fact.Requires {
-			reqKey := canonicalNodeKey("code:provider:" + domainKey + ":" + req)
-			reqID := g.ensureNodeID(domainKey, revisionID, reqKey, req, "")
-			edgeKey := flowKey + "->" + reqKey + ":REQUIRES"
-			_, err := g.store.UpsertEdge(store.EdgeRow{
-				EdgeKey: edgeKey, FromNodeID: flowID, ToNodeID: reqID,
-				FromNodeKey: flowKey, ToNodeKey: reqKey,
-				EdgeType: "REQUIRES", DerivationKind: "hard", Active: true,
-				LastSeenRevisionID: revisionID, Confidence: 0.85, Freshness: 1.0, TrustScore: 0.85,
-				Metadata: "{}", ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
-			})
-			if err == nil {
-				counts.edges++
-			}
+		// Retire any stale derive_flows-only REQUIRES edges on this claimed flow before
+		// recording the traced REQUIRES edges.
+		if flowID != 0 {
+			g.retireDerivedFlowRequires(flowID)
+		}
 
-			// Evidence: the required service is referenced in this file (use original case)
-			reqAssertion, _ := json.Marshal(map[string]any{
-				"substring": req,
-			})
-			_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
-				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-				ExtractorID: extractorID, ExtractorVersion: "1.0",
-				Confidence: 0.80, RevisionID: revisionID,
-				AssertionKind: "text_contains", Assertion: string(reqAssertion),
-			})
-			counts.evidence++
+		// Requirements → REQUIRES edges: validate against existing Phase-1 domain nodes
+		// (never mint phantom provider nodes from unverified LLM names).
+		if flowID != 0 && len(fact.Requires) > 0 {
+			domainNodes, _ := g.store.ListNodes(store.NodeFilter{Domain: domainKey})
+			seenReq := make(map[string]bool, len(fact.Requires))
+			for _, req := range fact.Requires {
+				target, ok := resolveFlowRequiredNode(domainNodes, domainKey, req)
+				if !ok {
+					counts.unresolvedRequires = append(counts.unresolvedRequires, UnresolvedRef{
+						FromFile: filePath, Kind: "flow_requires", Target: req,
+						Reason: "flow " + fact.FlowName + " requires a name that matches no single node of the domain; no REQUIRES edge was made",
+					})
+					continue
+				}
+				if seenReq[target.NodeKey] {
+					continue
+				}
+				seenReq[target.NodeKey] = true
+				edgeKey := flowKey + "->" + target.NodeKey + ":REQUIRES"
+				_, err := g.store.UpsertEdge(store.EdgeRow{
+					EdgeKey: edgeKey, FromNodeID: flowID, ToNodeID: target.NodeID,
+					FromNodeKey: flowKey, ToNodeKey: target.NodeKey,
+					EdgeType: "REQUIRES", DerivationKind: "hard", Active: true,
+					LastSeenRevisionID: revisionID, Confidence: 0.85, Freshness: 1.0, TrustScore: 0.85,
+					Metadata: "{}", ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
+				})
+				if err == nil {
+					counts.edges++
+				}
+
+				anchor := req
+				if strings.Contains(anchor, ":") && target.Name != "" {
+					anchor = target.Name
+				}
+				reqAssertion, _ := json.Marshal(map[string]any{
+					"substring": anchor,
+				})
+				_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
+					TargetKind: "edge", SourceKind: "file", FilePath: filePath,
+					ExtractorID: extractorID, ExtractorVersion: "1.0",
+					Confidence: 0.80, RevisionID: revisionID,
+					AssertionKind: "text_contains", Assertion: string(reqAssertion),
+				})
+				counts.evidence++
+			}
 		}
 	case "delegates":
 		// Record delegation — creates obligation for delegated file if not already scanned
@@ -3035,23 +3071,293 @@ func (g *Graph) findNodeByNameInDomain(domainKey, name string) *store.NodeRow {
 		}
 	}
 
-	// Normalized match: strip separators, compare
-	normalize := func(s string) string {
-		s = strings.ToLower(s)
-		s = strings.ReplaceAll(s, ".", "")
-		s = strings.ReplaceAll(s, "-", "")
-		s = strings.ReplaceAll(s, "_", "")
-		s = strings.ReplaceAll(s, " ", "")
-		return s
-	}
-	normName := normalize(name)
+	// Normalized match: strip separators, or compare as words.
 	for _, n := range nodes {
-		if normalize(n.Name) == normName {
+		if sameNameLoosely(n.Name, name) {
 			return &n
 		}
 	}
 
 	return nil
+}
+
+// stripSeparators is the original loose-name normaliser: lower-case with the
+// separators (. - _ space) removed, so "oauth2.service" == "OAuth2Service" and
+// "kafkajs.client" == "KafkaJSClient".
+func stripSeparators(s string) string {
+	s = strings.ToLower(s)
+	for _, sep := range []string{".", "-", "_", " "} {
+		s = strings.ReplaceAll(s, sep, "")
+	}
+	return s
+}
+
+// sameNameLoosely reports whether two names are the same name in different
+// spellings: equal with separators stripped (the original rule, which
+// camel-case splitting cannot express: "KafkaJSClient" is not "kafka-js-client"
+// to a splitter but is "kafkajs.client" to a stripper), or equal as the words
+// validate.NormalizeName splits them into. Either is enough; the stripped form
+// is the original behaviour and stays a subset of what matches.
+func sameNameLoosely(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if stripSeparators(a) == stripSeparators(b) {
+		return true
+	}
+	return validate.NormalizeName(a) == validate.NormalizeName(b)
+}
+
+var flowEndpointVerbs = map[string]bool{
+	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true,
+	"HEAD": true, "OPTIONS": true, "ALL": true, "ANY": true,
+	"WS": true, "RPC": true, "GRPC": true,
+	"QUERY": true, "MUTATION": true, "SUBSCRIPTION": true,
+}
+
+// flowEventVerbs introduce an explicit asynchronous trigger ("CONSUME
+// orders.created"). Only these, an explicit topic:/queue:/event: prefix, a
+// contract:topic|queue key, or a name that matches a known topic/queue make a
+// trigger a topic. Anything else ("UI /dashboard", "SSE /x", "CRON 0 * * * *")
+// is an entry point exactly as it was before: first token is the method, the
+// rest the path.
+var flowEventVerbs = map[string]string{
+	"CONSUME": "topic", "SUBSCRIBE": "topic", "LISTEN": "topic", "EVENT": "topic",
+	"TOPIC": "topic", "QUEUE": "queue",
+}
+
+func (g *Graph) classifyFlowTrigger(domainKey string, revisionID int64, rawTrigger, flowName string) (triggerKind, triggerKey, triggerName, triggerSubstr, flowKey string) {
+	raw := strings.TrimSpace(rawTrigger)
+	if raw == "" {
+		raw = strings.TrimSpace(flowName)
+	}
+	lower := strings.ToLower(raw)
+
+	// Explicit contract:topic: / contract:queue: node keys.
+	if strings.HasPrefix(lower, "contract:topic:") || strings.HasPrefix(lower, "contract:queue:") {
+		if n, err := g.store.GetNodeByKey(canonicalNodeKey(raw)); err == nil && n != nil {
+			prefix := "contract:" + n.NodeType + ":" + domainKey + ":"
+			suffix := strings.TrimPrefix(n.NodeKey, prefix)
+			return n.NodeType, n.NodeKey, n.Name, n.Name, canonicalNodeKey("flow:use_case:" + domainKey + ":" + n.NodeType + ":" + suffix)
+		}
+	}
+	explicitAsyncKind := ""
+	cleanAsync := raw
+	for _, prefix := range []string{"topic:", "queue:", "event:"} {
+		if strings.HasPrefix(lower, prefix) {
+			explicitAsyncKind = strings.TrimSuffix(prefix, ":")
+			if explicitAsyncKind == "event" {
+				explicitAsyncKind = "topic"
+			}
+			cleanAsync = strings.TrimSpace(raw[len(prefix):])
+			break
+		}
+	}
+	firstTok, rest := "", ""
+	if parts := strings.SplitN(raw, " ", 2); len(parts) == 2 {
+		firstTok, rest = parts[0], strings.TrimSpace(parts[1])
+	}
+	if explicitAsyncKind == "" && rest != "" {
+		if k, ok := flowEventVerbs[strings.ToUpper(firstTok)]; ok {
+			explicitAsyncKind, cleanAsync = k, rest
+		}
+	}
+
+	if explicitAsyncKind == "" {
+		// A HTTP-ish verb is an entry point outright. Otherwise a name that
+		// positively resolves to a known topic or queue is that topic/queue.
+		if !flowEndpointVerbs[strings.ToUpper(firstTok)] {
+			if kind, key, name, flow, ok := g.knownAsyncTrigger(domainKey, raw, revisionID); ok {
+				return kind, key, name, raw, flow
+			}
+		}
+		// Entry point, as before this classifier existed: "POST /tom/arm" is
+		// method + path, a bare path is a GET, and an unfamiliar first token
+		// ("UI", "SSE", "CRON") is still taken as the method.
+		triggerMethod, triggerPath := "GET", raw
+		if rest != "" {
+			triggerMethod, triggerPath = firstTok, rest
+		}
+		epKey, epName := normalizeEndpointKey(domainKey, triggerMethod, triggerPath)
+		suffix := strings.TrimPrefix(epKey, "contract:endpoint:"+domainKey+":")
+		return "endpoint", epKey, epName, triggerPath, canonicalNodeKey("flow:use_case:" + domainKey + ":" + suffix)
+	}
+
+	// Explicit async trigger: bind onto the real contract when there is one.
+	if explicitAsyncKind != "queue" {
+		if kind, key, name, flow, ok := g.knownTopic(domainKey, cleanAsync, revisionID); ok {
+			return kind, key, name, cleanAsync, flow
+		}
+	}
+	if kind, key, name, flow, ok := g.knownQueue(domainKey, cleanAsync); ok {
+		return kind, key, name, cleanAsync, flow
+	}
+	if explicitAsyncKind == "queue" {
+		slug := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cleanAsync), " ", "-"))
+		qKey := canonicalNodeKey("contract:queue:" + domainKey + ":" + slug)
+		return "queue", qKey, cleanAsync, cleanAsync, canonicalNodeKey("flow:use_case:" + domainKey + ":queue:" + slug)
+	}
+	tKey := g.resolveTopicKey(domainKey, cleanAsync, revisionID)
+	suffix := strings.TrimPrefix(tKey, "contract:topic:"+domainKey+":")
+	return "topic", tKey, cleanAsync, cleanAsync, canonicalNodeKey("flow:use_case:" + domainKey + ":topic:" + suffix)
+}
+
+// knownAsyncTrigger resolves name to an existing topic or queue of the domain.
+func (g *Graph) knownAsyncTrigger(domainKey, name string, revisionID int64) (kind, key, nodeName, flow string, ok bool) {
+	if kind, key, nodeName, flow, ok = g.knownTopic(domainKey, name, revisionID); ok {
+		return
+	}
+	return g.knownQueue(domainKey, name)
+}
+
+func (g *Graph) knownTopic(domainKey, name string, revisionID int64) (kind, key, nodeName, flow string, ok bool) {
+	tKey := g.resolveTopicKey(domainKey, name, revisionID)
+	existing, err := g.store.GetNodeByKey(tKey)
+	if err != nil || existing == nil || existing.Status == "deleted" {
+		return "", "", "", "", false
+	}
+	suffix := strings.TrimPrefix(existing.NodeKey, "contract:topic:"+domainKey+":")
+	return "topic", existing.NodeKey, existing.Name, canonicalNodeKey("flow:use_case:" + domainKey + ":topic:" + suffix), true
+}
+
+func (g *Graph) knownQueue(domainKey, name string) (kind, key, nodeName, flow string, ok bool) {
+	queues, _ := g.store.ListNodes(store.NodeFilter{Domain: domainKey, NodeType: "queue"})
+	for _, qn := range queues {
+		if qn.Status == "deleted" {
+			continue
+		}
+		if strings.EqualFold(qn.Name, name) || sameNameLoosely(qn.Name, name) {
+			suffix := strings.TrimPrefix(qn.NodeKey, "contract:queue:"+domainKey+":")
+			return "queue", qn.NodeKey, qn.Name, canonicalNodeKey("flow:use_case:" + domainKey + ":queue:" + suffix), true
+		}
+	}
+	return "", "", "", "", false
+}
+
+func mergeFlowMetadata(existingMeta string, fact Fact, triggerKind string) string {
+	meta := map[string]any{}
+	if s := strings.TrimSpace(existingMeta); s != "" && s != "{}" {
+		_ = json.Unmarshal([]byte(s), &meta)
+	}
+	delete(meta, "requires_mode")
+	delete(meta, "controller_endpoints")
+	if fact.Method != "" {
+		meta["method"] = fact.Method
+	}
+	if fact.Trigger != "" {
+		meta["trigger"] = fact.Trigger
+	}
+	if triggerKind != "" {
+		meta["trigger_kind"] = triggerKind
+	}
+	if len(fact.Steps) > 0 {
+		meta["steps"] = fact.Steps
+	}
+	if len(meta) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func (g *Graph) retireDerivedFlowRequires(flowID int64) {
+	active := true
+	edges, err := g.store.ListEdges(store.EdgeFilter{EdgeType: "REQUIRES", FromNodeID: flowID, Active: &active})
+	if err != nil {
+		return
+	}
+	for _, e := range edges {
+		evs, err := g.store.ListEvidenceByEdge(e.EdgeID)
+		if err != nil || len(evs) == 0 {
+			continue
+		}
+		onlyDerived := true
+		for _, ev := range evs {
+			if isNonDerivedLiveEvidence(ev) {
+				onlyDerived = false
+				break
+			}
+		}
+		if onlyDerived {
+			_ = g.store.DeactivateEdge(e.EdgeID, "replaced by traced flow")
+		}
+	}
+}
+
+func resolveFlowRequiredNode(nodes []store.NodeRow, domainKey, raw string) (store.NodeRow, bool) {
+	req := strings.TrimSpace(raw)
+	if req == "" {
+		return store.NodeRow{}, false
+	}
+	candidates := make([]store.NodeRow, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Status == "deleted" || n.Layer == "flow" || strings.HasPrefix(n.NodeKey, "flow:") {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+	// Tier 1: exact NodeKey match.
+	canon := canonicalNodeKey(req)
+	for _, n := range candidates {
+		if n.NodeKey == req || n.NodeKey == canon {
+			return n, true
+		}
+	}
+	// Tier 2: exact case-insensitive Name match (prefer non-external code/service nodes).
+	var nameMatches []store.NodeRow
+	for _, n := range candidates {
+		if strings.EqualFold(n.Name, req) {
+			nameMatches = append(nameMatches, n)
+		}
+	}
+	if len(nameMatches) == 1 {
+		return nameMatches[0], true
+	}
+	if len(nameMatches) > 1 {
+		// Prefer a live (non-external) node, then a code/service node; the key
+		// only breaks a tie between candidates equal on both.
+		rank := func(n store.NodeRow) int {
+			r := 0
+			if n.Status != "external" {
+				r += 2
+			}
+			if n.Layer == "code" || n.Layer == "service" {
+				r++
+			}
+			return r
+		}
+		best := nameMatches[0]
+		for _, m := range nameMatches[1:] {
+			if rank(m) > rank(best) || (rank(m) == rank(best) && m.NodeKey < best.NodeKey) {
+				best = m
+			}
+		}
+		return best, true
+	}
+	// Tier 3: unambiguous normalized name or key-tail match within domainKey.
+	normReq := validate.NormalizeName(req)
+	if normReq == "" {
+		return store.NodeRow{}, false
+	}
+	var normMatches []store.NodeRow
+	for _, n := range candidates {
+		tail := n.NodeKey
+		if i := strings.LastIndex(tail, ":"); i >= 0 {
+			tail = tail[i+1:]
+		}
+		if strings.TrimPrefix(n.NodeKey, "code:provider:"+domainKey+":") == strings.ToLower(req) ||
+			validate.NormalizeName(n.Name) == normReq || sameNameLoosely(n.Name, req) ||
+			validate.NormalizeName(tail) == normReq || sameNameLoosely(tail, req) {
+			normMatches = append(normMatches, n)
+		}
+	}
+	if len(normMatches) == 1 {
+		return normMatches[0], true
+	}
+	return store.NodeRow{}, false
 }
 
 // ensureNodeID ensures a node exists and returns its ID.
@@ -3807,7 +4113,7 @@ func (g *Graph) endpointHasOwnEvidence(nodeID int64) bool {
 		return true // cannot tell: do not demote on a read failure
 	}
 	for _, r := range rows {
-		if r.EvidenceStatus != "valid" || r.EvidencePolarity == "negative" {
+		if r.EvidenceStatus != "valid" || r.EvidencePolarity == "negative" || !store.IsObservationRow(r) {
 			continue
 		}
 		switch r.AssertionKind {
@@ -4844,7 +5150,7 @@ func (g *Graph) retypeImportEdges(nodeID, revisionID int64) {
 			switch {
 			case r.AssertionKind == "import_specifier":
 				imports = append(imports, r)
-			case !store.IsSignalExtractor(r.ExtractorID):
+			case !store.IsSignalExtractor(r.ExtractorID) && store.IsObservationRow(r):
 				others++
 			}
 		}
@@ -5427,7 +5733,7 @@ func (g *Graph) edgeHasLiveEvidence(edgeID int64) bool {
 		return true // unknown: do not rewrite
 	}
 	for _, ev := range evs {
-		if (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") && ev.EvidencePolarity != "negative" {
+		if (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") && ev.EvidencePolarity != "negative" && store.IsObservationRow(ev) {
 			return true
 		}
 	}
@@ -7202,6 +7508,9 @@ func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 				if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
 					continue
 				}
+				if !store.IsObservationRow(ev) {
+					continue // a certification label is not an observation
+				}
 				if ev.EvidenceStatus == "stale" || ev.EvidenceStatus == "superseded" || ev.EvidenceStatus == "invalidated" {
 					continue
 				}
@@ -7239,12 +7548,17 @@ func edgeEvidenceAllRejected(s *store.Store, edgeID int64) bool {
 	if err != nil || len(evs) == 0 {
 		return false
 	}
+	observed := 0
 	for _, ev := range evs {
+		if !store.IsObservationRow(ev) {
+			continue // a certification label is not an observation
+		}
+		observed++
 		if !store.VerificationRefutes(ev.VerificationStatus) {
 			return false
 		}
 	}
-	return true
+	return observed > 0
 }
 
 // retireStemImports turns off the edges that a file read again above still has

@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -17,6 +18,12 @@ var DerivationConfidence = map[string]float64{
 	"unknown":  0.15,
 }
 
+// CertifiedSourceKind is the source_kind of a human certification or rejection.
+// Only CertifyTarget writes it; AddNodeEvidence and AddEdgeEvidence refuse it.
+const CertifiedSourceKind = store.CertifiedSourceKind
+
+var errCertifiedSourceKind = errors.New(`source_kind "certified" is written only by chronicle_certify`)
+
 // Asserter tier caps. The asserter (who produced the evidence) determines
 // the maximum confidence a row can unlock — not the source_kind alone.
 const (
@@ -31,7 +38,7 @@ const (
 
 // Asserter classification tables.
 var (
-	// Manual/operator evidence: explicit human assertions
+	// Manual/operator evidence: explicit human assertions.
 	manualSourceKinds = map[string]bool{
 		"user_feedback": true, "manual": true,
 	}
@@ -334,10 +341,15 @@ func ComputeEdgeStatus(evidence []store.EvidenceRow) string {
 //
 // Declarations are still stored, still queryable, still shown: they are just
 // not counted as observations.
+//
+// A certification (source_kind "certified", written only by CertifyTarget) is
+// the same kind of row: a label a human put on a fact. It is never proof that
+// the fact is there, so it neither raises the trust score, nor lifts the
+// confidence cap, nor — as a rejection — contradicts and deactivates the fact.
 func ExistenceEvidence(evidence []store.EvidenceRow) []store.EvidenceRow {
 	out := evidence[:0:0]
 	for _, e := range evidence {
-		if e.SourceKind == "declared" {
+		if e.SourceKind == "declared" || !store.IsObservationRow(e) {
 			continue
 		}
 		out = append(out, e)
@@ -603,8 +615,8 @@ func isPositiveLive(e store.EvidenceRow) bool {
 	if e.EvidencePolarity != "positive" {
 		return false
 	}
-	if e.SourceKind == "declared" {
-		return false // a declaration is a ruling, not an observation
+	if e.SourceKind == "declared" || !store.IsObservationRow(e) {
+		return false // a declaration or a certification is a ruling, not an observation
 	}
 	if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
 		return false
@@ -658,4 +670,68 @@ func ProofClass(e store.EvidenceRow) string {
 		return "derived"
 	}
 	return "model"
+}
+
+// ComputeCertificationStatus derives the certification label of a node or
+// edge strictly from its evidence rows: "certified", "certified_stale",
+// "rejected", "verified" or "draft".
+//
+// Certification is a label, never proof. "certified" needs a valid positive
+// row of source_kind "certified" (written only by CertifyTarget) AND at least
+// one valid positive non-certified observation still standing: a certification
+// does not outlive the evidence it was given on, it becomes "certified_stale".
+// "rejected" comes only from a valid negative "certified" row. There is one
+// current decision per target: when more than one valid decision row is
+// present (an older database, an import), the latest by observed_at (then
+// evidence id) decides, whatever its polarity. Other manual
+// source kinds do not count: "manual" is what chronicle_node_upsert and
+// chronicle_edge_upsert write, "user_feedback" is accepted from any caller of
+// chronicle_evidence_add, and "manual_resolution" is the default of
+// chronicle_resolve_review — an agent can write each of them.
+func ComputeCertificationStatus(evidence []store.EvidenceRow) string {
+	if len(evidence) == 0 {
+		return "draft"
+	}
+	hasCertified, hasRejected, hasObservation, hasVerified := false, false, false, false
+	var latest *store.EvidenceRow // one current decision per target: the latest wins, whatever its polarity
+	for i := range evidence {
+		e := evidence[i]
+		if e.EvidenceStatus != "valid" && e.EvidenceStatus != "revalidated" {
+			continue
+		}
+		if e.SourceKind == CertifiedSourceKind {
+			if e.EvidencePolarity != "negative" && e.EvidencePolarity != "positive" {
+				continue
+			}
+			if latest == nil || e.ObservedAt > latest.ObservedAt || (e.ObservedAt == latest.ObservedAt && e.EvidenceID > latest.EvidenceID) {
+				latest = &evidence[i]
+			}
+			continue
+		}
+		if !isPositiveLive(e) {
+			continue
+		}
+		hasObservation = true
+		if e.VerificationStatus == "verified" || structuralExtractors[e.ExtractorID] || structuralSourceKinds[e.SourceKind] {
+			hasVerified = true
+		}
+	}
+	if latest != nil {
+		if latest.EvidencePolarity == "negative" {
+			hasRejected = true
+		} else {
+			hasCertified = true
+		}
+	}
+	switch {
+	case hasRejected:
+		return "rejected"
+	case hasCertified && hasObservation:
+		return "certified"
+	case hasCertified:
+		return "certified_stale"
+	case hasVerified:
+		return "verified"
+	}
+	return "draft"
 }

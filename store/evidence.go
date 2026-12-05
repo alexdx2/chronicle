@@ -76,6 +76,7 @@ func metadataModel(metadata string) string {
 // line_start, extractor_id). If a match is found, updates observed_at/confidence/commit_sha/
 // extractor_version. Otherwise inserts.
 func (s *Store) AddEvidence(e EvidenceRow) (int64, error) {
+	e.Metadata = defaultStr(e.Metadata, "{}")
 	var nodeID, edgeID *int64
 	if e.TargetKind == "node" {
 		nodeID = &e.NodeID
@@ -338,6 +339,7 @@ func (s *Store) InsertEvidenceBatch(rows []EvidenceRow) error {
 // event behavior — without AddEvidence's preceding dedup SELECT. One call per
 // row inside InsertEvidenceBatch's transaction.
 func (s *Store) insertEvidenceNoDedup(e EvidenceRow) error {
+	e.Metadata = defaultStr(e.Metadata, "{}")
 	var nodeID, edgeID *int64
 	if e.TargetKind == "node" {
 		nodeID = &e.NodeID
@@ -1845,6 +1847,7 @@ func (s *Store) EvidenceSummaries() (nodes map[int64]EvidenceSummary, edges map[
 		FROM graph_evidence
 		WHERE evidence_polarity = 'positive'
 		  AND evidence_status IN ('valid','revalidated','stale')
+		  AND ` + notCertifiedSQL("graph_evidence") + `
 		ORDER BY evidence_id`)
 	if err != nil {
 		return nil, nil, err
@@ -1961,4 +1964,61 @@ func refutedSQL(alias string) string {
 // notRefutedSQL holds for every row that VerificationRefutes does not reject.
 func notRefutedSQL(alias string) string {
 	return "COALESCE(" + alias + ".verification_status,'') NOT IN (" + refutedListSQL() + ")"
+}
+
+// SupersedeOtherDecisions withdraws every live certification/rejection row of
+// a node or edge except keepEvidenceID, so one decision stands per target (the
+// latest wins, whatever its polarity or reviewer). The status change is
+// journaled like any other. ownerKind is "node" or "edge".
+func (s *Store) SupersedeOtherDecisions(ownerKind string, ownerID int64, ownerKey string, keepEvidenceID int64) error {
+	ownerCol, domain := "node_id", DomainFromNodeKey(ownerKey)
+	if ownerKind == "edge" {
+		ownerCol, domain = "edge_id", domainFromEdgeKey(ownerKey)
+	}
+	rows, err := s.db.Query(`
+		SELECT evidence_id, COALESCE(evidence_uid,''), COALESCE(repo_name,''),
+		       COALESCE(file_path,''), COALESCE(line_start,0), extractor_id, evidence_polarity
+		FROM graph_evidence
+		WHERE `+ownerCol+` = ? AND source_kind = ? AND evidence_id <> ?
+		  AND evidence_status IN ('valid','revalidated','stale')`, ownerID, CertifiedSourceKind, keepEvidenceID)
+	if err != nil {
+		return fmt.Errorf("SupersedeOtherDecisions select: %w", err)
+	}
+	type sub struct {
+		id                     int64
+		uid, repo, file, extID string
+		line                   int
+		polarity               string
+	}
+	var subs []sub
+	for rows.Next() {
+		var r sub
+		if err := rows.Scan(&r.id, &r.uid, &r.repo, &r.file, &r.line, &r.extID, &r.polarity); err != nil {
+			rows.Close()
+			return fmt.Errorf("SupersedeOtherDecisions scan: %w", err)
+		}
+		subs = append(subs, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range subs {
+		if _, err := s.db.Exec(`UPDATE graph_evidence SET evidence_status='superseded' WHERE evidence_id = ?`, r.id); err != nil {
+			return fmt.Errorf("SupersedeOtherDecisions update: %w", err)
+		}
+		if r.uid == "" {
+			r.uid = EvidenceKey(ownerKind, ownerKey, CertifiedSourceKind, r.repo, r.file, r.line, r.extID, r.polarity)
+			if _, err := s.db.Exec(`UPDATE graph_evidence SET evidence_uid = ? WHERE evidence_id = ?`, r.uid, r.id); err != nil {
+				return fmt.Errorf("SupersedeOtherDecisions uid: %w", err)
+			}
+		}
+		if err := s.appendEvent(journalEvent{
+			DomainKey: domain, Kind: EvEvidenceStatus, Key: r.uid, OwnerKey: ownerKey,
+			Fields: map[string]any{"status": "superseded"},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

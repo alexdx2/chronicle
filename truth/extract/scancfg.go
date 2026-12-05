@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -17,7 +18,7 @@ const scanConfigFile = ".depbot/scan.yaml"
 // particular those a model proposed, shape the scan but never the reference:
 // the oracle must not grade a rule with its own output. Names come from string
 // literals and same-file constants only; configuration lookups are the scan's.
-func scanConfigFacts(fsys fs.FS, rep *truth.Report) []truth.Fact {
+func scanConfigFacts(ctx context.Context, fsys fs.FS, rep *truth.Report) []truth.Fact {
 	raw, err := fs.ReadFile(fsys, scanConfigFile)
 	if err != nil {
 		return nil
@@ -40,6 +41,9 @@ func scanConfigFacts(fsys fs.FS, rep *truth.Report) []truth.Fact {
 	defs := map[string]string{}
 	if eng.HasDefs() {
 		_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				return nil
 			}
@@ -64,6 +68,9 @@ func scanConfigFacts(fsys fs.FS, rep *truth.Report) []truth.Fact {
 		})
 	}
 	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}

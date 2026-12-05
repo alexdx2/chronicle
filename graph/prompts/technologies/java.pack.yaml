@@ -1,0 +1,29 @@
+schema_version: 2
+id: java
+language: java
+frameworks: [spring, spring-boot]
+match:
+  exts: [.java, .kt]
+  manifests: [pom.xml, build.gradle, build.gradle.kts, settings.gradle, settings.gradle.kts]
+sanitize:
+  reject_lowercase_injects: false
+  strip_handler_loopback_calls: true
+  manifest_basenames: [pom.xml, build.gradle, build.gradle.kts, settings.gradle, settings.gradle.kts]
+package_identity:
+  ecosystem: maven
+  publisher_pattern: '^[a-z0-9_.-]+\.[a-z0-9_.-]+:[a-z0-9_.-]+$'
+  module_root_mode: maven_coord
+conformance:
+  - name: drops_maven_manifest_deps_and_keeps_service
+    path: orders-service/pom.xml
+    raw_facts:
+      - kind: declares_service
+        to: orders-service
+      - kind: dependency
+        to: com.acme:shared-events
+    must_keep:
+      - kind: declares_service
+        to: orders-service
+    must_drop:
+      - kind: dependency
+        to: com.acme:shared-events

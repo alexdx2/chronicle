@@ -2,11 +2,15 @@ package review
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/snapshot"
+	"github.com/alexdx2/chronicle-core/store"
 )
 
 // fakeGraphSource implements GraphSource by returning a hand-built
@@ -414,5 +418,130 @@ func TestUnknownFindings_ModelLayer(t *testing.T) {
 	got := unknownFindings(changed, snapshot.Freshness{}, head)
 	if len(got) != 3 || got[0].Reason != ReasonModelNotReread || got[1].Reason != ReasonModelCoverageUnknown || got[2].Reason != ReasonModelUnread {
 		t.Fatalf("findings = %+v", got)
+	}
+}
+
+func TestReview_QueryImpactErrorMarksIncompleteAndClearsNoSystemChange(t *testing.T) {
+	runCase := func(t *testing.T, queryErr error, wantIncomplete bool) {
+		t.Helper()
+		dir := initGitRepoT(t)
+		scopedManifestT(t, dir, "svc/**")
+
+		writeFileT(t, dir, "svc/a.ts", "v1\n")
+		blob1, err := gitutil.FileBlobSHA(dir, "svc/a.ts")
+		if err != nil {
+			t.Fatalf("FileBlobSHA: %v", err)
+		}
+		svcA := snapshot.Node{Kind: "node", ID: "service:service:d:svca", Layer: "service", Type: "service", Domain: "d", Name: "svcA", Status: "active"}
+		svcB := snapshot.Node{Kind: "node", ID: "service:service:d:svcb", Layer: "service", Type: "service", Domain: "d", Name: "svcB", Status: "active"}
+		edge := snapshot.Edge{
+			Kind: "edge", ID: svcA.ID + "->" + svcB.ID + ":INJECTS", Type: "INJECTS", From: svcA.ID, To: svcB.ID,
+			Active: true, Derivation: "hard",
+			Evidence: []snapshot.Evidence{{File: "svc/a.ts", Range: "1-1", Extractor: "fact-schema"}},
+		}
+		baseSnap := &snapshot.Snapshot{
+			Header:   snapshot.Header{Kind: "header", Format: snapshot.Format, Version: snapshot.Version, Seq: 1, FactSchema: snapshot.FactSchema, Domains: []string{"d"}},
+			Nodes:    []snapshot.Node{svcA, svcB},
+			Edges:    []snapshot.Edge{edge},
+			Coverage: []snapshot.Coverage{{Kind: "coverage", Path: "svc/a.ts", Blob: blob1, Extractors: []snapshot.ExtractorRun{{ID: "fact-schema", Version: "v1", Status: "ok"}}}},
+		}
+		writeFileT(t, dir, ".depbot/graph.jsonl", encodeSnapshotT(t, baseSnap))
+		baseSHA := commitAllT(t, dir, "base")
+
+		writeFileT(t, dir, "svc/a.ts", "v2\n")
+		blob2, err := gitutil.FileBlobSHA(dir, "svc/a.ts")
+		if err != nil {
+			t.Fatalf("FileBlobSHA: %v", err)
+		}
+		headSnap := &snapshot.Snapshot{
+			Header:   snapshot.Header{Kind: "header", Format: snapshot.Format, Version: snapshot.Version, Seq: 2, FactSchema: snapshot.FactSchema, Domains: []string{"d"}},
+			Nodes:    []snapshot.Node{svcA, svcB},
+			Edges:    []snapshot.Edge{edge},
+			Coverage: []snapshot.Coverage{{Kind: "coverage", Path: "svc/a.ts", Blob: blob2, Extractors: []snapshot.ExtractorRun{{ID: "fact-schema", Version: "v1", Status: "ok"}}}},
+		}
+		writeFileT(t, dir, ".depbot/graph.jsonl", encodeSnapshotT(t, headSnap))
+		headSHA := commitAllT(t, dir, "head")
+
+		result, err := Review(context.Background(), ReviewInput{
+			BaseSource: SnapshotSource{RepoRoot: dir, Rev: baseSHA},
+			HeadSource: SnapshotSource{RepoRoot: dir, Rev: headSHA},
+			RepoRoot:   dir,
+			Depth:      4,
+			MakeQuerier: func(*VersionGraph) ImpactQuerier {
+				return fakeImpactQuerier{err: queryErr}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Review: %v", err)
+		}
+		if result.Incomplete != wantIncomplete {
+			t.Fatalf("Incomplete = %v, want %v (warnings=%+v)", result.Incomplete, wantIncomplete, result.Warnings)
+		}
+		if wantIncomplete {
+			if result.Verdict.NoSystemChange {
+				t.Error("Verdict.NoSystemChange = true, want false on QueryImpact failure")
+			}
+			if len(result.Warnings) == 0 || !strings.Contains(result.Warnings[0], "impact query failed:") {
+				t.Errorf("Warnings = %+v, want impact query failed warning", result.Warnings)
+			}
+		} else if !result.Verdict.NoSystemChange {
+			t.Errorf("Verdict.NoSystemChange = false, want true when only ErrNotFound occurs")
+		}
+	}
+
+	t.Run("real store error", func(t *testing.T) {
+		runCase(t, errors.New("sqlite disk I/O error"), true)
+	})
+	t.Run("wrapped ErrNotFound stays benign", func(t *testing.T) {
+		runCase(t, fmt.Errorf("missing seed: %w", store.ErrNotFound), false)
+	})
+}
+
+// Collapse failures (anything but ErrNotFound) are recorded, not dropped.
+func TestRecordingQuerier_CollapseErrorIsRecorded(t *testing.T) {
+	var errs []string
+	q := wrapRecordingQuerier(fakeImpactQuerier{err: errors.New("disk I/O")}, "head", &errs)
+	if _, err := q.Collapse("svc:x"); err == nil {
+		t.Fatal("expected the error to pass through")
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0], "Collapse") || !strings.Contains(errs[0], "svc:x") {
+		t.Fatalf("recorded = %v", errs)
+	}
+	errs = nil
+	q = wrapRecordingQuerier(fakeImpactQuerier{err: fmt.Errorf("gone: %w", store.ErrNotFound)}, "head", &errs)
+	_, _ = q.Collapse("svc:x")
+	if len(errs) != 0 {
+		t.Fatalf("ErrNotFound must stay benign, recorded %v", errs)
+	}
+}
+
+// An incomplete review says so in both renderings, in every state that is not
+// the missing-graph page.
+func TestRender_IncompleteIsExplicit(t *testing.T) {
+	r := &ReviewResult{
+		SchemaVersion: reviewSchemaVersion,
+		Base:          Provenance{Origin: OriginSnapshot, Ref: "main"},
+		Head:          Provenance{Origin: OriginSnapshot, Ref: "feat"},
+		Incomplete:    true,
+		Warnings:      []string{"impact query failed: head QueryImpact (x): disk I/O"},
+	}
+	md, err := RenderMarkdown(r, MarkdownOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(md, "Incomplete review") || !strings.Contains(md, "impact query failed") {
+		t.Fatalf("markdown does not state incompleteness:\n%s", md)
+	}
+	js, err := RenderJSON(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(js), `"Incomplete": true`) {
+		t.Fatalf("JSON does not carry Incomplete: %s", js)
+	}
+	r.Incomplete = false
+	md, _ = RenderMarkdown(r, MarkdownOptions{})
+	if strings.Contains(md, "Incomplete review") {
+		t.Fatalf("complete review shows the banner:\n%s", md)
 	}
 }

@@ -2,6 +2,7 @@ package headless
 
 import (
 	"encoding/json"
+	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"strings"
 	"testing"
 )
@@ -204,5 +205,151 @@ func TestSanitize_SegmentsNeedLiveStringLiterals(t *testing.T) {
 	_, d := sanitizeFacts("c.ts", []byte(nest), json.RawMessage(`[{"kind":"endpoint","method":"GET","target":"/orders/items"}]`))
 	if d != 0 {
 		t.Errorf("NestJS controller + method literal was dropped")
+	}
+}
+
+func TestSanitize_DropsStaticAssetEndpoints(t *testing.T) {
+	in := `[
+		{"kind":"endpoint","method":"UI","target":"/mobile/android-icon-144.png"},
+		{"kind":"endpoint","method":"GET","target":"/assets/logo.svg?v=2"},
+		{"kind":"endpoint","method":"POST","target":"/api/orders"}
+	]`
+	out, dropped := sanitizeFacts("src/routes.ts", []byte(`"/mobile/android-icon-144.png" "/assets/logo.svg?v=2" "/api/orders"`), json.RawMessage(in))
+	if dropped != 2 || strings.Contains(string(out), ".png") || strings.Contains(string(out), ".svg") {
+		t.Fatalf("expected 2 static asset endpoints dropped, dropped=%d out=%s", dropped, out)
+	}
+	if !strings.Contains(string(out), "/api/orders") {
+		t.Fatalf("valid POST /api/orders was dropped: %s", out)
+	}
+}
+
+func TestLoopbackURL_ExactHostsOnly(t *testing.T) {
+	for _, u := range []string{"http://localhost:8080/x", "https://127.0.0.1/x", "http://[::1]:3000/x", "HTTP://LOCALHOST/x"} {
+		if !loopbackURL(u) {
+			t.Errorf("%q is loopback", u)
+		}
+	}
+	for _, u := range []string{"http://localhost.example.com/x", "http://127.0.0.1.nip.io/x", "https://api.localhost-corp.io", "/orders", ""} {
+		if loopbackURL(u) {
+			t.Errorf("%q is not loopback", u)
+		}
+	}
+}
+
+// Only a handler echoing its own route is stripped. A call to a sidecar on
+// localhost (Dapr) is a real outbound call, in any language and any file name.
+func TestSanitize_LoopbackStripIsSelfLoopbackOnly(t *testing.T) {
+	facts := `[
+		{"kind":"endpoint","method":"POST","target":"/orders"},
+		{"kind":"http_call","method":"POST","target":"http://localhost:8080/orders"},
+		{"kind":"http_call","method":"POST","target":"http://localhost:3500/v1.0/publish/pubsub/orders"},
+		{"kind":"http_call","method":"GET","target":"http://localhost.example.com/orders"}
+	]`
+	for _, path := range []string{"internal/api/orders_handler.go", "src/orders.controller.ts", "app/routes/orders.py", "lib/misc.rs"} {
+		out, dropped := sanitizeFacts(path, []byte(`r.Post("/orders")`), json.RawMessage(facts))
+		s := string(out)
+		if dropped != 1 || strings.Contains(s, "localhost:8080") {
+			t.Errorf("%s: self-loopback to /orders must be the one dropped fact (dropped=%d): %s", path, dropped, s)
+		}
+		if !strings.Contains(s, "3500/v1.0/publish") {
+			t.Errorf("%s: sidecar call dropped: %s", path, s)
+		}
+		if !strings.Contains(s, "localhost.example.com") {
+			t.Errorf("%s: non-loopback host dropped: %s", path, s)
+		}
+	}
+	// A file that serves no /orders route keeps a loopback call to it.
+	out, dropped := sanitizeFacts("internal/api/client.go", nil, json.RawMessage(`[{"kind":"http_call","method":"POST","target":"http://localhost:8080/orders"}]`))
+	if dropped != 0 || !strings.Contains(string(out), "localhost:8080") {
+		t.Errorf("loopback call from a file with no such route must be kept (dropped=%d): %s", dropped, out)
+	}
+}
+
+// Go DI is by interface: injects/calls_service/provides/uses_model naming an
+// interface declared in the same file are facts, not noise.
+func TestSanitize_GoInterfaceTargetsAreKept(t *testing.T) {
+	src := []byte("type OrderReader interface { Get() error }\ntype Store interface{}\n")
+	in := `[{"kind":"injects","to":"OrderReader"},{"kind":"calls_service","method":"Get","to":"OrderReader"},{"kind":"provides","to":"Store"},{"kind":"uses_model","to":"Store"}]`
+	out, dropped := sanitizeFacts("internal/svc/orders.go", src, json.RawMessage(in))
+	if dropped != 0 || string(out) != in {
+		t.Fatalf("Go interface-typed facts dropped=%d: %s", dropped, out)
+	}
+}
+
+// Builtin pack manifest names never widen the manifest set beyond what it was
+// (the built-in list): schema.prisma, Directory.Build.props, go.work and
+// packages.config are not manifests for declares_service/dependency.
+func TestManifestFileWithRules_BuiltinPacksDoNotWiden(t *testing.T) {
+	cat := prompts.BuiltinCatalog()
+	checked := 0
+	for _, p := range []string{
+		"prisma/schema.prisma", "go.work", "Directory.Build.props", "packages.config", "src/App.sln", "web.config", "pnpm-workspace.yaml", "Makefile",
+		"package.json", "go.mod", "Api/Api.csproj", "settings.gradle", "settings.gradle.kts", "requirements.txt", "Pipfile", "Cargo.toml", "Directory.Packages.props",
+	} {
+		rules := cat.SanitizeRulesFor(p)
+		got, want := manifestFileWithRules(p, rules.ManifestBasenames), manifestFile(p)
+		if got != want {
+			t.Errorf("%s: manifestFileWithRules=%v, built-in list says %v", p, got, want)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("nothing checked")
+	}
+	if manifestFile("prisma/schema.prisma") {
+		t.Fatal("test premise: schema.prisma is not a manifest")
+	}
+	g, d := sanitizeFacts("prisma/schema.prisma", nil, json.RawMessage(`[{"kind":"declares_service","to":"x"},{"kind":"dependency","to":"y"}]`))
+	if d != 2 || strings.Contains(string(g), "declares_service") {
+		t.Errorf("schema.prisma must not carry declares_service/dependency, dropped %d: %s", d, g)
+	}
+}
+
+// A gateway that serves GET /health and calls http://localhost:4000/health on a
+// downstream makes a real call: generic paths never identify a handler echoing
+// its own route, whatever the port. A non-generic served route still does.
+func TestSanitize_GenericLoopbackPathsAreKept(t *testing.T) {
+	for _, generic := range []string{"/", "/health", "/healthz", "/ready", "/readyz", "/live", "/livez", "/metrics", "/ping", "/status", "/version"} {
+		facts := `[
+			{"kind":"endpoint","method":"GET","target":"` + generic + `"},
+			{"kind":"http_call","method":"GET","target":"http://localhost:4000` + generic + `"}
+		]`
+		out, dropped := sanitizeFacts("src/gateway.controller.ts", []byte(`@Get("`+generic+`")`), json.RawMessage(facts))
+		if dropped != 0 || !strings.Contains(string(out), "localhost:4000") {
+			t.Errorf("loopback call to generic %q served by the same file was dropped (dropped=%d): %s", generic, dropped, out)
+		}
+	}
+	// A served, non-generic route is still a handler echoing itself, in every JS flavour.
+	facts := `[{"kind":"endpoint","method":"POST","target":"/orders"},{"kind":"http_call","method":"POST","target":"http://localhost:4000/orders"}]`
+	for _, path := range []string{"src/a.ts", "src/a.js", "src/a.mjs", "src/a.cjs", "src/a.mts", "src/a.cts", "src/a.jsx", "src/a.tsx"} {
+		out, dropped := sanitizeFacts(path, []byte(`app.post("/orders")`), json.RawMessage(facts))
+		if dropped != 1 || strings.Contains(string(out), "localhost:4000") {
+			t.Errorf("%s: self-loopback to a served non-generic route must be dropped (dropped=%d): %s", path, dropped, out)
+		}
+	}
+}
+
+// An endpoint fact whose target is an absolute URL is rewritten to an http_call
+// whether or not the URL is loopback, exactly as before the loopback rule.
+func TestSanitize_EndpointWithAbsoluteURLIsRewrittenNotDropped(t *testing.T) {
+	facts := `[{"kind":"endpoint","method":"POST","target":"/orders"},{"kind":"endpoint","method":"POST","target":"http://localhost:8080/orders"}]`
+	out, dropped := sanitizeFacts("src/orders.controller.ts", []byte(`@Post("/orders")`), json.RawMessage(facts))
+	if dropped != 0 || !strings.Contains(string(out), `"kind":"http_call"`) || !strings.Contains(string(out), "localhost:8080/orders") {
+		t.Fatalf("self-loopback endpoint fact must become an http_call (dropped=%d): %s", dropped, out)
+	}
+}
+
+// UI page entries and documents are real routes; true assets are not.
+func TestSanitize_StaticAssetRule(t *testing.T) {
+	keep := []string{`{"kind":"endpoint","method":"UI","target":"/pricing.html"}`, `{"kind":"endpoint","method":"GET","target":"/static/manual.pdf"}`, `{"kind":"endpoint","method":"GET","target":"/assets/export.csv"}`}
+	drop := []string{`{"kind":"endpoint","method":"GET","target":"/static/app.mjs"}`, `{"kind":"endpoint","method":"GET","target":"/assets/logo.svg"}`, `{"kind":"endpoint","method":"UI","target":"/fonts/a.woff2"}`}
+	out, dropped := sanitizeFacts("src/pages.ts", nil, json.RawMessage("["+strings.Join(append(append([]string{}, keep...), drop...), ",")+"]"))
+	if dropped != len(drop) {
+		t.Fatalf("dropped %d, want %d: %s", dropped, len(drop), out)
+	}
+	for _, k := range []string{"/pricing.html", "/static/manual.pdf", "/assets/export.csv"} {
+		if !strings.Contains(string(out), k) {
+			t.Errorf("%s was dropped: %s", k, out)
+		}
 	}
 }

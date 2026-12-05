@@ -397,3 +397,17 @@ func (s *Store) ListAllObligations(revisionID int64) ([]ObligationRow, error) {
 	}
 	return out, rows.Err()
 }
+
+// ReopenSatisfiedScanFile sets a satisfied scan_file obligation of the revision
+// back to open, so the file is demanded again. It touches only a satisfied
+// row: an open, claimed, skipped or deferred one belongs to a running worker or
+// to a decision and is left as it is.
+func (s *Store) ReopenSatisfiedScanFile(revisionID int64, path string) error {
+	_, err := s.db.Exec(`UPDATE scan_obligations
+		SET status = 'open', resolved_at = NULL, claimed_at = NULL, claim_expires_at = NULL, defer_reason = NULL
+		WHERE revision_id = ? AND obligation_type = 'scan_file' AND target_key = ? AND status = 'satisfied'`, revisionID, path)
+	if err != nil {
+		return fmt.Errorf("ReopenSatisfiedScanFile: %w", err)
+	}
+	return nil
+}

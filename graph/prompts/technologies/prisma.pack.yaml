@@ -1,0 +1,8 @@
+schema_version: 2
+id: prisma
+language: prisma
+frameworks: [prisma]
+match:
+  exts: [.prisma, .ts]
+  always: [.prisma]
+  contains: [PrismaClient, Prisma]

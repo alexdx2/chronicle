@@ -42,6 +42,8 @@ instructions exactly.
 | Neighborhood around a node | chronicle_subgraph(node_key=...) |
 | Hotspots / complexity / coupling | chronicle_insights() |
 | Graph size / last scan | chronicle_query_stats(), chronicle_scan_status() |
+| Can I rely on the graph for this question? | chronicle_check_answerable(domain=..., target=...) |
+| Record a human decision on a fact (label only, not proof) | chronicle_certify(target_kind, target_key, decision="certified" or "rejected") |
 | Visual dashboard URL | chronicle_admin_url() |
 
 node_key format is layer:type:domain:name — resolve names with chronicle_node_search first.

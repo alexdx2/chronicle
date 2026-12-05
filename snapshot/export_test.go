@@ -340,6 +340,18 @@ func TestFromStore_FiltersEveryDerivedKind(t *testing.T) {
 			t.Fatalf("AddEvidence %s: %v", kind, err)
 		}
 	}
+	for i, extractor := range derivedKinds {
+		source := "git"
+		if i%2 == 0 {
+			source = "file"
+		}
+		if _, err := s.AddEvidence(store.EvidenceRow{
+			TargetKind: "node", NodeID: nodeID, SourceKind: source,
+			ExtractorID: extractor, ExtractorVersion: "1", EvidenceStatus: "valid",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Control: ordinary, non-derived evidence on the same node — proves the
 	// node itself isn't dropped, and that filtering isn't over-eager.
 	if _, err := s.AddEvidence(store.EvidenceRow{
@@ -403,6 +415,16 @@ func TestFromStore_FiltersEveryDerivedKind(t *testing.T) {
 	}
 	if len(nodeA.Evidence) != 1 {
 		t.Errorf("node a Evidence = %+v, want exactly the control entry", nodeA.Evidence)
+	}
+
+	var encoded bytes.Buffer
+	if err := Encode(&encoded, snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, extractor := range derivedKinds {
+		if bytes.Contains(encoded.Bytes(), []byte(`"extractor":"`+extractor+`"`)) {
+			t.Errorf("signal extractor %q survived in graph.jsonl", extractor)
+		}
 	}
 
 	gotEdgeType := map[string]bool{}

@@ -363,3 +363,48 @@ func TestImpactModelSeedUnchangedByFieldEdges(t *testing.T) {
 		t.Errorf("model seed must not set PrecisionNote, got %q", result.PrecisionNote)
 	}
 }
+
+func TestImpactLimitReportsTotalAndAllowsCompleteQuery(t *testing.T) {
+	g := seedImpactGraph(t)
+	limited, err := g.QueryImpact("code:provider:orders:c", ImpactOptions{TopK: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := g.QueryImpact("code:provider:orders:c", ImpactOptions{TopK: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited.Impacts) != 1 || !limited.Truncated || limited.TotalImpacted != len(all.Impacts) || all.Truncated || len(all.Impacts) < 2 {
+		t.Fatalf("limited=%+v all=%+v", limited, all)
+	}
+}
+
+func TestImpactAffectedSurfacePreservedUnderTopK(t *testing.T) {
+	g := setupGraph(t)
+	revID, _ := g.Store().CreateRevision("orders", "", "sha1", "manual", "full", "{}")
+
+	seed := "code:provider:orders:shared"
+	g.UpsertNode(validate.NodeInput{NodeKey: seed, Layer: "code", NodeType: "provider", DomainKey: "orders", Name: "Shared"}, revID)
+	for i := 1; i <= 2; i++ {
+		caller := fmt.Sprintf("code:controller:orders:ctrl%d", i)
+		ep := fmt.Sprintf("contract:endpoint:orders:get:/r%d", i)
+		tp := fmt.Sprintf("contract:topic:orders:topic%d", i)
+		g.UpsertNode(validate.NodeInput{NodeKey: caller, Layer: "code", NodeType: "controller", DomainKey: "orders", Name: fmt.Sprintf("Ctrl%d", i)}, revID)
+		g.UpsertNode(validate.NodeInput{NodeKey: ep, Layer: "contract", NodeType: "endpoint", DomainKey: "orders", Name: fmt.Sprintf("GET /r%d", i)}, revID)
+		g.UpsertNode(validate.NodeInput{NodeKey: tp, Layer: "contract", NodeType: "topic", DomainKey: "orders", Name: fmt.Sprintf("topic%d", i)}, revID)
+		g.UpsertEdge(validate.EdgeInput{FromNodeKey: caller, ToNodeKey: seed, EdgeType: "INJECTS", DerivationKind: "hard", FromLayer: "code", ToLayer: "code"}, revID)
+		g.UpsertEdge(validate.EdgeInput{FromNodeKey: caller, ToNodeKey: ep, EdgeType: "EXPOSES_ENDPOINT", DerivationKind: "hard", FromLayer: "code", ToLayer: "contract"}, revID)
+		g.UpsertEdge(validate.EdgeInput{FromNodeKey: caller, ToNodeKey: tp, EdgeType: "PUBLISHES_TOPIC", DerivationKind: "hard", FromLayer: "code", ToLayer: "contract"}, revID)
+	}
+
+	res, err := g.QueryImpact(seed, ImpactOptions{MaxDepth: 4, TopK: 1})
+	if err != nil {
+		t.Fatalf("QueryImpact: %v", err)
+	}
+	if len(res.Impacts) != 1 || res.TotalImpacted != 2 || !res.Truncated {
+		t.Fatalf("unexpected impact truncation metadata: %+v", res)
+	}
+	if len(res.AffectedSurface.Endpoints) != 2 || len(res.AffectedSurface.Topics) != 2 {
+		t.Fatalf("AffectedSurface lost entries under TopK=1: endpoints=%+v topics=%+v", res.AffectedSurface.Endpoints, res.AffectedSurface.Topics)
+	}
+}

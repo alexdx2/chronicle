@@ -1,7 +1,9 @@
 package manifest_test
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexdx2/chronicle-core/manifest"
 )
@@ -40,5 +42,22 @@ func TestMatchGlob_RealLeakedPaths(t *testing.T) {
 		if manifest.MatchGlob(c.path, c.pat) {
 			t.Errorf("must NOT match: %q vs %q", c.path, c.pat)
 		}
+	}
+}
+
+func TestMatchGlob_ManyGlobstarsFailQuickly(t *testing.T) {
+	done := make(chan bool, 1)
+	go func() {
+		file := strings.Repeat("x/", 40) + "leaf"
+		pattern := strings.Repeat("**/", 10) + "missing"
+		done <- manifest.MatchGlob(file, pattern)
+	}()
+	select {
+	case got := <-done:
+		if got {
+			t.Fatal("a missing suffix matched")
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("glob match exceeded 750ms")
 	}
 }

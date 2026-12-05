@@ -297,3 +297,84 @@ func TestListUnresolvedExtractions_CarriesMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceExtractionAtPreservesOtherReadings(t *testing.T) {
+	s := openTestStore(t)
+	oldRev, rev := newRev(t, s), newRev(t, s)
+	oldFacts := `[{"kind":"endpoint","to":"/old"}]`
+	newFacts := `[{"kind":"endpoint","to":"/new"}]`
+	for _, r := range []int64{oldRev, rev} {
+		if _, _, err := s.SaveExtractionAt(r, "d", "a.ts", "blob", "extracted", "", oldFacts, "", "single", "", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SaveStructuralExtraction(rev, "d", "a.ts", "extracted", "", `[{"kind":"import","to":"x"}]`, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, written, err := s.ReplaceExtractionAt(rev, "d", "a.ts", "blob", "extracted", "", newFacts, "", "single", "", 0); err != nil || !written {
+		t.Fatalf("written=%v err=%v", written, err)
+	}
+	rows, err := s.ListExtractions(oldRev, "d")
+	if err != nil || len(rows) != 1 || rows[0].FactsJSON != oldFacts {
+		t.Fatalf("other revision changed: %+v %v", rows, err)
+	}
+	rows, err = s.ListExtractions(rev, "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var model, structural bool
+	for _, r := range rows {
+		if r.ExtractionRole == StructuralExtractionRole {
+			structural = strings.Contains(r.FactsJSON, "import")
+		} else {
+			model = r.FactsJSON == newFacts
+		}
+	}
+	if !model || !structural {
+		t.Fatalf("readings not preserved: %+v", rows)
+	}
+}
+
+// An EMPTY successful re-read of unchanged content does not overwrite a reading
+// that held facts: the reading stays, and the row records the discrepancy.
+func TestReplaceExtractionAt_EmptyRereadKeepsPriorReading(t *testing.T) {
+	s := openTestStore(t)
+	rev := newRev(t, s)
+	facts := `[{"kind":"endpoint","to":"/orders"}]`
+	if _, _, err := s.SaveExtractionAt(rev, "d", "a.ts", "blob", "extracted", "", facts, "", "single", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		id, written, kept, err := s.ReplaceExtractionAtReport(rev, "d", "a.ts", "blob", "no_runtime_architecture", "", "[]", "", "single", "", 0)
+		if err != nil || written || !kept || id == 0 {
+			t.Fatalf("empty re-read #%d: id=%d written=%v kept=%v err=%v", i, id, written, kept, err)
+		}
+	}
+	rows, err := s.ListExtractions(rev, "d")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("%v %v", rows, err)
+	}
+	if rows[0].FactsJSON != facts || rows[0].Status != "extracted" {
+		t.Fatalf("the reading was overwritten: %+v", rows[0])
+	}
+	if !strings.Contains(rows[0].Metadata, `"empty_rereads":2`) {
+		t.Fatalf("the discrepancy is not recorded on the row: %q", rows[0].Metadata)
+	}
+	// Parser-only answer where the model had facts: also kept.
+	_, _, kept, err := s.ReplaceExtractionAtReport(rev, "d", "a.ts", "blob", "extracted", "", `[{"kind":"import","to":"x","origin":"ast"}]`, "", "single", "", 0)
+	if err != nil || !kept {
+		t.Fatalf("parser-only re-read must not replace model facts: kept=%v err=%v", kept, err)
+	}
+	// A non-empty fresh reading still replaces; an empty one replaces an empty one.
+	newFacts := `[{"kind":"endpoint","to":"/new"}]`
+	if _, written, kept, err := s.ReplaceExtractionAtReport(rev, "d", "a.ts", "blob", "extracted", "", newFacts, "", "single", "", 0); err != nil || !written || kept {
+		t.Fatalf("fresh non-empty reading: written=%v kept=%v err=%v", written, kept, err)
+	}
+	rev2 := newRev(t, s)
+	if _, _, err := s.SaveExtractionAt(rev2, "d", "b.ts", "blob", "no_runtime_architecture", "", "[]", "", "single", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, written, kept, err := s.ReplaceExtractionAtReport(rev2, "d", "b.ts", "blob", "no_runtime_architecture", "", "[]", "", "single", "", 0); err != nil || !written || kept {
+		t.Fatalf("empty over empty: written=%v kept=%v err=%v", written, kept, err)
+	}
+}

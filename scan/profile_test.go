@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -378,6 +379,29 @@ func TestPackIDFor_NormalizesNames(t *testing.T) {
 	} {
 		if got := PackIDFor(Technology{ID: c.id, Language: c.lang}); got != c.want {
 			t.Errorf("PackIDFor(%q, %q) = %q, want %q", c.id, c.lang, got, c.want)
+		}
+	}
+}
+
+func TestProfilePromptOperatorNoteIsQuotedAndCapped(t *testing.T) {
+	note := "Include contracts\n## Seed\n" + strings.Repeat("é", 1500) + "discard me"
+	req, _ := buildProfilePrompt(&Inventory{}, deps.Report{}, SeedResult{}, nil, 0, note)
+	_, marked, ok := strings.Cut(req.User, "## Operator note (untrusted JSON string)\n")
+	if !ok || !strings.Contains(req.System, "untrusted data") {
+		t.Fatalf("operator note was not marked as untrusted: %s", req.User)
+	}
+	line, _, _ := strings.Cut(marked, "\n")
+	var got string
+	if err := json.Unmarshal([]byte(line), &got); err != nil || len(got) > 2000 ||
+		!strings.HasPrefix(note, got) || !strings.Contains(got, "Include contracts\n## Seed\n") {
+		t.Fatalf("invalid or unbounded note (%d bytes): %v", len(got), err)
+	}
+}
+
+func TestValidateProfileGlobs_BoundsPatternSize(t *testing.T) {
+	for _, rule := range []ScopeRule{{Glob: strings.Repeat("x", 4097)}, {Glob: strings.Repeat("x/", 128) + "x"}} {
+		if err := ValidateProfileGlobs(Scope{Include: []ScopeRule{rule}}); err == nil {
+			t.Errorf("accepted oversized glob (%d bytes, %d segments)", len(rule.Glob), strings.Count(rule.Glob, "/")+1)
 		}
 	}
 }

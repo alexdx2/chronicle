@@ -3,6 +3,7 @@ package scan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,10 +13,14 @@ import (
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/graph/prompts"
+	"github.com/alexdx2/chronicle-core/headless"
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
 )
+
+// ErrProfilePending stops a build before extraction while a profile is reviewed.
+var ErrProfilePending = errors.New("profile awaiting approval")
 
 // ProfileOptions steer the profile layer of a snapshot build.
 type ProfileOptions struct {
@@ -30,27 +35,43 @@ type ProfileOptions struct {
 	// ForceReprofile asks the model on an incremental build although no
 	// manifest or top-level directory changed.
 	ForceReprofile bool
+	// OperatorNote is review feedback for a fresh model profile.
+	OperatorNote string
+	// Fixed is an externally selected profile. A committed domain manifest
+	// still owns its scope.
+	Fixed *ProfileFile
+	// OnFixedPacks may author explicitly requested new packs. The callback
+	// receives a copy of only those requests, and its changes to that copy
+	// do not change the fixed profile.
+	OnFixedPacks func(context.Context, *Profile) (*prompts.Catalog, error)
+	// OnPrepared sees the effective profile and deterministic observations after
+	// pack authoring and manifest preparation, before any extraction. An error
+	// ends the build, including ErrProfilePending for a planned stop.
+	OnPrepared func(context.Context, ProfileFile, ProfileObservation) error
 	// OnProfile is called once after the profile is known and before
 	// extraction. The caller may author packs for technologies with Pack ==
 	// "new" (changing p) and return the catalog to extract with (nil = keep).
-	// Errors are recorded as a limitation, never fatal.
+	// ErrProfilePending stops the build. Other errors are recorded as limitations.
 	OnProfile func(ctx context.Context, p *Profile) (*prompts.Catalog, error)
 }
 
 // profileStage is what the layers before the scan settled: inventory,
 // dependencies, profile, catalog.
 type profileStage struct {
-	inv         *Inventory
-	deps        deps.Report
-	file        ProfileFile
-	catalog     *prompts.Catalog
-	limitations []string
+	fixedPackIDs []string
+	inv          *Inventory
+	deps         deps.Report
+	file         ProfileFile
+	catalog      *prompts.Catalog
+	limitations  []string
 	// writeManifest, when set, writes the profiled manifest (the tree has none
 	// and the profile is fresh); nil leaves the base's manifest or the bootstrap.
 	writeManifest func(manPath string) error
 	// scopeFromBase: the base's manifest, not the profile, scopes this build
 	// (finish copies that scope into profile.json, source "base").
 	scopeFromBase bool
+	fixed         bool
+	seed          Profile
 }
 
 // buildProfileStage runs inventory, dependencies and the profile decision.
@@ -60,7 +81,7 @@ type profileStage struct {
 // resume, when set, is the profile a restored build state saved: it is used
 // as is (no model call, no OnProfile), so the restored manifest matches it.
 func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string, base *Base, treeHasManifest bool, resume *stateProfile) (*profileStage, error) {
-	st := &profileStage{}
+	st := &profileStage{fixed: in.Profile.Fixed != nil}
 	opts := in.Profile
 
 	st.catalog = opts.Catalog
@@ -71,14 +92,17 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 			st.limitations = append(st.limitations, "project packs: "+err.Error())
 		}
 	}
+	in.stage("inventory")
 	inv, err := BuildInventory(wt, defaultMaxFileBytes)
 	if err != nil {
 		return nil, err
 	}
 	st.inv = inv
+	in.stage("dependencies")
 	if st.deps, err = deps.Scan(wt, inv.Manifests); err != nil {
 		return nil, err
 	}
+	in.stage("profile")
 	topDirs := SortedTopDirs(inv)
 
 	var prev *ProfileFile
@@ -105,6 +129,9 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 		(full || prev == nil || opts.ForceReprofile || manifestsChanged)
 
 	seed := Seed(wt, inv.Paths())
+	if opts.OnPrepared != nil {
+		st.seed = SeedProfile(seed, st.deps)
+	}
 	pf := ProfileFile{Deps: st.deps, TopDirs: topDirs, ProfiledAt: in.Sha}
 	fresh := true
 	scopeAdjusted := false
@@ -113,6 +140,11 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 		pf.Seeded, pf.SeedReason, pf.ProfiledAt = p.Seeded, p.SeedReason, p.ProfiledAt
 	}
 	switch {
+	case st.fixed:
+		inheritPrev(&pf, opts.Fixed)
+		pf.Limitations = opts.Fixed.Limitations
+		pf.FixedPacks = true
+
 	case resume != nil:
 		fresh = false
 		inheritPrev(&pf, &resume.File)
@@ -123,7 +155,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 		if wb, ok := opts.Backend.(llm.WindowedBackend); ok {
 			window = wb.ContextWindow()
 		}
-		req, dropped := BuildProfilePrompt(inv, st.deps, seed, st.catalog.Metas(), window)
+		req, dropped := buildProfilePrompt(inv, st.deps, seed, st.catalog.Metas(), window, opts.OperatorNote)
 		if dropped > 0 {
 			note := fmt.Sprintf("profile prompt truncated: %d dependency lines dropped", dropped)
 			pf.Limitations = append(pf.Limitations, note)
@@ -134,7 +166,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, cerr
 			}
-			if prev != nil && !full {
+			if prev != nil && !full && opts.OnPrepared == nil {
 				// Nothing better than the base's profile (and its manifest).
 				fresh = false
 				inheritPrev(&pf, prev)
@@ -144,6 +176,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 			st.seedProfile(&pf, seed, rerr.Error())
 			break
 		}
+		verifyModelEvidence(wt, inv, p.Technologies)
 		pf.Profile = p
 		pf.ScopeSource = "model"
 		if !treeHasManifest {
@@ -179,15 +212,60 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 	}
 	if treeHasManifest {
 		pf.ScopeSource, pf.ScopeProposed = "repo", nil
+	} else if st.fixed && pf.ScopeSource == "repo" {
+		pf.ScopeSource = "approved"
 	}
-	if !fresh {
+	if !fresh && !st.fixed {
 		// The profile was decided by an earlier build; a pack that appeared
 		// since (authored by another repository, enabled by hand) applies now.
 		AdoptCatalogPacks(&pf.Profile, st.catalog)
 	}
 
-	if fresh && opts.OnProfile != nil {
+	in.stage("packs")
+	if st.fixed {
+		if opts.OnFixedPacks != nil {
+			requests := &Profile{}
+			for _, t := range pf.Profile.Technologies {
+				if t.Pack == "new" {
+					requests.Technologies = append(requests.Technologies, t)
+				}
+			}
+			if len(requests.Technologies) > 0 {
+				cat, err := opts.OnFixedPacks(ctx, requests)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if err != nil {
+					st.limitations = append(st.limitations, "pack authoring: "+err.Error())
+				}
+				if cat != nil {
+					st.catalog = cat
+				}
+			}
+		}
+		st.fixedPackIDs = techIDs(pf.Profile)
+		for _, tech := range pf.Profile.Technologies {
+			if tech.Pack == "" || tech.Pack == "new" {
+				id := PackIDFor(tech)
+				if _, ok := st.catalog.Get(id); ok {
+					st.fixedPackIDs = append(st.fixedPackIDs, id)
+				}
+			}
+		}
+		for _, ref := range opts.Fixed.Packs {
+			st.fixedPackIDs = append(st.fixedPackIDs, ref.ID)
+		}
+		// Restrict both the prompt packs and the catalog's declarative rules.
+		selected := prompts.NewCatalog()
+		for _, pack := range st.catalog.ForTech(st.fixedPackIDs) {
+			selected.Add(pack)
+		}
+		st.catalog = selected
+	} else if fresh && opts.OnProfile != nil {
 		cat, herr := opts.OnProfile(ctx, &pf.Profile)
+		if errors.Is(herr, ErrProfilePending) {
+			return nil, herr
+		}
 		if herr != nil {
 			st.limitations = append(st.limitations, "pack authoring: "+herr.Error())
 		}
@@ -200,7 +278,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 	// the profile is new: the model answered, or a full scan (which has no
 	// manifest to keep). An incremental build never replaces the base's
 	// manifest by the seed.
-	if (fresh && !treeHasManifest && (full || !pf.Seeded)) || scopeAdjusted {
+	if (fresh && !treeHasManifest && (st.fixed || full || !pf.Seeded)) || scopeAdjusted {
 		cfg, tech := ScopeToScanConfig(pf.Profile.Scope), techIDs(pf.Profile)
 		// The infrastructure the dependencies name rides along, as in the
 		// bootstrap manifest: a profiled manifest must not lose Kafka.
@@ -275,9 +353,45 @@ func (st *profileStage) seedProfile(pf *ProfileFile, seed SeedResult, reason str
 
 // finish completes profile.json after the scan: the layer checks and the packs
 // the build's manifest technologies resolved to. It returns the file's bytes.
-func (st *profileStage) finish(manPath string, checks []LayerCheck) ([]byte, []string, error) {
+func (st *profileStage) finish(wt, manPath string, checks []LayerCheck) ([]byte, []string, error) {
 	pf := &st.file
 	pf.Checks = checks
+	st.effectiveProfile(manPath, pf)
+	ids := make([]string, 0, len(pf.Packs))
+	for _, pack := range pf.Packs {
+		ids = append(ids, pack.ID)
+	}
+	pf.PackMatchers = headless.NewGuide(st.catalog, ids).PackMatchers()
+	pf.PackFiles, pf.CoreOnlyFiles = st.packCounts(wt, manPath, pf.Packs)
+	b, err := json.MarshalIndent(pf, "", "  ")
+	return b, checkLimitations(checks), err
+}
+
+// packCounts measures, over the files the manifest at manPath scans, how many
+// files each of the packs applies to and how many get only the core guide.
+func (st *profileStage) packCounts(wt, manPath string, packs []prompts.PackRef) ([]PackFileCount, *int) {
+	m, err := manifest.LoadFile(manPath)
+	if err != nil || st.inv == nil {
+		return nil, nil
+	}
+	var files []string
+	for _, f := range st.inv.Files {
+		if !st.inv.skipped[f.Path] {
+			files = append(files, f.Path)
+		}
+	}
+	ids := make([]string, 0, len(packs))
+	for _, p := range packs {
+		ids = append(ids, p.ID)
+	}
+	counts, core := CountPackFiles(wt, scopedFiles(m, files), st.catalog, ids)
+	if counts == nil {
+		counts = []PackFileCount{}
+	}
+	return counts, &core
+}
+
+func (st *profileStage) effectiveProfile(manPath string, pf *ProfileFile) {
 	var tech []string
 	if m, err := manifest.LoadFile(manPath); err == nil {
 		tech = m.Tech
@@ -290,9 +404,12 @@ func (st *profileStage) finish(manPath string, checks []LayerCheck) ([]byte, []s
 	// The packs applied are the manifest's technologies and the profile's
 	// pack choices (the same list for a profiled manifest; a tree manifest or
 	// an inherited one gains the profile's later choices this way).
-	pf.Packs = prompts.Refs(st.catalog.ForTech(append(tech, techIDs(pf.Profile)...)))
-	b, err := json.MarshalIndent(pf, "", "  ")
-	return b, checkLimitations(checks), err
+	if st.fixed {
+		tech = st.fixedPackIDs // a committed manifest owns scope, but the fixed profile chooses packs
+	} else {
+		tech = append(tech, techIDs(pf.Profile)...)
+	}
+	pf.Packs = prompts.Refs(st.catalog.ForTech(tech))
 }
 
 func scopeOf(c *manifest.ScanConfig) Scope {
@@ -312,7 +429,7 @@ func techIDs(p Profile) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, t := range p.Technologies {
-		if t.Pack != "" && t.Pack != "new" && !seen[t.Pack] {
+		if t.Pack != "" && t.Pack != "new" && t.Pack != "none" && !seen[t.Pack] {
 			seen[t.Pack] = true
 			out = append(out, t.Pack)
 		}

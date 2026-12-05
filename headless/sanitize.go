@@ -3,19 +3,54 @@ package headless
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/alexdx2/chronicle-core/deps"
+	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
 	"github.com/alexdx2/chronicle-core/verify"
 )
 
+var (
+	compiledSanitizeRegexMu sync.RWMutex
+	compiledSanitizeRegex   = map[string]*regexp.Regexp{}
+)
+
+func getSanitizeRegex(pattern string) (*regexp.Regexp, error) {
+	compiledSanitizeRegexMu.RLock()
+	re, ok := compiledSanitizeRegex[pattern]
+	compiledSanitizeRegexMu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	compiledSanitizeRegexMu.Lock()
+	compiledSanitizeRegex[pattern] = re
+	compiledSanitizeRegexMu.Unlock()
+	return re, nil
+}
+
 // manifestFile reports whether path is a package/build manifest, the only kind
 // of file the fact schema lets emit declares_service and dependency.
 func manifestFile(path string) bool {
+	return manifestFileWithRules(path, nil)
+}
+
+// manifestFileWithRules is manifestFile plus the manifest names a pack
+// declares. A pack may add a manifest the built-in list and the deps pass do
+// not know; it may not widen what deps.IsManifest already owns (the dependency
+// pass reads those, and declares_service from them stays the built-in list's
+// call), so such a name is ignored here.
+func manifestFileWithRules(path string, packManifests []string) bool {
 	base := strings.ToLower(filepath.Base(path))
 	switch base {
 	case "package.json", "go.mod", "pyproject.toml", "setup.py", "setup.cfg", "pipfile", "pom.xml",
@@ -26,28 +61,36 @@ func manifestFile(path string) bool {
 	if strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") {
 		return true
 	}
-	switch strings.ToLower(filepath.Ext(base)) {
+	ext := strings.ToLower(filepath.Ext(base))
+	switch ext {
 	case ".csproj", ".fsproj", ".vbproj":
 		return true
+	}
+	if deps.IsManifest(path) {
+		return false
+	}
+	for _, m := range packManifests {
+		ml := strings.ToLower(strings.TrimSpace(m))
+		if ml != "" && (base == ml || ext == ml) {
+			return true
+		}
 	}
 	return false
 }
 
 var (
-	tsDeclRe       = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?(?:interface|type)[ \t]+([A-Za-z_$][\w$]*)`)
-	tsTypeImportRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+type[ \t]*\{([^}]*)\}`)
-	tsInlineTypeRe = regexp.MustCompile(`\btype[ \t]+([A-Za-z_$][\w$]*)(?:[ \t]+as[ \t]+([A-Za-z_$][\w$]*))?`)
+	tsInlineTypeImportBlockRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]*\{([^}]*)\}`)
+	tsInlineTypeRe            = regexp.MustCompile(`\btype[ \t]+([A-Za-z_$][\w$]*)(?:[ \t]+as[ \t]+([A-Za-z_$][\w$]*))?`)
 )
 
-// tsTypeNames returns the names a JS/TS file declares or imports purely as types
-// (interface, type alias, `import type`, `import { type X }`). A type is not a
-// service, provider or persisted model, whatever the model says.
-func tsTypeNames(content []byte) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range tsDeclRe.FindAllSubmatch(content, -1) {
-		out[string(m[1])] = true
+// typeDeclNamesWithRules extracts local type-only declarations and type imports
+// driven by the matching Technology Pack v2 sanitize rules.
+func typeDeclNamesWithRules(content []byte, rules prompts.PackSanitizeV2) map[string]bool {
+	if len(rules.TypeDeclPatterns) == 0 && !rules.InlineTypeImports {
+		return nil
 	}
-	addList := func(list string, inline bool) {
+	out := map[string]bool{}
+	addBraceList := func(list string, inline bool) {
 		for _, part := range strings.Split(list, ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
@@ -66,14 +109,32 @@ func tsTypeNames(content []byte) map[string]bool {
 				continue
 			}
 			fields := strings.Fields(part)
-			out[fields[len(fields)-1]] = true // `X as Y` binds Y
+			if len(fields) > 0 {
+				out[fields[len(fields)-1]] = true // `X as Y` binds Y
+			}
 		}
 	}
-	for _, m := range tsTypeImportRe.FindAllSubmatch(content, -1) {
-		addList(string(m[1]), false)
+	for _, pat := range rules.TypeDeclPatterns {
+		re, err := getSanitizeRegex(pat)
+		if err != nil {
+			continue
+		}
+		isList := strings.Contains(pat, `\{`)
+		for _, m := range re.FindAllSubmatch(content, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			if isList {
+				addBraceList(string(m[1]), false)
+			} else {
+				out[string(m[1])] = true
+			}
+		}
 	}
-	for _, m := range regexp.MustCompile(`(?m)^[ \t]*import[ \t]*\{([^}]*)\}`).FindAllSubmatch(content, -1) {
-		addList(string(m[1]), true)
+	if rules.InlineTypeImports {
+		for _, m := range tsInlineTypeImportBlockRe.FindAllSubmatch(content, -1) {
+			addBraceList(string(m[1]), true)
+		}
 	}
 	return out
 }
@@ -93,14 +154,6 @@ func typeFact(kind string, f map[string]any, types map[string]bool) bool {
 	return false
 }
 
-func jsLike(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
-		return true
-	}
-	return false
-}
-
 func startsLower(s string) bool {
 	r := []rune(strings.TrimSpace(s))
 	return len(r) > 0 && unicode.IsLower(r[0])
@@ -111,40 +164,106 @@ func absoluteURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
-// sanitizeFacts enforces the schema rules that models break regardless of how
-// the prompt words them, so a wrong fact never reaches the graph:
-//   - declares_service and dependency come from manifest files only;
-//   - dependency and publishes_package from a manifest the deps pass reads
-//     (package.json, csproj, go.mod, ...) are dropped: that pass owns them;
-//   - an absolute URL is an outbound http_call, never an endpoint (inbound route)
-//     or calls_endpoint (internal route path);
-//   - calls_service, injects, provides, uses_model, model and model_relation
-//     pointing at a TS interface or type alias declared or type-imported in the
-//     same file are about a type, not a service or a persisted model;
-//   - injects in a JS/TS file whose target starts with a lowercase letter names an
-//     imported function or constant, not a provider (providers are classes);
-//   - calls_service whose target is the called function itself (to == method) is
-//     a plain function call, not a call to a service.
-//
-// It returns the facts to store and how many were dropped. Rewritten facts are
-// not counted as dropped. Facts that need no change keep their original bytes.
+// loopbackURL reports whether s is an absolute URL whose host is exactly
+// localhost, 127.0.0.1 or ::1 ("http://localhost.example.com" is not).
+func loopbackURL(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+// genericLoopbackPaths are routes nearly every service serves and nearly every
+// service calls on its neighbours: a gateway that serves GET /health and calls
+// http://localhost:4000/health on a downstream makes a real call, so these
+// paths never identify a handler echoing its own route.
+var genericLoopbackPaths = map[string]bool{
+	"": true, "/": true, "/health": true, "/healthz": true, "/ready": true, "/readyz": true,
+	"/live": true, "/livez": true, "/metrics": true, "/ping": true, "/status": true, "/version": true,
+}
+
+// selfLoopback reports whether target is a loopback URL whose path is one of
+// the routes this very file serves (routes: the paths of its relative endpoint
+// facts) and is not a generic path (genericLoopbackPaths). That is a handler
+// echoing its own route: a model mistaking the served route for an outbound
+// call. The port is not compared: only the path says what the model confused.
+// A loopback call to anything else (a Dapr or other sidecar on localhost, a
+// neighbouring local process, a downstream's /health) is a real outbound call
+// and is kept.
+func selfLoopback(target string, routes map[string]bool) bool {
+	if len(routes) == 0 || !loopbackURL(target) {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(target))
+	if err != nil {
+		return false
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if genericLoopbackPaths[strings.ToLower(p)] {
+		return false
+	}
+	return routes[p]
+}
+
+// sanitizeFacts enforces schema invariants plus Technology Pack v2 sanitize rules
+// using the built-in catalog.
 func sanitizeFacts(path string, content []byte, facts json.RawMessage) (json.RawMessage, int) {
+	return SanitizeFactsWithCatalog(builtinSanitizeCatalog(), path, content, facts)
+}
+
+var (
+	builtinSanitizeOnce sync.Once
+	builtinSanitizeCat  *prompts.Catalog
+)
+
+// builtinSanitizeCatalog is the built-in catalog, built once. A run sanitizes
+// with its own catalog (SanitizeFactsWithCatalog), never with this.
+func builtinSanitizeCatalog() *prompts.Catalog {
+	builtinSanitizeOnce.Do(func() { builtinSanitizeCat = prompts.BuiltinCatalog() })
+	return builtinSanitizeCat
+}
+
+// SanitizeFactsWithCatalog enforces universal fact_schema invariants together
+// with declarative PackSanitizeV2 rules from cat matching path.
+func SanitizeFactsWithCatalog(cat *prompts.Catalog, path string, content []byte, facts json.RawMessage) (json.RawMessage, int) {
 	var items []json.RawMessage
 	if json.Unmarshal(facts, &items) != nil {
 		return facts, 0
 	}
-	manifest := manifestFile(path)
-	depsOwned := deps.IsManifest(path)
-	var types map[string]bool
-	if jsLike(path) {
-		types = tsTypeNames(content)
+	if cat == nil {
+		cat = builtinSanitizeCatalog()
 	}
+	rules := cat.SanitizeRulesFor(path)
+	manifest := manifestFileWithRules(path, rules.ManifestBasenames)
+	depsOwned := deps.IsManifest(path)
+	types := typeDeclNamesWithRules(content, rules)
 	commented, _ := srccomment.Mask(path, content)
+
+	routes := map[string]bool{} // routes this file serves, from its own endpoint facts
+	parsedItems := make([]map[string]any, len(items))
+	for i, raw := range items {
+		var f map[string]any
+		if json.Unmarshal(raw, &f) == nil {
+			parsedItems[i] = f
+			if k, _ := f["kind"].(string); k == "endpoint" {
+				t, _ := f["target"].(string)
+				if t != "" && !absoluteURL(t) {
+					routes[strings.TrimRight(t, "/")] = true
+				}
+			}
+		}
+	}
+
 	out := make([]json.RawMessage, 0, len(items))
 	dropped, changed := 0, false
-	for _, raw := range items {
-		var f map[string]any
-		if json.Unmarshal(raw, &f) != nil {
+	for i, raw := range items {
+		f := parsedItems[i]
+		if f == nil {
 			out = append(out, raw)
 			continue
 		}
@@ -161,18 +280,28 @@ func sanitizeFacts(path string, content []byte, facts json.RawMessage) (json.Raw
 			dropped++
 			changed = true
 			continue
+		case kind == "endpoint" && graph.IsStaticAssetEndpointPath(strings.TrimSpace(str("method")+" "+firstNonEmpty(str("target"), str("to"), str("name")))):
+			dropped++
+			changed = true
+			continue
 		case (kind == "endpoint" || kind == "calls_endpoint") && absoluteURL(str("target")):
+			// An absolute URL is an outbound call, never a route: rewritten, not
+			// dropped, loopback or not (as before the loopback rule existed).
 			f["kind"] = "http_call"
 			b, err := json.Marshal(f)
 			if err == nil {
 				raw = b
 				changed = true
 			}
+		case kind == "http_call" && rules.StripHandlerLoopback && selfLoopback(firstNonEmpty(str("target"), str("to"), str("name")), routes):
+			dropped++
+			changed = true
+			continue
 		case types != nil && typeFact(kind, f, types):
 			dropped++
 			changed = true
 			continue
-		case kind == "injects" && jsLike(path) && startsLower(str("to")):
+		case kind == "injects" && rules.RejectLowercaseInjects && startsLower(str("to")):
 			dropped++
 			changed = true
 			continue
@@ -195,6 +324,15 @@ func sanitizeFacts(path string, content []byte, facts json.RawMessage) (json.Raw
 		return facts, 0
 	}
 	return b, dropped
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // commentedOut says whether the source lines a fact points at are all inside
@@ -350,4 +488,19 @@ func lineInComment(content []byte, mask []bool, line int) bool {
 		}
 	}
 	return seen
+}
+
+// ValidateTrialAnswer applies the production answer parser and fact cleaning to
+// pack trial output. It does not claim that surviving facts are semantically true.
+func ValidateTrialAnswer(path string, content []byte, answer string) (int, error) {
+	parsed, err := parseAnswer(answer)
+	if err != nil {
+		return 0, err
+	}
+	clean, _ := sanitizeFacts(path, content, parsed.Facts)
+	raw, _, err := graph.CleanModelFacts(string(clean), false)
+	if err != nil {
+		return 0, err
+	}
+	return countFacts(json.RawMessage(raw)), nil
 }

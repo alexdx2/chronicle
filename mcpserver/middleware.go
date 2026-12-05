@@ -22,7 +22,10 @@ const serverInstructions = `Chronicle is an evidence-backed knowledge graph of t
 
 START HERE: call chronicle_command(command="help") to list workflows, then chronicle_command(command="<name>") and follow the returned instructions exactly. Do NOT call scan-pipeline tools (chronicle_scan_*, chronicle_import_*, chronicle_commit_scan_outbox, chronicle_resolve_extractions, chronicle_revision_create) outside those instructions — calling them cold corrupts scan state.
 
-QUERY TOOLS (safe to call directly, anytime): chronicle_node_search, chronicle_query_deps, chronicle_query_reverse_deps, chronicle_impact, chronicle_query_path, chronicle_subgraph, chronicle_insights, chronicle_query_stats, chronicle_admin_url, chronicle_dashboard_state.
+QUERY TOOLS (safe to call directly, anytime): chronicle_node_search, chronicle_query_deps, chronicle_query_reverse_deps, chronicle_impact, chronicle_query_path, chronicle_subgraph, chronicle_insights, chronicle_query_stats, chronicle_check_answerable, chronicle_admin_url, chronicle_dashboard_state.
+
+chronicle_check_answerable: preflight before relying on an answer. It reports freshness against git HEAD, files that failed or were never read, scan runs that did not finish, extractions not yet resolved and evidence gaps; answerable is true only when it found none of them.
+chronicle_certify: records a human decision (certified or rejected) on a node or edge. It is a label, not proof: it does not change trust scores or fact quality, a rejection does not remove the fact from query results, and a certification whose underlying evidence is gone reads certified_stale.
 
 If the user refers to what they see in the dashboard ("this node", "here", "the red one"), call chronicle_dashboard_state first.
 
@@ -158,7 +161,13 @@ func autoDiscover(s *store.Store, resultJSON string) {
 	noEvidenceCount := 0
 	for _, n := range nodes {
 		evidence, _ := s.ListEvidenceByNode(n.NodeID)
-		if len(evidence) == 0 {
+		observed := 0
+		for _, ev := range evidence {
+			if store.IsObservationRow(ev) {
+				observed++
+			}
+		}
+		if observed == 0 {
 			noEvidenceCount++
 		}
 	}

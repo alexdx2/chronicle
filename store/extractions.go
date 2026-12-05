@@ -82,20 +82,50 @@ func (s *Store) SaveExtractionWithOutcome(revisionID int64, domainKey, filePath,
 // bytes (the working tree was edited mid-run) is a reading of other content.
 // Deduping against either discarded the model's answer for the file.
 func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int) (int64, bool, error) {
+	id, written, _, err := s.saveExtractionAt(revisionID, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup, voteIndex, false)
+	return id, written, err
+}
+
+// ReplaceExtractionAt accepts a successful fresh reading of unchanged content.
+// Failed attempts keep the prior reading; other revisions and extraction roles
+// retain their independent readings.
+//
+// An EMPTY successful re-read (no model fact where the stored reading of the
+// same revision and blob holds some) never overwrites that reading: it is kept,
+// and the discrepancy is recorded on its row (metadata.empty_rereads, a count).
+// ReplaceExtractionAtReport tells the caller when that happened.
+func (s *Store) ReplaceExtractionAt(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int) (int64, bool, error) {
+	id, written, _, err := s.ReplaceExtractionAtReport(revisionID, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup, voteIndex)
+	return id, written, err
+}
+
+// ReplaceExtractionAtReport is ReplaceExtractionAt that also reports keptPrior:
+// the new reading was empty, the stored one held facts and was kept (written is
+// false then, and the stored row's metadata.empty_rereads was incremented).
+func (s *Store) ReplaceExtractionAtReport(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int) (id int64, written, keptPrior bool, err error) {
+	return s.saveExtractionAt(revisionID, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup, voteIndex, true)
+}
+
+func (s *Store) saveExtractionAt(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int, replace bool) (id int64, written, keptPrior bool, err error) {
+	id, written, keptPrior, err = s.saveExtractionAtInner(revisionID, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup, voteIndex, replace)
+	return
+}
+
+func (s *Store) saveExtractionAtInner(revisionID int64, domainKey, filePath, blobSHA, status, fromType, factsJSON, errorMessage, role, voteGroup string, voteIndex int, replace bool) (int64, bool, bool, error) {
 	if factsJSON == "" {
 		factsJSON = "[]"
 	}
 
-	insert := func() (int64, bool, error) {
+	insert := func() (int64, bool, bool, error) {
 		res, err := s.db.Exec(`
 			INSERT INTO scan_extractions (revision_id, domain_key, file_path, blob_sha, status, from_type, extraction_role, vote_group, vote_index, facts_json, error_message)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, revisionID, domainKey, filePath, blobSHA, status, fromType, role, voteGroup, voteIndex, factsJSON, nullableStr(errorMessage))
 		if err != nil {
-			return 0, false, fmt.Errorf("SaveExtraction: %w", err)
+			return 0, false, false, fmt.Errorf("SaveExtraction: %w", err)
 		}
 		id, err := res.LastInsertId()
-		return id, true, err
+		return id, true, false, err
 	}
 
 	// llm_vote: always INSERT (no dedup — each vote is independent)
@@ -118,9 +148,9 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 			_, uerr := s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = ?, error_message = ? WHERE extraction_id = ?`,
 				factsJSON, fromType, status, nullableStr(errorMessage), existingID)
 			if uerr != nil {
-				return 0, false, fmt.Errorf("SaveExtraction: %w", uerr)
+				return 0, false, false, fmt.Errorf("SaveExtraction: %w", uerr)
 			}
-			return existingID, true, nil
+			return existingID, true, false, nil
 		}
 		return insert()
 	}
@@ -139,12 +169,27 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 		ORDER BY extraction_id DESC LIMIT 1
 	`, domainKey, filePath, revisionID, blobSHA).Scan(&existingID, &existingFacts)
 	if err == nil {
+		if replace && (status == "extracted" || status == "no_runtime_architecture" || status == "config_only" || status == "type_only") {
+			if emptyRereadOf(existingFacts, factsJSON) {
+				// The fresh reading found nothing where the stored one found
+				// something: keep what was read, and say so on its row.
+				if _, err := s.db.Exec(`UPDATE scan_extractions SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.empty_rereads', COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.empty_rereads'), 0) + 1) WHERE extraction_id = ?`, existingID); err != nil {
+					return 0, false, false, fmt.Errorf("record empty re-read: %w", err)
+				}
+				return existingID, false, true, nil
+			}
+			_, err := s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = ?, extraction_role = ?, error_message = NULL, metadata = '{}' WHERE extraction_id = ?`, factsJSON, fromType, status, role, existingID)
+			if err != nil {
+				return 0, false, false, fmt.Errorf("replace extraction: %w", err)
+			}
+			return existingID, true, false, nil
+		}
 		if factsJSON == "[]" || factsJSON == "" {
-			return existingID, false, nil
+			return existingID, false, false, nil
 		}
 		if existingFacts == "[]" || existingFacts == "" {
 			s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = 'extracted', extraction_role = ? WHERE extraction_id = ?`, factsJSON, fromType, role, existingID)
-			return existingID, true, nil
+			return existingID, true, false, nil
 		}
 		// A stored row that holds no model fact is the parser's placeholder,
 		// not a reading to protect: the model's answer replaces it in place and
@@ -152,9 +197,9 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 		// already holds a model fact keeps first-writer-wins below.
 		if !holdsModelFact(existingFacts) && holdsModelFact(factsJSON) {
 			if _, err := s.db.Exec(`UPDATE scan_extractions SET facts_json = ?, from_type = ?, status = 'extracted', extraction_role = ? WHERE extraction_id = ?`, factsJSON, fromType, role, existingID); err != nil {
-				return 0, false, fmt.Errorf("SaveExtraction: replace parser-only row: %w", err)
+				return 0, false, false, fmt.Errorf("SaveExtraction: replace parser-only row: %w", err)
 			}
-			return existingID, true, nil
+			return existingID, true, false, nil
 		}
 		// Same primary fact kind already stored for this file — dedup.
 		//
@@ -174,7 +219,7 @@ func (s *Store) SaveExtractionAt(revisionID int64, domainKey, filePath, blobSHA,
 				LIMIT 1
 			`, domainKey, filePath, revisionID, blobSHA, "%\"kind\":\""+primaryKind+"\"%").Scan(&existingWithKind)
 			if existingWithKind > 0 {
-				return existingWithKind, false, nil
+				return existingWithKind, false, false, nil
 			}
 		}
 	}
@@ -817,6 +862,24 @@ func (s *Store) GetScanCoverage(revisionID int64, domainKey string) (total, extr
 		}
 	}
 	return total, extracted, noArch, skipped, errored, rows.Err()
+}
+
+// emptyRereadOf reports whether a new reading is empty where the stored one is
+// not: the new one holds no model fact (nothing, or only the parser's), and the
+// stored one holds a model fact or, when the new one is literally empty, any
+// fact at all. Replacing then would lose what was read.
+func emptyRereadOf(storedFacts, newFacts string) bool {
+	if holdsModelFact(newFacts) {
+		return false
+	}
+	if holdsModelFact(storedFacts) {
+		return true
+	}
+	var stored, fresh []json.RawMessage
+	if json.Unmarshal([]byte(storedFacts), &stored) != nil || json.Unmarshal([]byte(newFacts), &fresh) != nil {
+		return false
+	}
+	return len(fresh) == 0 && len(stored) > 0
 }
 
 // holdsModelFact reports whether a facts_json value holds at least one fact

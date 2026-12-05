@@ -152,6 +152,7 @@ var QueryToolNames = []string{
 	"chronicle_review_report",
 	"chronicle_wiki_federated",
 	"chronicle_wiki_page",
+	"chronicle_check_answerable",
 }
 
 // uiLayer is the non-code layer a report breaks out. "code" is the scan

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/alexdx2/chronicle-core/extract/deterministic"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
@@ -1023,5 +1025,96 @@ func TestRun_EvidenceCarriesModel(t *testing.T) {
 	}
 	if scan == 0 {
 		t.Fatal("no chronicle-scan evidence found on the endpoint nodes")
+	}
+}
+
+func TestRun_ContextChangeReplacesFactsAtSameHead(t *testing.T) {
+	e := newRunEnv(t)
+	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a", "/b")}}
+	write(t, e.root, "src/ctrl.ts", "// GET /a GET /b\n")
+	commitAll(t, e.root, "ctrl")
+	e.newHead(t)
+	in := e.input(b, "src/ctrl.ts")
+	in.VersionSuffix = ":context-v1"
+	if _, err := Run(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	in.VersionSuffix = ":context-v2"
+	in.Backend = errBackend{}
+	if _, err := Run(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if _, active := activeNodeByName(t, e, "endpoint", "/b"); !active {
+		t.Fatal("failed reread lost previous facts")
+	}
+	b.set("src/ctrl.ts", endpointsAnswer("/a"))
+	in.Backend = b
+	if _, err := Run(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if _, active := activeNodeByName(t, e, "endpoint", "/b"); active {
+		t.Fatal("context change retained obsolete endpoint /b")
+	}
+	if _, active := activeNodeByName(t, e, "endpoint", "/a"); !active {
+		t.Fatal("context change lost endpoint /a")
+	}
+	res, err := Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Files) != 0 {
+		t.Fatalf("unchanged context reread files: %+v", res.Files)
+	}
+	in.VersionSuffix = ":context-v3"
+	b.set("src/ctrl.ts", `{"status":"no_runtime_architecture","facts":[]}`)
+	if _, err := Run(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	// An EMPTY successful re-read of the same revision and blob does not
+	// overwrite the reading that held facts (it is recorded as a discrepancy).
+	if _, active := activeNodeByName(t, e, "endpoint", "/a"); !active {
+		t.Fatal("empty fresh answer overwrote the reading that held endpoint /a")
+	}
+}
+
+// The run sanitizes with the run's own catalog: a project .pack.yaml's
+// sanitize rules apply in a real Run (they used to apply only in conformance).
+func TestRun_SanitizesWithProjectPackRules(t *testing.T) {
+	e := newRunEnv(t)
+	write(t, e.root, "src/w.ts", "// marker: Widget\nexport class Gadget {}\n")
+	commitAll(t, e.root, "w")
+	e.newHead(t)
+	answer := `{"status":"extracted","from_type":"service","facts":[` +
+		`{"kind":"injects","from":"Gadget","to":"Widget"},{"kind":"injects","from":"Gadget","to":"Sprocket"}]}`
+	run := func(cat *prompts.Catalog) *RunResult {
+		t.Helper()
+		b := &answerBackend{answers: map[string]string{"src/w.ts": answer}}
+		in := e.input(b, "src/w.ts")
+		in.Catalog = cat
+		in.VersionSuffix = fmt.Sprintf(":%p", cat) // a fresh reading each time
+		res, err := Run(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Files) != 1 {
+			t.Fatalf("files = %+v", res.Files)
+		}
+		return res
+	}
+	if res := run(prompts.BuiltinCatalog()); res.Files[0].Dropped != 0 {
+		t.Fatalf("builtin catalog dropped %d facts, want 0", res.Files[0].Dropped)
+	}
+
+	dir := t.TempDir()
+	spec := "schema_version: 2\nid: marker-types\nmatch:\n  exts: [.ts]\nsanitize:\n  type_decl_patterns:\n    - '(?m)^//[ \\t]*marker:[ \\t]*([A-Za-z]+)'\n"
+	if err := os.WriteFile(filepath.Join(dir, "marker-types.pack.yaml"), []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat := prompts.BuiltinCatalog()
+	if err := cat.AddProjectPacks(dir); err != nil {
+		t.Fatal(err)
+	}
+	if res := run(cat); res.Files[0].Dropped != 1 {
+		t.Fatalf("project pack rule must drop the Widget fact in a real run: dropped %d", res.Files[0].Dropped)
 	}
 }

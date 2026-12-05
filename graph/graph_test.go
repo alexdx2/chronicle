@@ -25,7 +25,7 @@ func setupGraph(t *testing.T) *Graph {
 	return New(s, reg)
 }
 
-func setupGraphDefaults(t *testing.T) *Graph {
+func setupGraphDefaults(t testing.TB) *Graph {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := store.Open(filepath.Join(dir, "test.db"))
@@ -40,7 +40,7 @@ func setupGraphDefaults(t *testing.T) *Graph {
 	return New(s, reg)
 }
 
-func makeRevision(t *testing.T, g *Graph) int64 {
+func makeRevision(t testing.TB, g *Graph) int64 {
 	t.Helper()
 	id, err := g.store.CreateRevision("test-domain", "", "abc123", "full_scan", "full", "{}")
 	if err != nil {

@@ -355,6 +355,8 @@ func loadNodesAndEdges(st *store.Store, s *Snapshot, nodeIDs, edgeIDs map[string
 // collectEvidenceRows builds the full list of store.EvidenceRow values to
 // insert (every node's evidence, then every edge's), resolving each owner's
 // snapshot key to the id loadNodesAndEdges assigned it in nodeIDs/edgeIDs.
+// Older snapshots can contain recomputable signal or flow evidence; skip it
+// under the same rules as export.
 // Fed to InsertEvidenceBatch — see Load's doc comment for why that, rather
 // than a loop of AddEvidence, is what actually inserts them.
 func collectEvidenceRows(s *Snapshot, nodeIDs, edgeIDs map[string]int64) []store.EvidenceRow {
@@ -362,13 +364,17 @@ func collectEvidenceRows(s *Snapshot, nodeIDs, edgeIDs map[string]int64) []store
 	for _, n := range s.Nodes {
 		nodeID := nodeIDs[n.ID]
 		for _, ev := range n.Evidence {
-			rows = append(rows, evidenceRowFrom("node", nodeID, 0, ev))
+			if !IsDerivedEvidence(ev.Source, ev.Extractor) {
+				rows = append(rows, evidenceRowFrom("node", nodeID, 0, ev))
+			}
 		}
 	}
 	for _, e := range s.Edges {
 		edgeID := edgeIDs[e.ID]
 		for _, ev := range e.Evidence {
-			rows = append(rows, evidenceRowFrom("edge", 0, edgeID, ev))
+			if !IsDerivedEvidence(ev.Source, ev.Extractor) {
+				rows = append(rows, evidenceRowFrom("edge", 0, edgeID, ev))
+			}
 		}
 	}
 	return rows
@@ -491,6 +497,7 @@ func evidenceRowFrom(targetKind string, nodeID, edgeID int64, ev Evidence) store
 		EvidenceStatus:     ev.Status,
 		EvidencePolarity:   polarity,
 		EvidenceUID:        ev.ID,
+		Metadata:           "{}",
 		BlobSHA:            ev.Blob,
 		Assertion:          string(ev.Assertion),
 		AssertionKind:      ev.AssertionKind,

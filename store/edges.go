@@ -460,13 +460,17 @@ func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 		return err
 	}
 	var live []EvidenceRow
+	observed := 0 // live observations: a certification label is handed over but is no reason to keep the edge
 	for _, ev := range evidence {
 		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
 			live = append(live, ev)
+			if IsObservationRow(ev) {
+				observed++
+			}
 		}
 	}
 	twin, err := s.GetEdgeByKey(twinKey)
-	if errors.Is(err, ErrNotFound) && len(live) == 0 {
+	if errors.Is(err, ErrNotFound) && observed == 0 {
 		// The key is held by a closed row only: nothing to hand over to.
 		return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
 	}
@@ -474,7 +478,7 @@ func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 		return err
 	}
 	twinID := twin.EdgeID
-	if !twin.Active && (dup.Active || len(live) > 0) {
+	if !twin.Active && (dup.Active || observed > 0) {
 		row := dup
 		row.EdgeID, row.EdgeKey = 0, twinKey
 		row.FromNodeID, row.FromNodeKey, row.ToNodeID, row.ToNodeKey = twin.FromNodeID, twin.FromNodeKey, twin.ToNodeID, twin.ToNodeKey
@@ -637,10 +641,11 @@ func (s *Store) GetEdgesWithNoValidEvidence(domainKey string) ([]EdgeRow, error)
 			WHERE ev.edge_id = e.edge_id
 			  AND ev.evidence_polarity = 'positive'
 			  AND ev.evidence_status IN ('valid','revalidated')
+			  AND `+notCertifiedSQL("ev")+`
 		  )
 		  AND EXISTS (
 			SELECT 1 FROM graph_evidence ev2
-			WHERE ev2.edge_id = e.edge_id
+			WHERE ev2.edge_id = e.edge_id AND `+notCertifiedSQL("ev2")+`
 		  )
 	`
 	rows, err := s.db.Query(q, domainKey, domainKey)
@@ -848,7 +853,7 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence le WHERE le.%[1]s = %[2]s.%[1]s
 		      AND le.evidence_polarity = 'positive' AND le.evidence_status IN ('valid','revalidated')
 		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`'
-		      AND ` + notSignalSQL("le") + ` AND ` + notRefutedSQL("le") + `)`
+		      AND ` + notSignalSQL("le") + ` AND ` + notRefutedSQL("le") + ` AND ` + notCertifiedSQL("le") + `)`
 
 	// A call derived from a configuration value is as live as that value: when
 	// the config row went stale and no config row is live, the unchanged code
@@ -1034,7 +1039,7 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		done[id] = true
 		var key, status, dom string
 		var evN int
-		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic' AND `+notSignalSQL("graph_evidence")+` AND `+notRefutedSQL("graph_evidence")+`)
+		if err := s.db.QueryRow(`SELECT node_key, status, domain_key, (SELECT COUNT(*) FROM graph_evidence WHERE node_id = graph_nodes.node_id AND source_kind <> 'synthetic' AND `+notSignalSQL("graph_evidence")+` AND `+notRefutedSQL("graph_evidence")+` AND `+notCertifiedSQL("graph_evidence")+`)
 			FROM graph_nodes WHERE node_id=?`, id).Scan(&key, &status, &dom, &evN); err != nil {
 			continue
 		}
@@ -1046,7 +1051,7 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		}
 		var backed int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges e WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?)
-			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+`)`, id, id).Scan(&backed); err != nil || (backed > 0 && !ownNode[id]) {
+			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+` AND `+notCertifiedSQL("x")+`)`, id, id).Scan(&backed); err != nil || (backed > 0 && !ownNode[id]) {
 			continue
 		}
 		// The edges of a node that goes all go with it, also those another file

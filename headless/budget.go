@@ -34,13 +34,8 @@ func techForFile(path string, tech []string, cat *prompts.Catalog) []string {
 	out := make([]string, 0, len(tech))
 	for _, t := range tech {
 		key := strings.ToLower(t)
-		var exts []string
-		legacy, hasLegacy := techExts[key]
-		if p, ok := catGet(cat, key); ok && (p.Structured || !(p.Source == prompts.SourceBuiltin && hasLegacy)) {
-			exts = p.Exts // a match: line, or a fleet/project pack: by its own Match section
-		} else {
-			exts = legacy // curated table for built-ins (their Match prose is not extension-complete)
-		}
+		p, ok := catGet(cat, key)
+		exts := packExtensions(key, p, ok)
 		if len(exts) == 0 {
 			out = append(out, t)
 			continue
@@ -51,6 +46,71 @@ func techForFile(path string, tech []string, cat *prompts.Catalog) []string {
 				break
 			}
 		}
+	}
+	return out
+}
+
+func packExtensions(id string, p prompts.CatalogPack, found bool) []string {
+	legacy, hasLegacy := techExts[id]
+	if found && (p.Structured || !(p.Source == prompts.SourceBuiltin && hasLegacy)) {
+		return p.Exts
+	}
+	return legacy
+}
+
+// PackMatcher is the versioned file selection used by a snapshot's prompt
+// pack. Persisting the selector lets later checks measure the correct version
+// after the registry or built-in catalog changes.
+type PackMatcher struct {
+	prompts.PackRef
+	Exts     []string             `json:"exts,omitempty"`
+	Always   []string             `json:"always,omitempty"`
+	Contains []string             `json:"contains,omitempty"`
+	V2       *prompts.PackMatchV2 `json:"v2,omitempty"`
+}
+
+func packMatcher(p prompts.CatalogPack) PackMatcher {
+	m := PackMatcher{
+		PackRef: prompts.PackRef{ID: p.ID, Version: p.Version},
+		Exts:    packExtensions(p.ID, p, true), Always: p.Always, Contains: p.Contains,
+	}
+	if p.SpecSelects && p.SpecV2 != nil {
+		match := &p.SpecV2.Match
+		if len(match.Globs)+len(match.Basenames)+len(match.Imports)+len(match.Manifests) > 0 {
+			m.V2 = match
+		}
+	}
+	return m
+}
+
+// Matches applies the same path and content selection as the extraction prompt.
+func (m PackMatcher) Matches(path string, content []byte) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return (len(m.Exts) == 0 || slices.Contains(m.Exts, ext)) && m.matchesContent(path, ext, content)
+}
+
+func (m PackMatcher) matchesContent(path, ext string, content []byte) bool {
+	if m.V2 != nil {
+		spec := prompts.PackSpecV2{Match: *m.V2}
+		return spec.MatchContent(path, content)
+	}
+	if len(m.Contains) == 0 || slices.Contains(m.Always, ext) {
+		return true
+	}
+	for _, tok := range m.Contains {
+		if bytes.Contains(content, []byte(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// PackMatchers returns the selectors of the packs available to this guide.
+func (s *GuideSet) PackMatchers() []PackMatcher {
+	packs := s.cat.ForTech(s.tech)
+	out := make([]PackMatcher, 0, len(packs))
+	for _, p := range packs {
+		out = append(out, packMatcher(p))
 	}
 	return out
 }
@@ -109,15 +169,12 @@ func (s *GuideSet) ForContent(path string, content []byte) (string, []prompts.Pa
 	kept := make([]string, 0, len(t))
 	for _, id := range t {
 		p, ok := catGet(s.cat, strings.ToLower(id))
-		if !ok || len(p.Contains) == 0 || slices.Contains(p.Always, ext) {
+		if !ok {
 			kept = append(kept, id)
 			continue
 		}
-		for _, tok := range p.Contains {
-			if bytes.Contains(content, []byte(tok)) {
-				kept = append(kept, id)
-				break
-			}
+		if packMatcher(p).matchesContent(path, ext, content) {
+			kept = append(kept, id)
 		}
 	}
 	return s.guideFor(kept)

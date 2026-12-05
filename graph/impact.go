@@ -9,9 +9,33 @@ import (
 )
 
 // ImpactOptions controls the impact query behavior.
+// DefaultImpactTopK and MaxImpactTopK bound the Impacts a tool caller can ask
+// for: 0 (or below) means the default, anything above the maximum is the maximum.
+const (
+	DefaultImpactTopK = 50
+	MaxImpactTopK     = 500
+)
+
+// ClampTopK turns a top_k that came from a tool caller into one QueryImpact may
+// receive: non-positive is the default, above MaxImpactTopK is the maximum. A
+// negative TopK means "all" to QueryImpact itself, so a caller's value must
+// never reach it unclamped.
+func ClampTopK(callerTopK int) int {
+	switch {
+	case callerTopK <= 0:
+		return DefaultImpactTopK
+	case callerTopK > MaxImpactTopK:
+		return MaxImpactTopK
+	}
+	return callerTopK
+}
+
 type ImpactOptions struct {
-	MaxDepth          int
-	MinScore          float64
+	MaxDepth int
+	MinScore float64
+	// TopK caps Impacts. 0 = DefaultImpactTopK; negative = all results within
+	// MaxDepth, for internal callers only (a review report, a diagram): input
+	// from a tool caller goes through ClampTopK first.
 	TopK              int
 	DerivationFilter  []string
 	IncludeStructural bool
@@ -52,8 +76,12 @@ type ImpactResult struct {
 	ChangedNode     string          `json:"changed_node"`
 	Impacts         []ImpactEntry   `json:"impacts"`
 	AffectedSurface AffectedSurface `json:"affected_surface"`
-	TotalImpacted   int             `json:"total_impacted"`
-	MaxDepthReached int             `json:"max_depth_reached"`
+	// TotalImpacted counts every node reached (above MinScore) before TopK
+	// capped Impacts; len(Impacts) is what was returned and Truncated says
+	// the two differ. AffectedSurface covers all of them, not just Impacts.
+	TotalImpacted   int  `json:"total_impacted"`
+	MaxDepthReached int  `json:"max_depth_reached"`
+	Truncated       bool `json:"truncated,omitempty"`
 	// PrecisionNote explains the precision labels; set only for field seeds.
 	PrecisionNote string `json:"precision_note,omitempty"`
 }
@@ -65,7 +93,7 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 		opts.MaxDepth = 10
 	}
 	topK := opts.TopK
-	if topK <= 0 {
+	if topK == 0 {
 		topK = 50
 	}
 
@@ -89,10 +117,10 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 	fieldMode := startNode.Layer == "data" && startNode.NodeType == "field"
 
 	type queueItem struct {
-		nodeID      int64
-		depth       int
-		pathKeys    []string  // node keys from start to this node
-		edgeTypes   []string  // edge types traversed
+		nodeID       int64
+		depth        int
+		pathKeys     []string // node keys from start to this node
+		edgeTypes    []string // edge types traversed
 		scoreProduct float64  // product of confidences so far
 		precision    string   // field-mode label inherited along the path
 	}
@@ -107,6 +135,7 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 	}}
 
 	var impacts []ImpactEntry
+	impactedID := map[string]int64{} // node key -> id, for the affected surface
 	maxDepthReached := 0
 
 	active := true
@@ -201,6 +230,7 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 			copy(newEdgeTypes, item.edgeTypes)
 			newEdgeTypes[len(item.edgeTypes)] = edge.EdgeType
 
+			impactedID[node.NodeKey] = nextID
 			impacts = append(impacts, ImpactEntry{
 				NodeKey:     node.NodeKey,
 				Name:        node.Name,
@@ -242,19 +272,22 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 		return impacts[i].Depth < impacts[j].Depth
 	})
 
+	// Compute affected surface before TopK slicing so callers receive the full
+	// blast-radius surface even when Impacts is capped.
+	surface := g.collectAffectedSurface(startNode.NodeID, impacts, impactedID)
+
 	// Apply TopK.
-	if len(impacts) > topK {
+	totalImpacted := len(impacts)
+	if topK > 0 && len(impacts) > topK {
 		impacts = impacts[:topK]
 	}
-
-	// Forward expansion: find affected endpoints and topics from impacted nodes.
-	surface := g.collectAffectedSurface(startNode.NodeID, impacts)
 
 	result := &ImpactResult{
 		ChangedNode:     changedNodeKey,
 		Impacts:         impacts,
 		AffectedSurface: surface,
-		TotalImpacted:   len(impacts),
+		TotalImpacted:   totalImpacted,
+		Truncated:       len(impacts) < totalImpacted,
 		MaxDepthReached: maxDepthReached,
 	}
 	if fieldMode {
@@ -272,55 +305,70 @@ var surfaceEdgeTypes = map[string]string{
 
 // collectAffectedSurface follows forward EXPOSES_ENDPOINT and PUBLISHES_TOPIC
 // edges from all impacted nodes (and the changed node itself) to find the
-// externally visible surface affected by the change.
-func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntry) AffectedSurface {
-	// Collect all impacted node IDs.
-	impactedIDs := map[int64]string{changedNodeID: "(changed)"}
+// externally visible surface affected by the change. It reads the edges of
+// each surface kind in one query per kind and the names of what they reach in
+// one more, whatever the number of impacted nodes (it used to ask the store
+// twice per impacted node). idByKey maps an impacted node key to its id.
+func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntry, idByKey map[string]int64) AffectedSurface {
+	type owner struct {
+		id  int64
+		key string
+	}
+	owners := []owner{{changedNodeID, "(changed)"}}
+	isOwner := map[int64]bool{changedNodeID: true}
 	for _, imp := range impacts {
-		node, err := g.store.GetNodeByKey(imp.NodeKey)
-		if err == nil {
-			impactedIDs[node.NodeID] = imp.NodeKey
+		id, ok := idByKey[imp.NodeKey]
+		if !ok || isOwner[id] {
+			continue
 		}
+		isOwner[id] = true
+		owners = append(owners, owner{id, imp.NodeKey})
 	}
 
-	seen := map[string]bool{}
-	var endpoints []SurfaceEntry
-	var topics []SurfaceEntry
-
 	active := true
-	for nodeID, nodeKey := range impactedIDs {
-		edges, err := g.store.ListEdges(store.EdgeFilter{
-			FromNodeID: nodeID,
-			Active:     &active,
-		})
+	type surfaceEdge struct {
+		edge     store.EdgeRow
+		category string
+	}
+	byFrom := map[int64][]surfaceEdge{}
+	var targetIDs []int64
+	seenTarget := map[int64]bool{}
+	for _, et := range []string{"EXPOSES_ENDPOINT", "PUBLISHES_TOPIC"} {
+		edges, err := g.store.ListEdges(store.EdgeFilter{EdgeType: et, Active: &active})
 		if err != nil {
 			continue
 		}
 		for _, e := range edges {
-			category, ok := surfaceEdgeTypes[e.EdgeType]
-			if !ok {
-				continue
-			}
 			// SQ-Contract 2 axis 2: affected surface is runtime-only, same
 			// rule as QueryImpact above.
-			if !IsRuntimeDep(e) {
+			if !isOwner[e.FromNodeID] || !IsRuntimeDep(e) {
 				continue
 			}
-			targetNode, err := g.store.GetNodeByID(e.ToNodeID)
-			if err != nil {
-				continue
+			byFrom[e.FromNodeID] = append(byFrom[e.FromNodeID], surfaceEdge{e, surfaceEdgeTypes[et]})
+			if !seenTarget[e.ToNodeID] {
+				seenTarget[e.ToNodeID] = true
+				targetIDs = append(targetIDs, e.ToNodeID)
 			}
-			if seen[targetNode.NodeKey] {
-				continue
-			}
-			seen[targetNode.NodeKey] = true
+		}
+	}
+	names, err := g.store.NodeNamesByIDs(targetIDs)
+	if err != nil {
+		names = map[int64]string{}
+	}
 
-			entry := SurfaceEntry{
-				NodeKey:   targetNode.NodeKey,
-				Name:      targetNode.Name,
-				ExposedBy: nodeKey,
+	seen := map[int64]bool{}
+	var endpoints []SurfaceEntry
+	var topics []SurfaceEntry
+	for _, o := range owners {
+		for _, se := range byFrom[o.id] {
+			e := se.edge
+			name, found := names[e.ToNodeID]
+			if !found || seen[e.ToNodeID] {
+				continue
 			}
-			if category == "endpoints" {
+			seen[e.ToNodeID] = true
+			entry := SurfaceEntry{NodeKey: e.ToNodeKey, Name: name, ExposedBy: o.key}
+			if se.category == "endpoints" {
 				endpoints = append(endpoints, entry)
 			} else {
 				topics = append(topics, entry)

@@ -178,6 +178,10 @@ func loadExisting(mpath, wantKey string) (BootstrapResult, error) {
 
 // classify derives the include globs and the tech list from tracked files.
 func classify(repoRoot string, files []string) (include, tech []string, infra []manifest.InfraEntry) {
+	return classifyPaths(files, func(file string) string { return readCapped(filepath.Join(repoRoot, filepath.FromSlash(file))) })
+}
+
+func classifyPaths(files []string, read func(string) string) (include, tech []string, infra []manifest.InfraEntry) {
 	exts := map[string]bool{}
 	hasBase := map[string]bool{}
 	var pkgJSONs []string
@@ -220,7 +224,7 @@ func classify(repoRoot string, files []string) (include, tech []string, infra []
 	var nest, prismaClient, graphqlDep, kafka bool
 	var depBodies []string
 	for _, p := range pkgJSONs {
-		body := readCapped(filepath.Join(repoRoot, filepath.FromSlash(p)))
+		body := read(p)
 		depBodies = append(depBodies, body)
 		nest = nest || strings.Contains(body, `"@nestjs/`)
 		prismaClient = prismaClient || strings.Contains(body, `"@prisma/client"`)
@@ -237,7 +241,7 @@ func classify(repoRoot string, files []string) (include, tech []string, infra []
 		if base == "go.mod" || base == "pyproject.toml" || base == "requirements.txt" || base == "pom.xml" ||
 			base == "build.gradle" || base == "build.gradle.kts" || base == "Cargo.toml" || base == "Gemfile" ||
 			strings.HasSuffix(base, ".csproj") {
-			depBodies = append(depBodies, readCapped(filepath.Join(repoRoot, filepath.FromSlash(f))))
+			depBodies = append(depBodies, read(f))
 		}
 	}
 	infra = infrastructureFromDeps(depBodies)

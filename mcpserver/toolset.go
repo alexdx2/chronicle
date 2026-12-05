@@ -18,6 +18,8 @@ func Tools(g *graph.Graph) []server.ServerTool {
 		{Tool: evidenceAddTool(), Handler: evidenceAddHandler(g)},
 		{Tool: evidenceVerifyTool(), Handler: evidenceVerifyHandler(g)},
 		{Tool: resolveReviewTool(), Handler: resolveReviewHandler(g)},
+		{Tool: certifyTool(), Handler: certifyHandler(g)},
+		{Tool: checkAnswerableTool(), Handler: checkAnswerableHandler(g, "")},
 		{Tool: fileGroupsTool(), Handler: fileGroupsHandler(g)},
 		{Tool: discoverFilesTool(), Handler: discoverFilesHandler(g)},
 		{Tool: scanNextFileTool(), Handler: scanNextFileHandler(g)},

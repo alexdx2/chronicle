@@ -105,9 +105,32 @@ func RenderMarkdown(r *ReviewResult, o MarkdownOptions) (string, error) {
 		return renderNoSystemChange(r, o), nil
 	}
 	if covered, uncovered, _ := changedFileCounts(r); covered == 0 && uncovered > 0 {
-		return renderImpactUnknown(r, o), nil
+		out := renderImpactUnknown(r, o)
+		if r.Incomplete {
+			out = incompleteBanner + out + incompleteLimitations(r)
+		}
+		return out, nil
 	}
-	return renderNormal(r, o)
+	out, err := renderNormal(r, o)
+	if err != nil || !r.Incomplete {
+		return out, err
+	}
+	// renderNormal already prints the warnings under "Limitations".
+	return incompleteBanner + out, nil
+}
+
+// incompleteBanner opens a review whose impact queries failed: the lists
+// below may be missing affected systems, so the report says so up front
+// instead of leaving it to a footnote.
+const incompleteBanner = "**Incomplete review: some impact queries failed. The affected systems listed here may not be all of them; see Limitations.**\n\n"
+
+func incompleteLimitations(r *ReviewResult) string {
+	var b strings.Builder
+	b.WriteString("\n### Limitations\n\n")
+	for _, w := range r.Warnings {
+		b.WriteString("- " + strings.ReplaceAll(w, "<", "&lt;") + "\n")
+	}
+	return b.String()
 }
 
 func resolveMaxRows(n int) int {

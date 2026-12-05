@@ -36,12 +36,13 @@ func EffectiveCheckoutLimit(requested int) int {
 
 // CheckoutItem is one claimed obligation for artifact-pool extraction.
 type CheckoutItem struct {
-	FilePath                    string `json:"file_path"`
-	ObligationID                int64  `json:"obligation_id"`
-	VoteGroup                   string `json:"vote_group,omitempty"`
-	VoteIndex                   int    `json:"vote_index,omitempty"`
-	DeterministicCandidatesPath string `json:"deterministic_candidates_path,omitempty"`
-	DeterministicCandidateCount int    `json:"deterministic_candidate_count,omitempty"`
+	FilePath                    string       `json:"file_path"`
+	ObligationID                int64        `json:"obligation_id"`
+	VoteGroup                   string       `json:"vote_group,omitempty"`
+	VoteIndex                   int          `json:"vote_index,omitempty"`
+	DeterministicCandidatesPath string       `json:"deterministic_candidates_path,omitempty"`
+	DeterministicCandidateCount int          `json:"deterministic_candidate_count,omitempty"`
+	FlowContext                 *FlowContext `json:"flow_context,omitempty"`
 }
 
 // CheckoutBatch is the slim checkout response (shared paths, per-file items).
@@ -134,6 +135,10 @@ func (g *Graph) ScanCheckoutBatches(revisionID int64, obligationType string, lim
 					item.DeterministicCandidateCount = len(cands)
 				}
 			}
+		}
+
+		if obligationType == "trace_flow" {
+			item.FlowContext = g.buildFlowContext(run.DomainKey, c.TargetKey)
 		}
 
 		batch.Items = append(batch.Items, item)

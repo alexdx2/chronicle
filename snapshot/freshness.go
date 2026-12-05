@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"fmt"
+	"github.com/alexdx2/chronicle-core/store"
 	"os"
 	"path/filepath"
 	"sort"
@@ -335,6 +336,7 @@ func freshnessState(path string, matches []Coverage, all []Coverage, blobOf func
 var completedReading = map[string]bool{
 	"extracted": true, "no_runtime_architecture": true, "type_only": true,
 	"config_only": true, "generated": true,
+	store.ModelCoverageFacts: true, store.ModelCoverageEmpty: true, store.ModelCoverageEmptyWithCandidates: true,
 }
 
 // modelState judges the chronicle-scan entries of a file against its current
@@ -370,6 +372,12 @@ func modelState(matches []Coverage, blob string) (ModelState, string) {
 		}
 	}
 	return state, status
+}
+
+// CoverageModelState evaluates the chronicle-scan entries of a single Coverage
+// record against its own recorded Blob using Core's completedReading vocabulary.
+func CoverageModelState(c Coverage) (ModelState, string) {
+	return modelState([]Coverage{c}, c.Blob)
 }
 
 // extractorVersionNewer reports whether candidate is a newer extractor

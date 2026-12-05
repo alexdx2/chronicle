@@ -1,6 +1,8 @@
 package viewmodel
 
 import (
+	"slices"
+
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/store"
 )
@@ -22,8 +24,8 @@ const (
 func ProofOf(evidence []store.EvidenceRow) EdgeProof {
 	var structural, token, asserted, refuted bool
 	for _, e := range evidence {
-		if store.IsSignalExtractor(e.ExtractorID) || e.EvidencePolarity != "positive" {
-			continue
+		if store.IsSignalExtractor(e.ExtractorID) || e.EvidencePolarity != "positive" || e.SourceKind == graph.CertifiedSourceKind {
+			continue // a certification is a label, not proof
 		}
 		fresh := e.EvidenceStatus == "valid" || e.EvidenceStatus == "revalidated"
 		if !fresh && e.EvidenceStatus != "stale" {
@@ -112,9 +114,7 @@ func (q FactQuality) UnconfirmedShare() float64 {
 // calls which service or endpoint, who publishes or consumes which topic.
 // Hierarchy, ownership and flow edges are structure, not claims about how the
 // system talks.
-var qualityEdgeKinds = map[string]bool{
-	"CALLS_SERVICE": true, "CALLS_ENDPOINT": true, "PUBLISHES_TOPIC": true, "CONSUMES_TOPIC": true,
-}
+var qualityEdgeKinds = [...]string{"CALLS_SERVICE", "CALLS_ENDPOINT", "PUBLISHES_TOPIC", "CONSUMES_TOPIC"}
 
 // graphDerivations are the derivation kinds of an edge the graph itself
 // derived (registry derivation_kinds). An edge of any other kind with no
@@ -126,7 +126,7 @@ var graphDerivations = map[string]bool{"inferred": true, "derived": true}
 // derived it; an imported edge with no evidence is an unproven assertion.
 func edgeProofOf(e *store.EdgeRow, evidence []store.EvidenceRow) EdgeProof {
 	p := ProofOf(evidence)
-	if p != ProofDerived || !qualityEdgeKinds[e.EdgeType] || graphDerivations[e.DerivationKind] {
+	if p != ProofDerived || !slices.Contains(qualityEdgeKinds[:], e.EdgeType) || graphDerivations[e.DerivationKind] {
 		return p
 	}
 	// ProofOf saw nothing it could count. What is left: no rows of its own (an
@@ -134,7 +134,7 @@ func edgeProofOf(e *store.EdgeRow, evidence []store.EvidenceRow) EdgeProof {
 	// Rows of a derived family (resolve-only edges) keep the edge derived.
 	hasOwn, refuted := false, false
 	for _, r := range evidence {
-		if store.IsSignalExtractor(r.ExtractorID) || r.EvidencePolarity != "positive" || r.EvidenceStatus == "superseded" {
+		if store.IsSignalExtractor(r.ExtractorID) || r.EvidencePolarity != "positive" || r.EvidenceStatus == "superseded" || r.SourceKind == graph.CertifiedSourceKind {
 			continue
 		}
 		if graph.ProofClass(r) == "derived" {
@@ -151,6 +151,32 @@ func edgeProofOf(e *store.EdgeRow, evidence []store.EvidenceRow) EdgeProof {
 	return ProofAsserted
 }
 
+// RepositoryFactQuality counts the proof of every active call and topic edge.
+func RepositoryFactQuality(st *store.Store) (FactQuality, error) {
+	var q FactQuality
+	var edges []store.EdgeRow
+	active := true
+	for _, kind := range qualityEdgeKinds {
+		rows, err := st.ListEdges(store.EdgeFilter{EdgeType: kind, Active: &active})
+		if err != nil {
+			return q, err
+		}
+		edges = append(edges, rows...)
+	}
+	ids := make([]int64, 0, len(edges))
+	for _, edge := range edges {
+		ids = append(ids, edge.EdgeID)
+	}
+	evidence, err := st.ListEvidenceByEdgeIDs(ids)
+	if err != nil {
+		return q, err
+	}
+	for i := range edges {
+		q.Add(edgeProofOf(&edges[i], evidence[edges[i].EdgeID]))
+	}
+	return q, nil
+}
+
 // measureFactQuality counts the relationship edges (kinds above) the view's
 // question may draw: every covered edge with at least one end in scope (the
 // other end may be outside the filter, in another domain, or a topic), looking
@@ -163,7 +189,7 @@ func measureFactQuality(st *store.Store, edges []store.EdgeRow, nodeByID map[int
 
 	for i := range edges {
 		e := &edges[i]
-		if !qualityEdgeKinds[e.EdgeType] || !pass(e) {
+		if !slices.Contains(qualityEdgeKinds[:], e.EdgeType) || !pass(e) {
 			continue
 		}
 		from, to := nodeByID[e.FromNodeID], nodeByID[e.ToNodeID]

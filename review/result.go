@@ -2,11 +2,13 @@ package review
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/snapshot"
+	"github.com/alexdx2/chronicle-core/store"
 )
 
 // reviewSchemaVersion is ReviewResult's own schema identity — a report
@@ -74,6 +76,11 @@ type ReviewResult struct {
 	Delta         *GraphDelta
 	ChangedFiles  []gitdiff.ChangedFile
 	Warnings      []string
+	// Incomplete is true when an impact query failed for a reason other than
+	// "not found": the findings may be missing affected systems. Rendered
+	// explicitly in both outputs (JSON key "Incomplete"; Markdown banner), and
+	// the verdict is never NoSystemChange.
+	Incomplete bool
 }
 
 // ChangedRelationships lists every Changed finding for the report's "Changed
@@ -276,7 +283,9 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 
 	delta := Diff(base, head, hunks)
 	codeDelta, learned := partitionLearned(delta, changedFiles)
-	baseQ, headQ := makeQuerier(base), makeQuerier(head)
+	var queryErrs []string
+	baseQ := wrapRecordingQuerier(makeQuerier(base), "base", &queryErrs)
+	headQ := wrapRecordingQuerier(makeQuerier(head), "head", &queryErrs)
 	codeDelta, moved := splitMovedIntegrations(codeDelta, changedFiles, baseQ, headQ)
 	codeDelta, sameTopic := splitSameSystemTopic(codeDelta, base.Export, baseQ, headQ)
 	changes := ClassifyDelta(codeDelta)
@@ -307,7 +316,80 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 		}
 	}
 	result.Verdict = verdictFrom(findings)
+	if len(queryErrs) > 0 {
+		result.Incomplete = true
+		result.Verdict.NoSystemChange = false
+		seenErr := make(map[string]bool, len(queryErrs))
+		for _, qe := range queryErrs {
+			if seenErr[qe] {
+				continue
+			}
+			seenErr[qe] = true
+			result.Warnings = append(result.Warnings, "impact query failed: "+qe)
+		}
+	}
 	return result, nil
+}
+
+// recordingQuerier captures unexpected (non-ErrNotFound) query failures during
+// Review so downstream traversal failures never silently degrade into a green
+// NoSystemChange verdict while keeping Analyze crash-free.
+type recordingQuerier struct {
+	inner ImpactQuerier
+	side  string
+	errs  *[]string
+}
+
+func (q recordingQuerier) record(op, target string, err error) {
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	*q.errs = append(*q.errs, fmt.Sprintf("%s %s (%s): %v", q.side, op, target, err))
+}
+
+func (q recordingQuerier) QueryImpact(seed string, depth int) ([]SystemImpact, error) {
+	res, err := q.inner.QueryImpact(seed, depth)
+	if err != nil {
+		q.record("QueryImpact", seed, err)
+	}
+	return res, err
+}
+
+func (q recordingQuerier) TopicSubscribers(topic string) ([]SystemImpact, error) {
+	res, err := q.inner.TopicSubscribers(topic)
+	if err != nil {
+		q.record("TopicSubscribers", topic, err)
+	}
+	return res, err
+}
+
+func (q recordingQuerier) Collapse(nodeKey string) (SystemRef, error) {
+	ref, err := q.inner.Collapse(nodeKey)
+	if err != nil {
+		q.record("Collapse", nodeKey, err)
+	}
+	return ref, err
+}
+
+type recordingTopicQuerier struct {
+	recordingQuerier
+	tp TopicPublisherQuerier
+}
+
+func (q recordingTopicQuerier) TopicPublishers(topic string) ([]SystemImpact, error) {
+	res, err := q.tp.TopicPublishers(topic)
+	if err != nil {
+		q.record("TopicPublishers", topic, err)
+	}
+	return res, err
+}
+
+func wrapRecordingQuerier(inner ImpactQuerier, side string, errs *[]string) ImpactQuerier {
+	rq := recordingQuerier{inner: inner, side: side, errs: errs}
+	if tp, ok := inner.(TopicPublisherQuerier); ok {
+		return recordingTopicQuerier{recordingQuerier: rq, tp: tp}
+	}
+	return rq
 }
 
 func missingGraphResult(base, head *VersionGraph, message string) *ReviewResult {

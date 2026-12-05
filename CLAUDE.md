@@ -76,6 +76,12 @@ When adding a new MCP tool, you MUST register it in BOTH:
 If you only add to `server.go`, tests pass but the tool won't appear in production.
 If you only add to `middleware.go`, tests won't cover it.
 
+## Certification and answerability
+
+`chronicle_certify` writes one evidence row with `source_kind=certified` (`graph.CertifyTarget`; `AddNodeEvidence`/`AddEdgeEvidence` and `chronicle_evidence_add` refuse that kind). Certification is a label, never proof: `graph.ExistenceEvidence` drops these rows (like `declared`) from trust, the confidence cap and status, `ProofClass`/`viewmodel.ProofOf` do not count them, so a certification neither raises a trust score nor changes the fact-quality (unconfirmed-share) gate, and a `rejected` decision does not deactivate the edge or remove it from impact. `graph.ComputeCertificationStatus` reads the evidence rows of the target: the latest live `certified` decision row (one decision stands per target, whatever its polarity; `CertifyTarget` supersedes the previous one) and the live observation rows beside it. `certified` needs a live non-certified observation beside the decision, otherwise `certified_stale`, and `CertifyTarget` refuses a `certified` decision on a target with no live observation (a `rejected` decision on an unobserved target is allowed). Every reader that asks "is there evidence" skips `certified` rows (`store.IsObservationRow`, SQL `notCertifiedSQL`): retirement of unbacked edges/nodes, evidence coverage and summaries, flow claims, endpoint-ownership, `RetiredNodeIDs`. `certified` is always a valid source kind, also under a project `chronicle.types.yaml`. Snapshots carry the decision, reviewer and `decided_at` of a certified row but never its free-text reason; `rejected` comes only from a negative `certified` row (not from `manual`, `user_feedback` or `manual_resolution`, which agent-callable tools write).
+
+`chronicle_check_answerable` (`mcpserver.EvaluateAnswerability`) takes no directory argument; git is asked in the server's repo dir like `FreshnessReportForDomain`. `answerable` is true only when status is `answerable`; `partial` means a reason was found, `unanswerable` a missing/inactive/rejected target, a failed `require_certified`, or no live nodes in scope. Scope limits the reasons: with `target`, only the target (found, active, has live observation evidence unless it is a manifest infra node, not rejected), the files behind it and its direct edges (stale evidence, failed/unread structural extraction, rules backlog, changed between the scanned commit and HEAD without a recorded read of the current blob), and the scan state of its domain; with `domain`, that domain; with neither, every domain with live nodes. Retired nodes (`RetiredNodeIDs`) and inactive edges are in no reason and no denominator. `freshnessVerdicts` (mcpserver/check_answerable.go) decides each freshness status explicitly: `empty`, `stale`, `diverged` are reasons for a domain question, `fresh`, `structured`, `verified` are not. A tracked file that backs the scope and differs from HEAD in the working tree (`git diff --name-only --relative HEAD`) is a reason unless the graph recorded reading its current blob (file_coverage/evidence blob); a git failure is a reason. `completeness_score` is the share of the domain's live nodes that are neither stale nor without observation evidence. The score is null when there are no live nodes or evidence coverage cannot be read. An unreadable coverage report adds a reason. Malformed metadata on a scan-owned observation counts as incomplete evidence.
+
 ## Event journal
 
 Every graph mutation is recorded as a semantic event in `.depbot/events/<domain>.jsonl` (append-only, git-tracked, `merge=union`). The journal is the source of truth; `chronicle.db` is a derived, reproducible cache.
@@ -100,6 +106,10 @@ it from the local database; `chronicle graph status`/`show` report freshness and
 version in a revision's git history; `chronicle graph migrate` backfills blobs from an
 already-committed event journal. Conflicts on the file regenerate the disputed records instead of
 a text merge (`.gitattributes` registers a `chronicle-graph` merge driver via `chronicle graph merge`).
+Snapshot export and load discard recomputable signal and derived-flow evidence, including signal
+rows in older snapshots. Load rebuilds flow evidence and initializes evidence metadata to an empty JSON object.
+Profile glob validation caps a pattern at 4096 bytes and 128 segments. The segment-wise matcher
+collapses consecutive `**` and backtracks only to the most recent globstar.
 
 `chronicle review <base>...<head>` compares two committed graph versions (no LLM): what changed
 (added/removed/changed/touched facts), what it means (`ChangeClassifier`: integration/producer/
@@ -192,6 +202,18 @@ publishes/depends, packs, checks, scope source, `seeded`, limitations); the snap
 An incremental build inherits the previous profile (and its manifest) when the profile model fails or is off. With a model
 window (Ollama and other local backends) the profile prompt shrinks to fit: inventory samples first, then repeated
 dependencies, then dependency lines, and what was dropped is stated in `limitations`.
+`scan.ProfileOptions.Fixed` supplies the profile without calling the profiling model.
+`OnFixedPacks` can author explicitly requested `new` packs without changing the fixed choices.
+`profile.description` (`scan.Profile.Description`) is the model's one-paragraph statement of what the repository does: the prompt asks for it, `ParseProfile` and `ParseProfileFile` pass it through `scan.SanitizeDescription` (control characters become spaces, one paragraph, 400 characters), the seed leaves it empty and a fixed profile keeps it verbatim. `profile.json` also carries `pack_files` / `core_only_files` (in-scope files per applied pack and files that get only the core guide, measured by `scan.CountPackFiles` when the snapshot is built and in `ProfileObservation` when a proposal is made; absent = unknown). Progress hooks: `Plan.Layers` (files to send per `scan.LayerNames` layer) and `BuildInput.OnFacts(path, groups)` (the model's facts of a committed file by `scan.FactGroup`, from `FileUsage.Kinds`, which come from `OutboxCommitResult.ModelFactKinds`); the graph is resolved after the last wave, so these are facts, not nodes.
+Model profile citations are checked against tracked source files. A snapshot writes
+`model_coverage`, `fact_quality`, `evidence_coverage` and versioned `pack_matchers` in
+`profile.json` when measured. Pro exposes the measurements at `GET /api/repos/{repo}/quality`,
+attributes reference facts using those selectors, and aggregates the current version at
+`GET /api/packs/{id}/quality`. Reference extraction can run directly on the source
+tree with `truth/extract.ExtractContext` before graph extraction.
+A committed domain manifest still owns scope. The fixed profile selects the pack IDs.
+`OnProfile` may return `scan.ErrProfilePending` to end the build before extraction.
+
 
 Snapshot format version 2 is written by every exporter from this change on, so a repository with a committed v1
 `graph.jsonl` sees one spurious `chronicle graph update --check` mismatch: after upgrading core run

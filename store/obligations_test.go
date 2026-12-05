@@ -470,3 +470,52 @@ func TestSatisfyObligationByIDIsIdempotent(t *testing.T) {
 		t.Errorf("remaining: want 0, got %d", status.RemainingTotal)
 	}
 }
+
+// ReopenSatisfiedScanFile reopens: the satisfied row stays (same id), goes back
+// to open, and can be claimed again. A claimed (open, in-flight) row of another
+// file is not touched.
+func TestReopenSatisfiedScanFile_ReopensNotDeletes(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "reopen.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rev, _ := s.CreateRevision("app", "", "sha", "manual", "full", "{}")
+	doneID, _ := s.CreateObligation(rev, "app", "scan_file", "a.ts", "t")
+	s.CreateObligation(rev, "app", "scan_file", "b.ts", "t")
+	if err := s.SatisfyObligationByID(doneID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.SatisfiedScanFileTargets(rev); got["a.ts"] != 1 {
+		t.Fatalf("premise: a.ts satisfied, got %v", got)
+	}
+
+	if err := s.ReopenSatisfiedScanFile(rev, "a.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReopenSatisfiedScanFile(rev, "b.ts"); err != nil { // b is open, not satisfied: untouched
+		t.Fatal(err)
+	}
+	rows, err := s.ListAllObligations(rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows deleted instead of reopened: %+v", rows)
+	}
+	for _, r := range rows {
+		if r.Status != "open" {
+			t.Errorf("%s is %s, want open", r.TargetKey, r.Status)
+		}
+		if r.TargetKey == "a.ts" && (r.ObligationID != doneID || r.ResolvedAt != "") {
+			t.Errorf("a.ts must be the same row, unresolved: %+v", r)
+		}
+	}
+	if got, _ := s.SatisfiedScanFileTargets(rev); len(got) != 0 {
+		t.Errorf("still satisfied: %v", got)
+	}
+	batch, _ := s.ClaimObligations(rev, "scan_file", 5)
+	if len(batch) != 2 {
+		t.Errorf("reopened file must be claimable again, claimed %d", len(batch))
+	}
+}

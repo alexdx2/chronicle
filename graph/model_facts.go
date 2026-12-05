@@ -216,6 +216,18 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 			dropped++
 			continue
 		}
+		if kind == "endpoint" {
+			var method, target string
+			_ = json.Unmarshal(f["method"], &method)
+			_ = json.Unmarshal(f["target"], &target)
+			if target == "" {
+				_ = json.Unmarshal(f["to"], &target)
+			}
+			if IsStaticAssetEndpointPath(strings.TrimSpace(method + " " + target)) {
+				dropped++
+				continue
+			}
+		}
 		out = append(out, f)
 	}
 	b, merr := json.Marshal(out)

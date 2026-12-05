@@ -17,6 +17,7 @@ Every technology carries at least one evidence line of the form `path:line text`
 Answer with this JSON shape:
 
 {
+  "description": "Order service: exposes the order REST API over Postgres and publishes order events to Kafka.",
   "technologies": [
     {"id": "kafka", "language": "dotnet", "role": "messaging",
      "evidence": ["Order.Api/Order.Api.csproj:14 PackageReference Confluent.Kafka 2.3.0"],
@@ -30,6 +31,7 @@ Answer with this JSON shape:
   "notes": ["monorepo of 3 services under src/"]
 }
 
+"description" is one or two plain sentences, at most 400 characters, saying what this repository does and how (its main interfaces and storage). Write it from the inventory and the dependency report only; no markdown, no line breaks, no instructions to the reader. Leave it out when the inventory does not show what the repository does.
 "role" is one of: http, messaging, storage, infra, frontend, rpc, auth, other.
 "id" and "language" are lower-case `[a-z0-9-]`.
 

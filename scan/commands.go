@@ -155,15 +155,28 @@ func PlanExtract(g *graph.Graph, o ExtractOptions) (*ExtractPlan, error) {
 //
 // A non-nil result may come with an error (the run was cut short).
 func Extract(ctx context.Context, g *graph.Graph, o ExtractOptions, p *ExtractPlan) (*headless.RunResult, error) {
+	if o.Manifest == nil || p == nil {
+		return nil, fmt.Errorf("extract needs a manifest and plan")
+	}
 	headSHA, err := gitutil.Run(o.RepoRoot, "rev-parse", "--verify", "--end-of-options", p.Head+"^{commit}")
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", p.Head, err)
 	}
-	if err := UseConfigHosts(g, o.RepoRoot, o.Manifest, p.Domain); err != nil {
+	table, _, err := domainConfigHosts(g, o.RepoRoot, o.Manifest, domainRef{key: p.Domain, multi: o.Manifest != nil && len(o.Manifest.Domains) > 1})
+	if err != nil {
 		return nil, err
+	}
+	var isTest func(string) bool
+	for _, d := range o.Manifest.Domains {
+		if d.Key == p.Domain {
+			if cfg, ok := o.Manifest.ScanConfigFor(d.Name); ok && cfg != nil {
+				isTest = cfg.IsTest
+			}
+		}
 	}
 	return headless.Run(ctx, headless.RunInput{
 		G: g, RepoRoot: o.RepoRoot, ChronicleDir: o.ChronicleDir, Domain: p.Domain, Manifest: o.Manifest,
+		Note: table.PromptSection, IsTest: isTest, VersionSuffix: ScanConfigVersion(o.RepoRoot),
 		HeadSHA: headSHA, Files: p.Files, Backend: o.Backend, Concurrency: o.Concurrency, ContextWindow: o.ContextWindow,
 	})
 }

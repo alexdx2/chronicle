@@ -1,0 +1,43 @@
+schema_version: 2
+id: typescript
+language: typescript
+frameworks: [node, ts]
+match:
+  exts: [.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs]
+sanitize:
+  type_decl_patterns:
+    - '(?m)^[ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?(?:interface|type)[ \t]+([A-Za-z_$][\w$]*)'
+    - '(?m)^[ \t]*import[ \t]+type[ \t]*\{([^}]*)\}'
+  inline_type_imports: true
+  reject_lowercase_injects: true
+  manifest_basenames: [package.json]
+package_identity:
+  ecosystem: npm
+  publisher_pattern: '^@[a-z0-9~][a-z0-9._-]*/[a-z0-9~][a-z0-9._-]*$'
+  module_root_mode: scoped_npm
+conformance:
+  - name: drops_ts_interface_and_lowercase_injects_keeps_provider
+    path: src/orders.service.ts
+    content: |
+      export interface OrderDTO { id: string }
+      export type OrderState = 'open' | 'closed'
+      export class PaymentService {}
+    raw_facts:
+      - kind: injects
+        to: OrderDTO
+      - kind: injects
+        to: readConfig
+      - kind: injects
+        to: PaymentService
+      - kind: model
+        to: OrderState
+    must_keep:
+      - kind: injects
+        to: PaymentService
+    must_drop:
+      - kind: injects
+        to: OrderDTO
+      - kind: injects
+        to: readConfig
+      - kind: model
+        to: OrderState

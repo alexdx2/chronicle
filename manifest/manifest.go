@@ -411,35 +411,35 @@ func MatchGlob(filePath, pattern string) bool {
 	return matchSegs(strings.Split(filePath, "/"), strings.Split(pattern, "/"))
 }
 
-// matchSegs recursively matches path segments against pattern segments.
-// A "**" pattern segment consumes zero or more path segments (tried
-// greedily from zero upward, backtracking via recursion); any other
-// pattern segment must consume exactly one path segment and match it via
-// path.Match (which never crosses a "/" — each segment is already split).
+// matchSegs uses the most recent globstar as a fallback. On a mismatch it
+// consumes one more segment at that globstar and retries the following
+// pattern, without revisiting earlier globstars.
 func matchSegs(pathSegs, patSegs []string) bool {
-	if len(patSegs) == 0 {
-		return len(pathSegs) == 0
-	}
-
-	if patSegs[0] == "**" {
-		// "**" matches zero segments here...
-		if matchSegs(pathSegs, patSegs[1:]) {
-			return true
+	i, j := 0, 0
+	afterStar, consumed := -1, 0
+	for i < len(pathSegs) {
+		if j < len(patSegs) {
+			if patSegs[j] == "**" {
+				for j < len(patSegs) && patSegs[j] == "**" {
+					j++
+				}
+				afterStar, consumed = j, i
+				continue
+			}
+			if matched, _ := path.Match(patSegs[j], pathSegs[i]); matched {
+				i++
+				j++
+				continue
+			}
 		}
-		// ...or one-or-more, by consuming a segment and retrying "**"
-		// against the rest of the path.
-		if len(pathSegs) == 0 {
+		if afterStar < 0 {
 			return false
 		}
-		return matchSegs(pathSegs[1:], patSegs)
+		consumed++
+		i, j = consumed, afterStar
 	}
-
-	if len(pathSegs) == 0 {
-		return false
+	for j < len(patSegs) && patSegs[j] == "**" {
+		j++
 	}
-	matched, _ := path.Match(patSegs[0], pathSegs[0])
-	if !matched {
-		return false
-	}
-	return matchSegs(pathSegs[1:], patSegs[1:])
+	return j == len(patSegs)
 }

@@ -3,6 +3,7 @@ package scan
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -10,6 +11,9 @@ import (
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
 )
+
+// MaxFailedFileShare is the default coverage threshold for failed files.
+const MaxFailedFileShare = 0.1
 
 // Layer check statuses.
 const (
@@ -69,18 +73,16 @@ func ownedPaths(inv *Inventory, owns func(string) bool) []string {
 	return out
 }
 
+// SupportsScopeChecks reports whether the scope checks recognize the path's
+// source or schema type, independently of any repository exclusions.
+func SupportsScopeChecks(p string) bool {
+	return slices.Contains(bootstrapSourceExts, strings.ToLower(filepath.Ext(p))) || isSchemaFile(p)
+}
+
 // isSourceFile: a file a bootstrap manifest would send (source extension,
 // not under the bootstrap exclusions).
 func isSourceFile(p string) bool {
-	ext := strings.ToLower(filepath.Ext(p))
-	ok := false
-	for _, e := range bootstrapSourceExts {
-		if e == ext {
-			ok = true
-			break
-		}
-	}
-	if !ok {
+	if !slices.Contains(bootstrapSourceExts, strings.ToLower(filepath.Ext(p))) {
 		return false
 	}
 	for _, g := range bootstrapExclude {
@@ -170,9 +172,9 @@ func checkCoverageInventory(c LayerCheck, domainKey string, rep *FullReport, inv
 	if len(routesOut) > 0 && !userScope {
 		sort.Strings(routesOut)
 		c.Detail += "; files registering routes are outside the scope: " + strings.Join(routesOut, ", ")
-		c.Status = CheckFailed
+		c.Status, c.RunScoped = CheckFailed, false
 	} else if in*2 < total && !userScope {
-		c.Status = CheckFailed
+		c.Status, c.RunScoped = CheckFailed, false
 	} else if c.Status == CheckNA {
 		c.Status = CheckOK
 	}
@@ -332,8 +334,8 @@ func checkCoverage(domainKey string, rep *FullReport) LayerCheck {
 	}
 	failed := failedFor(domainKey, rep.Failed)
 	d := fmt.Sprintf("%d of %d files failed", failed, sent)
-	if failed*10 > sent {
-		return LayerCheck{Layer: "coverage", Status: CheckFailed, Detail: d}
+	if float64(failed)/float64(sent) > MaxFailedFileShare {
+		return LayerCheck{Layer: "coverage", Status: CheckFailed, Detail: d, RunScoped: true}
 	}
 	return LayerCheck{Layer: "coverage", Status: CheckOK, Detail: d}
 }

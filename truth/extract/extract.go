@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"path"
@@ -23,8 +24,23 @@ func silentSkip(name string) bool {
 	return strings.HasSuffix(name, ".min.js") || strings.HasSuffix(name, ".map") || strings.HasSuffix(name, ".d.ts")
 }
 
+// SupportsPath reports whether a built-in extractor rule recognizes the path.
+func SupportsPath(p string) bool {
+	for _, r := range Rules {
+		if r.Match(p) {
+			return true
+		}
+	}
+	return p == scanConfigFile
+}
+
 // Extract walks fsys, applies every matching rule and merges the facts.
 func Extract(fsys fs.FS) (*truth.Report, error) {
+	return ExtractContext(context.Background(), fsys)
+}
+
+// ExtractContext is Extract with cancellation between files.
+func ExtractContext(ctx context.Context, fsys fs.FS) (*truth.Report, error) {
 	rep := &truth.Report{RulesVersion: truth.RulesVersion}
 	tree := fsTree{fsys}
 	var all []truth.Fact
@@ -32,6 +48,9 @@ func Extract(fsys fs.FS) (*truth.Report, error) {
 	skipped := map[string]bool{}
 
 	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		skipFile := func(e error) error {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("walk %s: %v", p, e))
 			if !skipped[p] {
@@ -115,7 +134,10 @@ func Extract(fsys fs.FS) (*truth.Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	all = append(all, scanConfigFacts(fsys, rep)...)
+	all = append(all, scanConfigFacts(ctx, fsys, rep)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	merged, warns := Merge(dropResolvedAliasVars(all, aliases))
 	rep.Facts = merged
 	rep.Warnings = append(rep.Warnings, warns...)

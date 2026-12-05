@@ -8,15 +8,13 @@ Output MUST be a valid JSON array.
 [
   {
     "kind": "flow",
-    "flow_name": "Place Order",
-    "trigger": "POST /orders",
-    "method": "createOrder",
-    "requires": ["OrderService", "PaymentService"],
+    "flow_name": "<Concise Business Action Name>",
+    "trigger": "<METHOD /path | Operation name | topic.name>",
+    "method": "<handlerMethod>",
+    "requires": ["<ReachableNodeKeyOrName>"],
     "steps": [
-      "Validate the order request",
-      "Create the order record",
-      "Request payment processing",
-      "Publish order.created event"
+      "<Behavioral validation or guard step>",
+      "<State transition, persistence, or outbound call/event step>"
     ]
   }
 ]
@@ -28,23 +26,24 @@ Do not output explanations.
 
 You receive:
 - trigger file content
-- `flow_context.reachable` — services/nodes reachable from the trigger
-- `flow_context.files_to_read` — source files to read for tracing
-- Phase 1 facts (endpoints, injects, calls)
+- `flow_context.reachable` — services/nodes reachable from the trigger (including canonical `node_key` when provided)
+- `flow_context.files_to_read` — source files to read for tracing (in headless single-shot mode these are supplied inline)
+- Phase 1 facts (endpoints, injects, calls, topics)
 
 # Rules
 
 ## READ the code — never script the extraction
 
 You MUST READ the trigger file and the files in `flow_context.files_to_read`
-with your file-reading tools and trace what the code actually does.
+(either via file-reading tools or from the inline single-shot context)
+and trace what the code actually does.
 Do NOT write scripts (regex, grep, AST dumps) to mass-generate flow facts —
 scripted flows produce templated garbage that poisons the graph.
 steps MUST describe what the code actually does at each stage (validations,
 records written, events published), never generic templates like
 "Receive X request / Return X result".
-requires MUST list the services the flow actually calls on that path,
-not everything the constructor injects.
+requires MUST list ONLY dependencies the flow actually calls on that path,
+never everything the constructor injects.
 
 ## One flow per real entry point
 
@@ -54,26 +53,26 @@ Do not create flows for private helper methods.
 ## trigger format
 
 MUST match the actual entry point:
-- `"POST /orders"` | `"GET /users/:id"`
-- `"Mutation createOrder"` | `"Query getUser"`
-- `"Subscription onOrder"`
+- `"POST /items"` | `"GET /items/:id"`
+- `"Mutation updateItem"` | `"Query getItem"`
+- `"Subscription onItemUpdated"`
 - `"WS handleConnection"`
-- `"order.created"` (consumer/event trigger)
+- `"domain.event.name"` (async queue/topic consumer trigger)
 
 Do not invent marketing-style trigger names.
 
 ## requires
 
-MUST include only services present in `flow_context.reachable`.
+MUST include only canonical keys or exact node names present in `flow_context.reachable`.
 
-Do NOT include: DTOs, models, enums, utilities, framework classes, services not in reachable.
+Do NOT include: DTOs, models, enums, utilities, framework classes, or symbols absent from `flow_context.reachable`.
 
 ## steps
 
 Describe business behavior, not code syntax. 1-8 steps.
 
-Good: "Create the order record", "Apply available vouchers", "Publish order.created event"
-Bad: "Calls this.orderService.create(dto)", "Runs map() over items", "Returns Promise"
+Good: "Validate request payload", "Persist updated record", "Publish domain.event.name event"
+Bad: "Calls service method", "Runs map() over items", "Returns Promise"
 
 ## Evidence rule
 

@@ -1,0 +1,10 @@
+schema_version: 2
+id: nestjs
+language: typescript
+frameworks: [nestjs]
+match:
+  exts: [.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs]
+  contains: ["@Controller", "@Injectable", "@Module", "@Resolver", "@Processor", "@WebSocketGateway"]
+sanitize:
+  reject_lowercase_injects: true
+  strip_handler_loopback_calls: true

@@ -45,7 +45,7 @@ func TestBuildSnapshot_RescanSameShaSendsOnlyStaleVersions(t *testing.T) {
 	}
 }
 
-func TestBuildSnapshot_ScopeDropMarksEvidenceStale(t *testing.T) {
+func TestBuildSnapshot_ScopeDropWithdrawsEvidence(t *testing.T) {
 	man := func(exclude string) string {
 		return "domains:\n  \"proj\":\n    name: \"proj\"\n    scan:\n      include:\n        - \"**/*.ts\"\n" + exclude + "tech: [typescript]\n"
 	}
@@ -88,8 +88,11 @@ func TestBuildSnapshot_ScopeDropMarksEvidenceStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ot := staleOf(res.Files, "legacy/old.ts"); st == 0 || ot != 0 {
+	if st, ot := staleOf(res.Files, "legacy/old.ts"); st != 0 || ot != 0 {
 		t.Fatalf("dropped file evidence stale=%d other=%d", st, ot)
+	}
+	if st, ot := staleOf(first.Files, "legacy/old.ts"); st != 0 || ot == 0 {
+		t.Fatalf("the prior snapshot lost its historical evidence: stale=%d other=%d", st, ot)
 	}
 	if st, ot := staleOf(res.Files, "src/a.ts"); st != 0 || ot == 0 {
 		t.Fatalf("kept file evidence stale=%d other=%d", st, ot)

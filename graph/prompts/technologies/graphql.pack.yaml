@@ -1,0 +1,10 @@
+schema_version: 2
+id: graphql
+language: graphql
+frameworks: [graphql]
+match:
+  exts: [.graphql, .gql, .ts, .cs, .go, .py]
+  always: [.graphql, .gql]
+  contains: ["@Resolver", "@Query", "@Mutation", "GraphQL", "type Query"]
+sanitize:
+  strip_handler_loopback_calls: true

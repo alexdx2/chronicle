@@ -71,7 +71,7 @@ var _ ImpactQuerier = CoreImpactQuerier{}
 // rebuild the whole graph's ownership map once per impacted node
 // (O(results × graph size) instead of O(graph size)).
 func (q CoreImpactQuerier) QueryImpact(seed string, depth int) ([]SystemImpact, error) {
-	res, err := q.Graph.QueryImpact(seed, graph.ImpactOptions{MaxDepth: depth})
+	res, err := q.Graph.QueryImpact(seed, graph.ImpactOptions{MaxDepth: depth, TopK: -1})
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.QueryImpact: %w", err)
 	}
@@ -89,7 +89,7 @@ func (q CoreImpactQuerier) QueryImpact(seed string, depth int) ([]SystemImpact, 
 		return nil, fmt.Errorf("review: CoreImpactQuerier.QueryImpact: node index: %w", err)
 	}
 
-	flowTrigger, err := flowTriggerIndex(st)
+	fi, err := buildFlowIndex(st)
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.QueryImpact: flow triggers: %w", err)
 	}
@@ -97,18 +97,20 @@ func (q CoreImpactQuerier) QueryImpact(seed string, depth int) ([]SystemImpact, 
 	bestDepth := make(map[string]int, len(res.Impacts))
 	best := make(map[string]SystemImpact, len(res.Impacts))
 	for _, entry := range res.Impacts {
-		ref, ok := collapseKey(own, idx, flowTrigger, entry.NodeKey)
+		refs, ok := collapseAll(own, idx, fi, entry.NodeKey)
 		if !ok {
 			continue
 		}
-		if prev, seen := bestDepth[ref.Key]; seen && prev <= entry.Depth {
-			continue
-		}
-		bestDepth[ref.Key] = entry.Depth
-		best[ref.Key] = SystemImpact{
-			System:     ref,
-			Path:       pathStepsFromEntry(entry, idx),
-			Confidence: entry.TrustChain,
+		for _, ref := range refs {
+			if prev, seen := bestDepth[ref.Key]; seen && prev <= entry.Depth {
+				continue
+			}
+			bestDepth[ref.Key] = entry.Depth
+			best[ref.Key] = SystemImpact{
+				System:     ref,
+				Path:       pathStepsFromEntry(entry, idx),
+				Confidence: entry.TrustChain,
+			}
 		}
 	}
 	return sortedImpacts(best), nil
@@ -144,28 +146,30 @@ func (q CoreImpactQuerier) TopicSubscribers(topic string) ([]SystemImpact, error
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.TopicSubscribers: node index: %w", err)
 	}
-	flowTrigger, err := flowTriggerIndex(st)
+	fi, err := buildFlowIndex(st)
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.TopicSubscribers: flow triggers: %w", err)
 	}
 
 	best := make(map[string]SystemImpact, len(edges))
 	for _, e := range edges {
-		ref, ok := collapseKey(own, idx, flowTrigger, e.FromNodeKey)
+		refs, ok := collapseAll(own, idx, fi, e.FromNodeKey)
 		if !ok {
 			continue
 		}
-		if _, dup := best[ref.Key]; dup {
-			// Two different subscriber nodes owned by the same system: one
-			// entry per SYSTEM, like QueryImpact's own dedup — first one
-			// found wins (every candidate has an identical one-step Path
-			// shape, so there is no "shorter path" to prefer between them).
-			continue
-		}
-		best[ref.Key] = SystemImpact{
-			System:     ref,
-			Path:       []PathStep{{Node: topicNode.Name, Edge: "CONSUMES_TOPIC"}},
-			Confidence: e.TrustScore,
+		for _, ref := range refs {
+			if _, dup := best[ref.Key]; dup {
+				// Two different subscriber nodes owned by the same system: one
+				// entry per SYSTEM, like QueryImpact's own dedup — first one
+				// found wins (every candidate has an identical one-step Path
+				// shape, so there is no "shorter path" to prefer between them).
+				continue
+			}
+			best[ref.Key] = SystemImpact{
+				System:     ref,
+				Path:       []PathStep{{Node: topicNode.Name, Edge: "CONSUMES_TOPIC"}},
+				Confidence: e.TrustScore,
+			}
 		}
 	}
 	return sortedImpacts(best), nil
@@ -206,23 +210,25 @@ func (q CoreImpactQuerier) TopicPublishers(topic string) ([]SystemImpact, error)
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.TopicPublishers: node index: %w", err)
 	}
-	flowTrigger, err := flowTriggerIndex(st)
+	fi, err := buildFlowIndex(st)
 	if err != nil {
 		return nil, fmt.Errorf("review: CoreImpactQuerier.TopicPublishers: flow triggers: %w", err)
 	}
 	best := make(map[string]SystemImpact, len(edges))
 	for _, e := range edges {
-		ref, ok := collapseKey(own, idx, flowTrigger, e.FromNodeKey)
+		refs, ok := collapseAll(own, idx, fi, e.FromNodeKey)
 		if !ok {
 			continue
 		}
-		if _, dup := best[ref.Key]; dup {
-			continue
-		}
-		best[ref.Key] = SystemImpact{
-			System:     ref,
-			Path:       []PathStep{{Node: topicNode.Name, Edge: "PUBLISHES_TOPIC"}},
-			Confidence: e.TrustScore,
+		for _, ref := range refs {
+			if _, dup := best[ref.Key]; dup {
+				continue
+			}
+			best[ref.Key] = SystemImpact{
+				System:     ref,
+				Path:       []PathStep{{Node: topicNode.Name, Edge: "PUBLISHES_TOPIC"}},
+				Confidence: e.TrustScore,
+			}
 		}
 	}
 	return sortedImpacts(best), nil
@@ -235,97 +241,140 @@ func (q CoreImpactQuerier) Collapse(nodeKey string) (SystemRef, error) {
 	return collapseOne(q.Graph.Store(), nodeKey)
 }
 
+// collapseOne resolves one node against the whole store. It builds the same
+// ownership/node/flow indexes the batch path uses and runs the same resolver,
+// so a node collapses to the same systems however it is asked. It returns the
+// first of them (by key); CollapseAll returns every one.
 func collapseOne(st *store.Store, nodeKey string) (SystemRef, error) {
-	if svcKey, ok := viewmodel.OwningService(st, nodeKey); ok {
-		svc, err := st.GetNodeByKey(svcKey)
-		if err != nil {
-			return SystemRef{}, fmt.Errorf("review: collapse %s: owning service %s: %w", nodeKey, svcKey, err)
-		}
-		return systemRefFromNode(svc, kindService), nil
-	}
-	n, err := st.GetNodeByKey(nodeKey)
+	refs, err := collapseAllInStore(st, nodeKey)
 	if err != nil {
-		return SystemRef{}, fmt.Errorf("review: collapse %s: %w", nodeKey, err)
+		return SystemRef{}, err
 	}
-	// A flow:use_case node is derived scaffolding — DeriveFlows synthesizes
-	// it from an endpoint plus that endpoint's own INJECTS closure, so
-	// viewmodel.OwnershipMap never attributes one to a service directly (its
-	// per-node loops only ever walk layer=="code"/"data" nodes — see
-	// OwnershipMap's own doc comment). Falling straight to kindForUnowned
-	// below would label it its own separate "domain" system, keyed by this
-	// one flow's own synthetic node key — Bug 3 (task-18-report.md): a real
-	// reproduction against tom-and-jerry inflated one real change into "6
-	// systems affected" this way, five of them derived flow nodes with no
-	// owner a human would recognize. Attribute it instead to whatever owns
-	// the endpoint that triggers it (TRIGGERS_FLOW, the same edge DeriveFlows
-	// itself writes to connect the two) — a real, resolvable node, and
-	// usually a service once collapsed again through this same function.
-	if n.Layer == "flow" {
-		if trigger, ok, terr := flowTriggerFor(st, n.NodeID); terr == nil && ok {
-			return collapseOne(st, trigger)
-		}
-	}
-	return systemRefFromNode(n, kindForUnowned(n)), nil
+	return refs[0], nil
 }
 
-// collapseKey is collapseOne's batch-friendly twin: same rule (owned ->
-// owner; a flow node -> whatever collapses its triggering endpoint; anything
-// else unowned -> self, typed by NodeType), but against caller-supplied
-// own/idx/flowTrigger maps built once per query instead of a fresh store
-// round trip per call. flowTrigger maps a flow node's own key to the node_key
-// of the endpoint whose TRIGGERS_FLOW edge created it (flowTriggerIndex).
-func collapseKey(own, idx map[string]*store.NodeRow, flowTrigger map[string]string, nodeKey string) (SystemRef, bool) {
+func collapseAllInStore(st *store.Store, nodeKey string) ([]SystemRef, error) {
+	own, err := viewmodel.OwnershipMap(st)
+	if err != nil {
+		return nil, fmt.Errorf("review: collapse %s: ownership: %w", nodeKey, err)
+	}
+	idx, err := nodeIndex(st)
+	if err != nil {
+		return nil, fmt.Errorf("review: collapse %s: node index: %w", nodeKey, err)
+	}
+	fi, err := buildFlowIndex(st)
+	if err != nil {
+		return nil, fmt.Errorf("review: collapse %s: flow index: %w", nodeKey, err)
+	}
+	refs, ok := collapseAll(own, idx, fi, nodeKey)
+	if !ok {
+		return nil, fmt.Errorf("review: collapse %s: %w", nodeKey, store.ErrNotFound)
+	}
+	return refs, nil
+}
+
+// CollapseAll is Collapse that returns every system the node belongs to. It
+// differs from Collapse only for a flow triggered by an async topic or queue
+// that several services consume: each consumer is a system the flow runs in.
+func (q CoreImpactQuerier) CollapseAll(nodeKey string) ([]SystemRef, error) {
+	return collapseAllInStore(q.Graph.Store(), nodeKey)
+}
+
+// flowIndex holds, built once per query, what a flow node collapses through:
+// the triggers of each flow (TRIGGERS_FLOW sources) and, for an async
+// topic/queue trigger, the nodes that handle it.
+type flowIndex struct {
+	triggers map[string][]string // flow node key -> trigger node keys, sorted
+	handlers map[string][]string // topic/queue key -> consumer keys, sorted; publishers only when it has no consumer
+}
+
+func buildFlowIndex(st *store.Store) (*flowIndex, error) {
+	active := true
+	fi := &flowIndex{triggers: map[string][]string{}, handlers: map[string][]string{}}
+	edges, err := st.ListEdges(store.EdgeFilter{EdgeType: "TRIGGERS_FLOW", Active: &active})
+	if err != nil {
+		return nil, fmt.Errorf("review: flowIndex: %w", err)
+	}
+	for _, e := range edges {
+		fi.triggers[e.ToNodeKey] = append(fi.triggers[e.ToNodeKey], e.FromNodeKey)
+	}
+	byEdge := map[string]map[string][]string{}
+	for _, et := range []string{"CONSUMES_TOPIC", "PUBLISHES_TOPIC"} {
+		tedges, err := st.ListEdges(store.EdgeFilter{EdgeType: et, Active: &active})
+		if err != nil {
+			return nil, fmt.Errorf("review: flowIndex %s: %w", et, err)
+		}
+		m := map[string][]string{}
+		for _, te := range tedges {
+			m[te.ToNodeKey] = append(m[te.ToNodeKey], te.FromNodeKey)
+		}
+		byEdge[et] = m
+	}
+	for topic, cs := range byEdge["CONSUMES_TOPIC"] {
+		fi.handlers[topic] = cs
+	}
+	for topic, ps := range byEdge["PUBLISHES_TOPIC"] {
+		if _, has := fi.handlers[topic]; !has {
+			fi.handlers[topic] = ps
+		}
+	}
+	for k := range fi.triggers {
+		sort.Strings(fi.triggers[k])
+	}
+	for k := range fi.handlers {
+		sort.Strings(fi.handlers[k])
+	}
+	return fi, nil
+}
+
+// collapseAll resolves nodeKey to the systems that own it: an owned node to
+// its owning service; a flow node to whatever collapses its triggers — an
+// endpoint, or every consumer of an async topic/queue that no service owns —
+// and anything else unowned to itself, typed by NodeType. ok is false only
+// when the node is unknown. The result is sorted by Key and has no duplicates.
+func collapseAll(own, idx map[string]*store.NodeRow, fi *flowIndex, nodeKey string) ([]SystemRef, bool) {
+	return collapseAllDepth(own, idx, fi, nodeKey, 0)
+}
+
+func collapseAllDepth(own, idx map[string]*store.NodeRow, fi *flowIndex, nodeKey string, depth int) ([]SystemRef, bool) {
 	if svc, ok := own[nodeKey]; ok {
-		return systemRefFromNode(svc, kindService), true
+		return []SystemRef{systemRefFromNode(svc, kindService)}, true
 	}
 	n, ok := idx[nodeKey]
 	if !ok {
-		return SystemRef{}, false
+		return nil, false
 	}
-	if n.Layer == "flow" {
-		if trigger, ok := flowTrigger[nodeKey]; ok {
-			if ref, ok := collapseKey(own, idx, flowTrigger, trigger); ok {
-				return ref, true
+	if n.Layer == "flow" && depth < 4 && fi != nil {
+		seen := map[string]SystemRef{}
+		add := func(key string) {
+			if refs, ok := collapseAllDepth(own, idx, fi, key, depth+1); ok {
+				for _, r := range refs {
+					seen[r.Key] = r
+				}
 			}
 		}
+		for _, trigger := range fi.triggers[nodeKey] {
+			tn := idx[trigger]
+			if tn != nil && tn.Layer == "contract" && (tn.NodeType == "topic" || tn.NodeType == "queue") {
+				if _, owned := own[trigger]; !owned && len(fi.handlers[trigger]) > 0 {
+					for _, h := range fi.handlers[trigger] {
+						add(h)
+					}
+					continue
+				}
+			}
+			add(trigger)
+		}
+		if len(seen) > 0 {
+			out := make([]SystemRef, 0, len(seen))
+			for _, r := range seen {
+				out = append(out, r)
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+			return out, true
+		}
 	}
-	return systemRefFromNode(n, kindForUnowned(n)), true
-}
-
-// flowTriggerIndex maps every flow node's own key to the node_key of the
-// endpoint whose active TRIGGERS_FLOW edge points at it — DeriveFlows
-// (graph/derive_flows.go) writes exactly one such edge per flow node, from
-// the endpoint it was derived from, and a traced flow (not derived at all,
-// see DeriveFlows' own doc comment on "a traced flow claimed this entry
-// point") gets the same edge shape from whichever code traced it. Built once
-// per query, the same way OwnershipMap/nodeIndex already are, so collapsing
-// N impact-BFS results costs one extra ListEdges, not N.
-func flowTriggerIndex(st *store.Store) (map[string]string, error) {
-	active := true
-	edges, err := st.ListEdges(store.EdgeFilter{EdgeType: "TRIGGERS_FLOW", Active: &active})
-	if err != nil {
-		return nil, fmt.Errorf("review: flowTriggerIndex: %w", err)
-	}
-	idx := make(map[string]string, len(edges))
-	for _, e := range edges {
-		idx[e.ToNodeKey] = e.FromNodeKey
-	}
-	return idx, nil
-}
-
-// flowTriggerFor is flowTriggerIndex's single-lookup twin, for collapseOne's
-// one-off resolution (Collapse's own contract: a single lookup, no
-// traversal-scale cost to justify building the whole map).
-func flowTriggerFor(st *store.Store, flowNodeID int64) (triggerKey string, ok bool, err error) {
-	active := true
-	edges, err := st.ListEdges(store.EdgeFilter{EdgeType: "TRIGGERS_FLOW", ToNodeID: flowNodeID, Active: &active})
-	if err != nil {
-		return "", false, fmt.Errorf("review: flowTriggerFor: %w", err)
-	}
-	if len(edges) == 0 {
-		return "", false, nil
-	}
-	return edges[0].FromNodeKey, true, nil
+	return []SystemRef{systemRefFromNode(n, kindForUnowned(n))}, true
 }
 
 // kindForUnowned decides the SystemRef.Kind for a node ownershipMap never

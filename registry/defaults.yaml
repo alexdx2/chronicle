@@ -281,6 +281,8 @@ source_kinds:
   # A human decision recorded next to the thing it governs (a verdict on a
   # control, an owner for a field) — declared, not observed.
   - declared
+  # Explicit human certification (or rejection) of a fact, contract, or draft.
+  - certified
 
 node_statuses:
   - active

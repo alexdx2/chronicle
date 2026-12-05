@@ -318,6 +318,13 @@ func (g *Graph) resolveEdgeEndpoint(key string) (int64, string, error) {
 
 // AddNodeEvidence validates the input and adds evidence for a node.
 func (g *Graph) AddNodeEvidence(nodeKey string, input validate.EvidenceInput) (int64, error) {
+	if input.SourceKind == CertifiedSourceKind {
+		return 0, errCertifiedSourceKind
+	}
+	return g.addNodeEvidence(nodeKey, input)
+}
+
+func (g *Graph) addNodeEvidence(nodeKey string, input validate.EvidenceInput) (int64, error) {
 	input.TargetKind = "node"
 	if err := validate.ValidateEvidenceInput(input, g.reg); err != nil {
 		return 0, fmt.Errorf("AddNodeEvidence: %w", err)
@@ -393,6 +400,13 @@ func (g *Graph) AddNodeEvidence(nodeKey string, input validate.EvidenceInput) (i
 
 // AddEdgeEvidence validates the input and adds evidence for an edge.
 func (g *Graph) AddEdgeEvidence(edgeKey string, input validate.EvidenceInput) (int64, error) {
+	if input.SourceKind == CertifiedSourceKind {
+		return 0, errCertifiedSourceKind
+	}
+	return g.addEdgeEvidence(edgeKey, input)
+}
+
+func (g *Graph) addEdgeEvidence(edgeKey string, input validate.EvidenceInput) (int64, error) {
 	input.TargetKind = "edge"
 	if err := validate.ValidateEvidenceInput(input, g.reg); err != nil {
 		return 0, fmt.Errorf("AddEdgeEvidence: %w", err)

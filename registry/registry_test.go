@@ -446,3 +446,18 @@ func TestUILayerRegistered(t *testing.T) {
 		}
 	}
 }
+
+// A project registry that replaces source_kinds must still accept the
+// "certified" label that chronicle_certify writes.
+func TestLoad_CertifiedSourceKindAlwaysValid(t *testing.T) {
+	r, err := Load([]byte("layers: [code]\nnode_types:\n  code: [module]\nsource_kinds: [file]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.IsValidSourceKind("file") || !r.IsValidSourceKind("certified") {
+		t.Fatal("certified must be a valid source kind in a registry that does not list it")
+	}
+	if r.IsValidSourceKind("nonsense") {
+		t.Fatal("unknown kinds stay invalid")
+	}
+}

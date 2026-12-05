@@ -487,3 +487,91 @@ func TestBuildSnapshot_IncrementalReusedScopeReaddsNewServiceDir(t *testing.T) {
 		t.Fatalf("new top-level service dir must be re-added on a reused profile: %+v\n%s", pf.Profile.Scope, second.Files.Domain)
 	}
 }
+
+func TestBuildSnapshot_ProfilePendingStopsBeforeExtraction(t *testing.T) {
+	root, sha := tsRepoT(t)
+	extract := &countingBackend{}
+	profile := &cannedBackend{answers: []string{tsProfileAnswer}}
+	in := buildIn(root, sha, t.TempDir(), extract)
+	in.Profile = ProfileOptions{Backend: profile, OnProfile: func(context.Context, *Profile) (*prompts.Catalog, error) {
+		return nil, fmt.Errorf("review required: %w", ErrProfilePending)
+	}}
+	res, err := BuildSnapshot(context.Background(), in)
+	if !errors.Is(err, ErrProfilePending) || extract.total() != 0 || profile.calls != 1 || res.SnapshotID != "" {
+		t.Fatalf("profile calls=%d, extraction calls=%d, snapshot=%q, error=%v", profile.calls, extract.total(), res.SnapshotID, err)
+	}
+}
+
+func TestBuildSnapshot_FixedProfileScopeAndPacks(t *testing.T) {
+	const committed = "domains:\n  proj:\n    name: proj\n    scan:\n      include: ['src/f2.ts']\ntech: [typescript]\n"
+	for _, tc := range []struct{ name, manifest, extracted string }{
+		{"fixed owns scope", "", "src/f1.ts"},
+		{"committed manifest owns scope", committed, "src/f2.ts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := fiveFiles()
+			if tc.manifest != "" {
+				files[".depbot/chronicle.domain.yaml"] = tc.manifest
+			}
+			root, sha := newCodeRepoT(t, files)
+			model := &cannedBackend{}
+			extract := &countingBackend{}
+			pf := ProfileFile{ScopeSource: "approved", Profile: Profile{
+				Technologies: []Technology{{ID: "typescript", Pack: "none"}},
+				Scope:        Scope{Include: []ScopeRule{{Glob: "src/f1.ts", Reason: "approved scope"}}},
+			}}
+			in := buildIn(root, sha, t.TempDir(), extract)
+			in.Profile = ProfileOptions{Backend: model, ForceReprofile: true, Fixed: &pf, OnProfile: func(context.Context, *Profile) (*prompts.Catalog, error) {
+				t.Fatal("pack authoring ran for a fixed profile")
+				return nil, nil
+			}}
+			res, err := BuildSnapshot(context.Background(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if model.calls != 0 || extract.total() != 1 || extract.callsFor(tc.extracted) != 1 {
+				t.Fatalf("profile calls=%d, extraction calls=%v", model.calls, extract.calls)
+			}
+			got, err := ParseProfileFile(res.Files.Profile)
+			if err != nil || len(got.Packs) != 0 || !reflect.DeepEqual(got.Profile.Technologies, pf.Profile.Technologies) {
+				t.Fatalf("snapshot fixed profile %+v: %v", got, err)
+			}
+			if tc.manifest != "" && (string(res.Files.Domain) != tc.manifest || got.ScopeSource != "repo") {
+				t.Fatalf("committed manifest lost precedence: source=%s, manifest=%s", got.ScopeSource, res.Files.Domain)
+			}
+			if tc.manifest == "" && !reflect.DeepEqual(got.Profile, pf.Profile) {
+				t.Fatalf("fixed profile changed: got=%+v want=%+v", got.Profile, pf.Profile)
+			}
+		})
+	}
+}
+
+func TestBuildSnapshot_FixedProfileAuthorsRequestedPack(t *testing.T) {
+	root, sha := newCodeRepoT(t, fiveFiles())
+	pf := ProfileFile{ScopeSource: "approved", Profile: Profile{
+		Technologies: []Technology{{ID: "example", Language: "typescript", Pack: "new"}},
+		Scope:        Scope{Include: []ScopeRule{{Glob: "src/f1.ts"}}},
+	}}
+	in := buildIn(root, sha, t.TempDir(), &countingBackend{})
+	called := false
+	in.Profile = ProfileOptions{Fixed: &pf, OnFixedPacks: func(_ context.Context, proposal *Profile) (*prompts.Catalog, error) {
+		called = true
+		if len(proposal.Technologies) != 1 || proposal.Technologies[0].Pack != "new" {
+			t.Fatalf("pack request: %+v", proposal)
+		}
+		t := &proposal.Technologies[0]
+		t.Pack = PackIDFor(*t)
+		cat := prompts.NewCatalog()
+		cat.Add(prompts.CatalogPack{ID: t.Pack, Content: "# Example\n", Source: prompts.SourceFleet})
+		return cat, nil
+	}}
+	res, err := BuildSnapshot(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseProfileFile(res.Files.Profile)
+	if err != nil || !called || len(got.Packs) != 1 || got.Packs[0].ID != "example-typescript" ||
+		!reflect.DeepEqual(got.Profile.Technologies, pf.Profile.Technologies) || pf.Profile.Technologies[0].Pack != "new" {
+		t.Fatalf("fixed pack request: called=%v, profile=%+v, error=%v", called, got, err)
+	}
+}

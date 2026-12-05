@@ -32,6 +32,25 @@ func IsSignalExtractor(extractorID string) bool {
 	return false
 }
 
+// CertifiedSourceKind is the source_kind of a human certification or rejection
+// (written only by graph.CertifyTarget). Such a row is a label a reviewer put
+// on a fact, never an observation of it: every reader that asks "is there
+// evidence that this is in the code" must skip it (IsObservationRow /
+// notCertifiedSQL).
+const CertifiedSourceKind = "certified"
+
+// IsObservationRow reports whether an evidence row can count as an
+// observation: false for a certification or rejection label.
+func IsObservationRow(e EvidenceRow) bool {
+	return e.SourceKind != CertifiedSourceKind
+}
+
+// notCertifiedSQL holds for every evidence row that is not a certification
+// label (the SQL twin of IsObservationRow).
+func notCertifiedSQL(alias string) string {
+	return "COALESCE(" + alias + ".source_kind,'') <> '" + CertifiedSourceKind + "'"
+}
+
 // notSignalSQL holds for every evidence row that is not a signal row.
 func notSignalSQL(alias string) string {
 	quoted := make([]string, len(SignalExtractorIDs))
@@ -65,7 +84,7 @@ func (s *Store) RetiredNodeIDs(domainKey string) (map[int64]bool, error) {
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence v
 		      WHERE v.node_id = n.node_id AND v.evidence_polarity = 'positive'
 		        AND v.evidence_status IN ('valid','revalidated','stale')
-		        AND `+notSignalSQL("v")+`)`, domainKey)
+		        AND `+notSignalSQL("v")+` AND `+notCertifiedSQL("v")+`)`, domainKey)
 	if err != nil {
 		return nil, fmt.Errorf("RetiredNodeIDs: %w", err)
 	}

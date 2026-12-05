@@ -1,0 +1,37 @@
+schema_version: 2
+id: golang
+language: go
+frameworks: [net/http, gin, echo, chi]
+match:
+  exts: [.go]
+  manifests: [go.mod, go.work]
+sanitize:
+  strip_handler_loopback_calls: true
+  manifest_basenames: [go.mod]
+package_identity:
+  ecosystem: go
+  publisher_pattern: '^[a-z0-9-]+(\.[a-z0-9-]+)+/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$'
+  module_root_mode: go_module
+conformance:
+  - name: strips_handler_self_loopback_keeps_route_and_lowercase_injects_in_go
+    path: internal/api/orders_handler.go
+    from_type: handler
+    content: |
+      r.HandleFunc("/orders", handleOrders)
+    raw_facts:
+      - kind: endpoint
+        method: POST
+        target: /orders
+      - kind: http_call
+        method: POST
+        target: http://localhost:8080/orders
+      - kind: injects
+        to: storeClient
+    must_keep:
+      - kind: endpoint
+        target: /orders
+      - kind: injects
+        to: storeClient
+    must_drop:
+      - kind: http_call
+        target: http://localhost:8080/orders

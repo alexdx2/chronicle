@@ -1,0 +1,7 @@
+schema_version: 2
+id: kafka
+language: polyglot
+frameworks: [kafka, event-bus]
+match:
+  exts: [.ts, .js, .go, .py, .java, .cs, .rs]
+  contains: [Kafka, kafkajs, Confluent.Kafka, sarama, confluent_kafka, KafkaTemplate]

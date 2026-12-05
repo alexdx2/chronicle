@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -153,4 +154,79 @@ func createTestNode(t *testing.T, s *Store, revID int64) int64 {
 		t.Fatal(err)
 	}
 	return id
+}
+
+type fakeAliasRows struct {
+	yielded bool
+	err     error
+}
+
+func (f *fakeAliasRows) Next() bool {
+	if !f.yielded {
+		f.yielded = true
+		return true
+	}
+	return false
+}
+
+func (f *fakeAliasRows) Scan(dest ...any) error {
+	*(dest[0].(*int64)) = 1
+	*(dest[1].(*int64)) = 42
+	*(dest[2].(*string)) = "Orders"
+	*(dest[3].(*string)) = "orders"
+	*(dest[4].(*string)) = "manual"
+	*(dest[5].(*float64)) = 0.9
+	return nil
+}
+
+func (f *fakeAliasRows) Err() error { return f.err }
+
+func TestScanAliases_ChecksRowsErr(t *testing.T) {
+	t.Run("fake_rows_err_after_valid_row", func(t *testing.T) {
+		errBoom := errors.New("boom mid-iteration")
+		rows := &fakeAliasRows{err: errBoom}
+		if got, err := scanAliases(rows); !errors.Is(err, errBoom) {
+			t.Fatalf("expected scanAliases to return rows.Err() (%v), got rows=%+v err=%v", errBoom, got, err)
+		}
+	})
+
+	t.Run("sqlite_mid_iteration_error", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "aliases-err.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		revID := createTestRevision(t, s)
+		nodeID := createTestNode(t, s, revID)
+		if _, err := s.AddAlias(AliasRow{
+			NodeID: nodeID, Alias: "Orders", AliasKind: "manual", Confidence: 0.9,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.ListAliasesByNode(nodeID); err != nil || len(got) != 1 {
+			t.Fatalf("baseline ListAliasesByNode failed: got=%+v err=%v", got, err)
+		}
+
+		// Yield one valid alias row, then fail inside sqlite3_step on the second row.
+		if _, err := s.db.Exec(`
+			DROP TABLE node_aliases;
+			CREATE VIEW node_aliases AS
+			SELECT 1 AS alias_id, n.node_id AS node_id, 'Orders' AS alias, 'orders' AS normalized_alias, 'manual' AS alias_kind, 0.9 AS confidence
+			FROM graph_nodes n
+			UNION ALL
+			SELECT 2 AS alias_id, n.node_id AS node_id, 'bad' AS alias, 'bad' AS normalized_alias, 'manual' AS alias_kind, 0.9 AS confidence
+			FROM graph_nodes n
+			WHERE abs(-9223372036854775808) > 0;
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, err := s.ListAliasesByNode(nodeID); err == nil {
+			t.Fatalf("expected ListAliasesByNode to propagate mid-iteration rows.Err(), got %+v", got)
+		}
+		if got, err := s.ListAliasesAll(); err == nil {
+			t.Fatalf("expected ListAliasesAll to propagate mid-iteration rows.Err(), got %+v", got)
+		}
+	})
 }

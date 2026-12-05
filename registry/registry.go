@@ -85,6 +85,11 @@ func Load(data []byte) (*Registry, error) {
 		triggers:    toSet(f.TriggerKinds),
 	}
 
+	// A project's own chronicle.types.yaml replaces source_kinds wholesale, but
+	// chronicle_certify must keep working there: "certified" (the label
+	// graph.CertifyTarget writes) is valid in every registry.
+	r.sourceKinds["certified"] = true
+
 	for layer, types := range f.NodeTypes {
 		if !r.layers[layer] {
 			return nil, fmt.Errorf("registry validation: node_types references unknown layer %q", layer)

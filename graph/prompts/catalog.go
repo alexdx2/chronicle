@@ -3,6 +3,7 @@ package prompts
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,20 +36,37 @@ type CatalogPack struct {
 	Always   []string
 	// Structured: the Match section carries a machine-readable match: line.
 	Structured bool
+	// SpecV2 holds optional Technology Pack v2 declarative metadata (sidecar
+	// *.pack.yaml or fenced yaml pack-v2 block).
+	SpecV2 *PackSpecV2
+	// SpecSelects is true when the pack's file selection comes from SpecV2's
+	// match section because its text has no match: line. A pack with a match:
+	// line (every built-in .md pack) is selected by that line alone, as it
+	// always was; its SpecV2 then only carries sanitize, identity and
+	// conformance data.
+	SpecSelects bool
 }
 
 // Catalog holds one pack per id; the highest source wins.
 type Catalog struct {
 	packs map[string]CatalogPack
+	specs map[string]*PackSpecV2
 }
 
-func NewCatalog() *Catalog { return &Catalog{packs: map[string]CatalogPack{}} }
+func NewCatalog() *Catalog {
+	return &Catalog{packs: map[string]CatalogPack{}, specs: map[string]*PackSpecV2{}}
+}
 
-// BuiltinCatalog returns a catalog of all built-in technology packs.
+// BuiltinCatalog returns a catalog of all built-in technology packs and v2 specs.
 func BuiltinCatalog() *Catalog {
 	c := NewCatalog()
 	for id, tp := range builtinTechPacks {
-		c.Add(CatalogPack{ID: id, Content: tp.Content, Source: SourceBuiltin})
+		c.Add(CatalogPack{ID: id, Content: tp.Content, Source: SourceBuiltin, SpecV2: builtinPackV2ByID[strings.ToLower(id)]})
+	}
+	for id, spec := range builtinPackV2ByID {
+		if _, exists := c.specs[id]; !exists {
+			c.AddV2(spec, SourceBuiltin)
+		}
 	}
 	return c
 }
@@ -154,6 +172,12 @@ func firstHeading(content string) string {
 // Add inserts a pack unless one of a higher source is already present for the
 // id. Version, Match, Exts and Description are computed when empty.
 func (c *Catalog) Add(p CatalogPack) {
+	if c.packs == nil {
+		c.packs = map[string]CatalogPack{}
+	}
+	if c.specs == nil {
+		c.specs = map[string]*PackSpecV2{}
+	}
 	if cur, ok := c.packs[p.ID]; ok && cur.Source > p.Source {
 		return
 	}
@@ -163,8 +187,16 @@ func (c *Catalog) Add(p CatalogPack) {
 	if p.Match == "" {
 		p.Match = ExtractMatchSection(p.Content)
 	}
+	if p.SpecV2 == nil {
+		if sp, ok, err := ExtractPackV2Block(p.Content); ok && err == nil {
+			p.SpecV2 = sp
+		} else if p.Source == SourceBuiltin {
+			p.SpecV2 = builtinPackV2ByID[strings.ToLower(p.ID)]
+		}
+	}
 	if exts, always, contains, ok := ParseMatchLine(p.Match); ok {
 		p.Structured = true
+		p.SpecSelects = false // the match: line selects, as it always did
 		if p.Exts == nil {
 			p.Exts = exts
 		}
@@ -174,18 +206,64 @@ func (c *Catalog) Add(p CatalogPack) {
 		if p.Always == nil {
 			p.Always = always
 		}
+	} else if p.SpecV2 != nil && len(p.SpecV2.Match.Exts) > 0 {
+		p.Structured = true
+		p.SpecSelects = true
+		if p.Exts == nil {
+			p.Exts = append([]string(nil), p.SpecV2.Match.Exts...)
+		}
+		if p.Always == nil && len(p.SpecV2.Match.Always) > 0 {
+			p.Always = append([]string(nil), p.SpecV2.Match.Always...)
+		}
+		if p.Contains == nil && len(p.SpecV2.Match.Contains) > 0 {
+			p.Contains = append([]string(nil), p.SpecV2.Match.Contains...)
+		}
 	} else if p.Exts == nil {
 		p.Exts = MatchExts(p.Match)
 	}
 	if p.Description == "" {
 		p.Description = firstHeading(p.Content)
 	}
+	if p.SpecV2 != nil {
+		c.specs[strings.ToLower(p.ID)] = p.SpecV2
+	}
 	c.packs[p.ID] = p
 }
 
-// AddProjectPacks adds every *.md in dir as a project pack (id = lowercased
-// file stem, the same form the profile and the fleet registry use).
-// A missing dir is not an error.
+// AddV2 registers a parsed Technology Pack v2 spec. When spec carries prompt
+// text, it also enters the prompt catalog under SourcePriority rules.
+func (c *Catalog) AddV2(spec *PackSpecV2, src PackSource) {
+	if spec == nil || spec.ID == "" {
+		return
+	}
+	if c.specs == nil {
+		c.specs = map[string]*PackSpecV2{}
+	}
+	id := strings.ToLower(spec.ID)
+	if cur, ok := c.packs[id]; ok && cur.Source > src {
+		return
+	}
+	c.specs[id] = spec
+	if strings.TrimSpace(spec.Prompt) != "" {
+		c.Add(CatalogPack{
+			ID:          id,
+			Content:     spec.Prompt,
+			Source:      src,
+			Exts:        append([]string(nil), spec.Match.Exts...),
+			Always:      append([]string(nil), spec.Match.Always...),
+			Contains:    append([]string(nil), spec.Match.Contains...),
+			Structured:  true,
+			SpecV2:      spec,
+			SpecSelects: true,
+		})
+	}
+}
+
+// AddProjectPacks adds every *.md and *.pack.yaml in dir as a project pack.
+// An *.md pack's id is its lowercased file stem; a *.pack.yaml pack's id is
+// the spec's own id (spec.ID), not the file name. A missing dir is not an
+// error; a malformed *.pack.yaml, or a malformed fenced pack-v2 block in a
+// *.md, is.
 func (c *Catalog) AddProjectPacks(dir string) error {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -195,16 +273,95 @@ func (c *Catalog) AddProjectPacks(dir string) error {
 		return err
 	}
 	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+		if e.IsDir() {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return err
+		name := e.Name()
+		lower := strings.ToLower(name)
+		switch {
+		case strings.HasSuffix(lower, ".pack.yaml"):
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			spec, perr := ParsePackV2YAML(data)
+			if perr != nil {
+				return fmt.Errorf("project pack %s: %w", name, perr)
+			}
+			c.AddV2(spec, SourceProject)
+		case strings.HasSuffix(name, ".md"):
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			if _, _, berr := ExtractPackV2Block(string(data)); berr != nil {
+				return fmt.Errorf("project pack %s: malformed pack-v2 block: %w", name, berr)
+			}
+			c.Add(CatalogPack{ID: strings.ToLower(strings.TrimSuffix(name, ".md")), Content: string(data), Source: SourceProject})
 		}
-		c.Add(CatalogPack{ID: strings.ToLower(strings.TrimSuffix(e.Name(), ".md")), Content: string(data), Source: SourceProject})
 	}
 	return nil
+}
+
+// SpecsV2 returns all registered v2 specs sorted by id.
+func (c *Catalog) SpecsV2() []*PackSpecV2 {
+	if c == nil || len(c.specs) == 0 {
+		return nil
+	}
+	out := make([]*PackSpecV2, 0, len(c.specs))
+	for _, s := range c.specs {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// SanitizeRulesFor merges declarative PackSanitizeV2 rules from every registered
+// v2 spec whose match selectors cover filePath.
+func (c *Catalog) SanitizeRulesFor(filePath string) PackSanitizeV2 {
+	var merged PackSanitizeV2
+	seenPat := map[string]bool{}
+	seenMan := map[string]bool{}
+	for _, spec := range c.SpecsV2() {
+		if !spec.MatchPath(filePath) {
+			continue
+		}
+		for _, p := range spec.Sanitize.TypeDeclPatterns {
+			if !seenPat[p] {
+				seenPat[p] = true
+				merged.TypeDeclPatterns = append(merged.TypeDeclPatterns, p)
+			}
+		}
+		if spec.Sanitize.InlineTypeImports {
+			merged.InlineTypeImports = true
+		}
+		if spec.Sanitize.RejectLowercaseInjects {
+			merged.RejectLowercaseInjects = true
+		}
+		if spec.Sanitize.StripHandlerLoopback {
+			merged.StripHandlerLoopback = true
+		}
+		for _, m := range spec.Sanitize.ManifestBasenames {
+			lm := strings.ToLower(m)
+			if !seenMan[lm] {
+				seenMan[lm] = true
+				merged.ManifestBasenames = append(merged.ManifestBasenames, m)
+			}
+		}
+	}
+	return merged
+}
+
+// PackageIdentities returns all declared PackPackageIdentityV2 specs sorted by ecosystem.
+func (c *Catalog) PackageIdentities() []PackPackageIdentityV2 {
+	var out []PackPackageIdentityV2
+	for _, spec := range c.SpecsV2() {
+		if spec.PackageIdentity != nil && spec.PackageIdentity.PublisherPattern != "" {
+			out = append(out, *spec.PackageIdentity)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Ecosystem < out[j].Ecosystem })
+	return out
 }
 
 func (c *Catalog) Get(id string) (CatalogPack, bool) {

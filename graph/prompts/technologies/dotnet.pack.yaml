@@ -1,0 +1,15 @@
+schema_version: 2
+id: dotnet
+language: csharp
+frameworks: [aspnet, dotnet]
+match:
+  exts: [.cs, .fs, .vb, .csproj, .fsproj, .vbproj]
+  always: [.csproj, .fsproj, .vbproj]
+  manifests: [Directory.Packages.props, packages.config, Directory.Build.props]
+sanitize:
+  strip_handler_loopback_calls: true
+  manifest_basenames: [.csproj, .fsproj, .vbproj, Directory.Packages.props]
+package_identity:
+  ecosystem: nuget
+  publisher_pattern: '^[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+$'
+  module_root_mode: first_segment

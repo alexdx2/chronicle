@@ -293,6 +293,43 @@ func (s *Store) GetNodesByKeys(keys []string) ([]NodeRow, []string, error) {
 	return out, missing, nil
 }
 
+// NodeNamesByIDs returns the display name of every node id found, in as few
+// queries as SQLite's bound-variable limit allows (one per chunk of ids).
+func (s *Store) NodeNamesByIDs(ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	for start := 0; start < len(ids); start += sqlVarChunk {
+		end := start + sqlVarChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part := ids[start:end]
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := s.db.Query(`SELECT node_id, name FROM graph_nodes WHERE node_id IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("NodeNamesByIDs: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			var name string
+			if err := rows.Scan(&id, &name); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("NodeNamesByIDs scan: %w", err)
+			}
+			out[id] = name
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 // GetNodeByID returns the node with the given node_id.
 func (s *Store) GetNodeByID(id int64) (*NodeRow, error) {
 	const q = `

@@ -677,3 +677,45 @@ func TestLoad_CoverageLandsUnderTheFilesDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_LegacySignalEvidence(t *testing.T) {
+	s := &Snapshot{
+		Header: Header{Kind: "header", Format: Format, Version: Version, Domains: []string{"d"}, FactSchema: FactSchema},
+		Nodes: []Node{{
+			Kind: "node", ID: "code:provider:d:a", Layer: "code", Type: "provider", Domain: "d", Name: "A", Status: "active",
+			Evidence: []Evidence{
+				{Source: "git", Extractor: "churn-git", ExtractorVersion: "1", Status: "valid"},
+				{Source: "file", File: "a.ts", Extractor: "chronicle-scan", ExtractorVersion: "1", Status: "valid"},
+			},
+		}},
+	}
+	var encoded bytes.Buffer
+	if err := Encode(&encoded, s); err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err := Decode(&encoded, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, closeGraph, err := Load(decoded, testRegistry(t), LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeGraph()
+	id, err := g.Store().GetNodeIDByKey(s.Nodes[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := g.Store().ListEvidenceByNode(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ExtractorID != "chronicle-scan" {
+		t.Errorf("legacy signal loaded: got %d rows, want only chronicle-scan evidence", len(rows))
+	}
+	for _, row := range rows {
+		if row.Metadata != "{}" {
+			t.Errorf("snapshot evidence metadata = %q, want {}", row.Metadata)
+		}
+	}
+}

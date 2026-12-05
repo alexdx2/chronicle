@@ -1,0 +1,39 @@
+schema_version: 2
+id: python
+language: python
+frameworks: [fastapi, flask, celery]
+match:
+  exts: [.py]
+  manifests: [pyproject.toml, setup.py, setup.cfg, Pipfile, requirements.txt]
+sanitize:
+  reject_lowercase_injects: false
+  strip_handler_loopback_calls: true
+  manifest_basenames: [pyproject.toml, setup.py, setup.cfg, Pipfile, requirements.txt]
+package_identity:
+  ecosystem: pypi
+  publisher_pattern: '^[a-z0-9][a-z0-9._-]+$'
+  module_root_mode: first_segment
+conformance:
+  - name: keeps_lowercase_di_and_strips_handler_loopback
+    path: app/routes/orders.py
+    from_type: handler
+    content: |
+      @router.post("/orders")
+      def create_order(): pass
+    raw_facts:
+      - kind: endpoint
+        method: POST
+        target: /orders
+      - kind: injects
+        to: get_db
+      - kind: http_call
+        method: POST
+        target: http://127.0.0.1:8000/orders
+    must_keep:
+      - kind: endpoint
+        target: /orders
+      - kind: injects
+        to: get_db
+    must_drop:
+      - kind: http_call
+        target: http://127.0.0.1:8000/orders

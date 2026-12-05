@@ -538,6 +538,10 @@ func evidenceAddHandler(g *graph.Graph) server.ToolHandlerFunc {
 			AssertionKind:    strParam(args, "assertion_kind"),
 		}
 
+		if input.SourceKind == graph.CertifiedSourceKind {
+			return errorResult(fmt.Errorf("source_kind %q is written only by chronicle_certify", input.SourceKind)), nil
+		}
+
 		nodeKey := strParam(args, "node_key")
 		edgeKey := strParam(args, "edge_key")
 
@@ -1769,12 +1773,12 @@ func queryPathHandler(g *graph.Graph) server.ToolHandlerFunc {
 
 func impactTool() mcp.Tool {
 	return mcp.NewTool("chronicle_impact",
-		mcp.WithDescription("Analyze blast radius of a node change. Reverse dependency traversal with forward expansion to find affected endpoints and topics. Returns impacted components (with impact_score) and affected API surface. Trust scores >= 80. If result is empty or small, graph may be incomplete — search code. Result includes view_url — a dashboard deep link to the equivalent impact diagram (forward-looking #v route)."),
+		mcp.WithDescription("Analyze blast radius of a node change. Reverse dependency traversal with forward expansion to find affected endpoints and topics. Returns impacted components (with impact_score, at most top_k of them) and the affected API surface over ALL impacted components, not only the returned ones. total_impacted is the full count of impacted components before top_k was applied; truncated is true when impacts holds fewer than that. Trust scores >= 80. If result is empty or small, graph may be incomplete — search code. Result includes view_url — a dashboard deep link to the equivalent impact diagram (forward-looking #v route)."),
 		mcp.WithString("node_key", mcp.Required(), mcp.Description("Node key OR name (e.g. 'OrderService' or 'data:model:orders:order')")),
 		mcp.WithNumber("depth", mcp.Description("Max depth (default 4)")),
 		mcp.WithString("derivation", mcp.Description("Comma-separated derivation filter")),
 		mcp.WithNumber("min_score", mcp.Description("Minimum impact score (default 0.1)")),
-		mcp.WithNumber("top_k", mcp.Description("Max results (default 50)")),
+		mcp.WithNumber("top_k", mcp.Description("Max impacted components returned (default 50, at most 500; values below 1 mean the default, values above 500 mean 500)")),
 	)
 }
 
@@ -1785,10 +1789,8 @@ func impactHandler(g *graph.Graph) server.ToolHandlerFunc {
 		if depth == 0 {
 			depth = 4
 		}
-		topK := intParam(args, "top_k")
-		if topK == 0 {
-			topK = 50
-		}
+		// A negative top_k means "all" to QueryImpact: never from a caller.
+		topK := graph.ClampTopK(intParam(args, "top_k"))
 		minScore := float64Param(args, "min_score")
 		var filter []string
 		if d := strParam(args, "derivation"); d != "" {

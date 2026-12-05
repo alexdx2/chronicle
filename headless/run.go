@@ -32,7 +32,9 @@ import (
 // ChronicleDir and fails otherwise. mcpserver.CommitScanOutbox does not record
 // file coverage (only the MCP file_extracted paths do), so Run does it itself.
 type RunInput struct {
-	G *graph.Graph
+	// VersionSuffix records project scan configuration alongside the pack version.
+	VersionSuffix string
+	G             *graph.Graph
 	// Catalog supplies tech packs; nil -> built-in packs plus <ChronicleDir>/packs.
 	Catalog *prompts.Catalog
 	// Guide, when set, wins over Catalog: the caller built it once and uses the
@@ -76,6 +78,8 @@ type RunInput struct {
 	// still go through OnFiles per committed wave. It is called concurrently
 	// from the extraction workers and must be safe for that and quick.
 	OnFileDone func(path, status string)
+	// OnLayer reports the layer of the next dispatched extraction item.
+	OnLayer func(string)
 }
 
 // testFileNote is appended to the system guide of a file in the scan's test globs.
@@ -105,6 +109,8 @@ type FileUsage struct {
 	// Facts is the number of the model's facts left after sanitizeFacts and
 	// the commit's cleaner.
 	Facts int `json:"facts,omitempty"`
+	// Kinds is Facts by the facts' kind (set when the wave is committed).
+	Kinds map[string]int `json:"kinds,omitempty"`
 	// ModelEmpty: the model returned no fact and the deterministic merge added
 	// at least one.
 	ModelEmpty bool `json:"model_empty,omitempty"`
@@ -232,6 +238,43 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("headless: create scan run: %w", err)
 	}
+	guide := in.Guide
+	if guide == nil {
+		cat := in.Catalog
+		if cat == nil {
+			cat = prompts.BuiltinCatalog()
+			if err := cat.AddProjectPacks(filepath.Join(in.ChronicleDir, "packs")); err != nil {
+				return nil, fmt.Errorf("project packs: %w", err)
+			}
+		}
+		guide = newGuideSet(g, in.Manifest.Tech, cat)
+	}
+	versionFor := in.VersionFor
+	if versionFor == nil {
+		versionFor = func(path string) string {
+			_, refs := guide.For(path)
+			return ExtractorVersion(refs) + in.VersionSuffix
+		}
+	}
+
+	coverage, err := st.ListCoverage(in.Domain)
+	if err != nil {
+		return nil, fmt.Errorf("headless: coverage: %w", err)
+	}
+	covered := map[string]store.CoverageRow{}
+	for _, c := range coverage {
+		if c.ExtractorID == "chronicle-scan" {
+			covered[c.FilePath] = c
+		}
+	}
+	versionOK := func(path, stored string) bool {
+		return versionCurrent(stored, versionFor(path), in.VersionSuffix, in.VersionFor == nil)
+	}
+	if err := reopenStaleReadings(st, rev, in.Files, covered, versionOK, func(path string) (string, error) {
+		return gitutil.FileBlobSHA(in.RepoRoot, path)
+	}); err != nil {
+		return nil, err
+	}
 	var discFiles []string
 	if len(in.Files) > 0 {
 		disc, err := g.DiscoverFilesOpts(in.RepoRoot, in.Domain, rev, in.Manifest, graph.DiscoverOpts{VotesNeeded: 1, Files: in.Files})
@@ -255,24 +298,6 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		}
 	}
 
-	guide := in.Guide
-	if guide == nil {
-		cat := in.Catalog
-		if cat == nil {
-			cat = prompts.BuiltinCatalog()
-			if err := cat.AddProjectPacks(filepath.Join(in.ChronicleDir, "packs")); err != nil {
-				return nil, fmt.Errorf("project packs: %w", err)
-			}
-		}
-		guide = newGuideSet(g, in.Manifest.Tech, cat)
-	}
-	versionFor := in.VersionFor
-	if versionFor == nil {
-		versionFor = func(path string) string {
-			_, refs := guide.For(path)
-			return ExtractorVersion(refs)
-		}
-	}
 	wantOutbox := filepath.Join(in.ChronicleDir, "scan-outbox", fmt.Sprintf("%d", rev))
 	// fail returns the partial result together with the error.
 	fail := func(err error) (*RunResult, error) {
@@ -286,18 +311,38 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	// A skipped file with an error (oversize, binary) is recorded too, with its
 	// blob: unchanged it is done, changed it is sent again.
 	recordCoverage := func(files []FileUsage, commitErrs []string) error {
+		var failed []string
 		for _, f := range files {
-			if f.Status == "failed" || f.Status == "provider_error" || f.Status == "cancelled" ||
-				commitFailed(commitErrs, f.Path) {
+			var status string
+			switch {
+			case f.Status == "cancelled":
 				continue
+			case f.Status == "failed" || f.Status == "provider_error" || commitFailed(commitErrs, f.Path):
+				failed = append(failed, f.Path)
+				continue
+			case f.Status == "skipped":
+				status = f.Status
+			case f.Facts > 0:
+				status = store.ModelCoverageFacts
+			case f.ModelEmpty:
+				status = store.ModelCoverageEmptyWithCandidates
+			default:
+				status = store.ModelCoverageEmpty
 			}
 			blob, _ := gitutil.FileBlobSHA(in.RepoRoot, f.Path)
 			if err := st.UpsertCoverage(store.CoverageRow{
 				DomainKey: in.Domain, FilePath: f.Path, ExtractorID: "chronicle-scan",
 				ExtractorVersion: versionFor(f.Path),
-				Status:           f.Status, BlobSHA: blob,
+				Status:           status, BlobSHA: blob,
 			}); err != nil {
 				return fmt.Errorf("headless: record coverage: %w", err)
+			}
+		}
+		// A forced attempt can fail at the same blob as a previous reading.
+		// Remove that coverage so the next run still retries the file.
+		for _, domain := range []string{in.Domain, ""} {
+			if err := st.DeleteCoverageOf(domain, "chronicle-scan", failed); err != nil {
+				return fmt.Errorf("headless: clear failed coverage: %w", err)
 			}
 		}
 		return nil
@@ -333,7 +378,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			res.Files = append(res.Files, files...)
 			// Always commit what the wave managed to write, even when it
 			// was cut short.
-			cr, err := mcpserver.CommitScanOutbox(g, in.ChronicleDir, in.Domain, rev, true)
+			cr, err := mcpserver.CommitFreshScanOutbox(g, in.ChronicleDir, in.Domain, rev, true)
 			if err != nil {
 				if waveErr != nil {
 					return fail(waveErr)
@@ -353,6 +398,9 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 					// cleaner, not before it.
 					if n, ok := cr.ModelFacts[list[i].Path]; ok {
 						list[i].Facts = n
+					}
+					if k, ok := cr.ModelFactKinds[list[i].Path]; ok {
+						list[i].Kinds = k
 					}
 					// Dropped adds what the cleaner removed to what the
 					// sanitizer did.
@@ -551,6 +599,13 @@ func commitFailed(msgs []string, path string) bool {
 	return false
 }
 
+var extractionStages = [...]string{
+	graph.LayerContracts:    "extract:contracts",
+	graph.LayerStructure:    "extract:structure",
+	graph.LayerIntegrations: "extract:integrations",
+	graph.LayerTests:        "extract:tests",
+}
+
 // runWave extracts one checkout batch with a bounded worker pool and writes
 // one outbox artifact per item.
 func runWave(ctx context.Context, in RunInput, b graph.CheckoutBatch, items []graph.CheckoutItem, guide *GuideSet, conc, maxTokens int) ([]FileUsage, error) {
@@ -573,9 +628,17 @@ func runWave(ctx context.Context, in RunInput, b graph.CheckoutBatch, items []gr
 			}
 		}()
 	}
+	layer := 0
 	for i := range items {
 		if ctx.Err() != nil {
 			break
+		}
+		if in.OnLayer != nil {
+			next := graph.LayerOf(items[i].FilePath)
+			if next != layer {
+				layer = next
+				in.OnLayer(extractionStages[layer])
+			}
 		}
 		jobs <- i
 	}
@@ -778,7 +841,8 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		var parsed *parsedAnswer
 		if len(answers) == parts && fu.Status == "" {
 			parsed = mergeAnswers(answers)
-			parsed.Facts, fu.Dropped = sanitizeFacts(item.FilePath, content, parsed.Facts)
+			// The run's own catalog: sanitize rules of a project .pack.yaml apply.
+			parsed.Facts, fu.Dropped = SanitizeFactsWithCatalog(guide.cat, item.FilePath, content, parsed.Facts)
 			fu.Facts = countFacts(parsed.Facts)
 		}
 		if parsed != nil {
@@ -795,6 +859,52 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		return fu, err
 	}
 	return fu, writeAtomic(graph.OutboxArtifactPath(b.OutboxDir, item.FilePath), data)
+}
+
+// versionCurrent reports whether a stored coverage version is the current one
+// for a file. Equal is current. So is the version a file got before the
+// scan-config suffix was appended to what `chronicle extract` records
+// (RunInput.VersionSuffix): the pack part alone. That keeps an upgrade from
+// re-reading, with the model, every file an earlier extract covered; the suffix
+// is only appended to versions this run writes. A full scan, which supplies its
+// own VersionFor, compares exactly (a changed scan config re-reads there).
+func versionCurrent(stored, want, suffix string, defaultVersion bool) bool {
+	if stored == want {
+		return true
+	}
+	return defaultVersion && suffix != "" && strings.HasSuffix(want, suffix) && stored == strings.TrimSuffix(want, suffix)
+}
+
+// reopenStaleReadings reopens the satisfied scan_file obligation of every file
+// whose recorded reading no longer matches (other extractor version, or other
+// content). Only a file this revision already satisfied can need it, so on a
+// fresh revision (a full scan) nothing is looked at; the cheap version check
+// runs before the blob is hashed.
+func reopenStaleReadings(st *store.Store, rev int64, files []string, covered map[string]store.CoverageRow, versionOK func(path, stored string) bool, blobOf func(string) (string, error)) error {
+	satisfied, err := st.SatisfiedScanFileTargets(rev)
+	if err != nil {
+		return fmt.Errorf("headless: satisfied obligations: %w", err)
+	}
+	if len(satisfied) == 0 {
+		return nil
+	}
+	for _, path := range files {
+		if satisfied[path] == 0 {
+			continue
+		}
+		c, ok := covered[path]
+		stale := !ok || !versionOK(path, c.ExtractorVersion)
+		if !stale {
+			blob, err := blobOf(path)
+			stale = err != nil || c.BlobSHA != blob
+		}
+		if stale {
+			if err := st.ReopenSatisfiedScanFile(rev, path); err != nil {
+				return fmt.Errorf("headless: reopen stale reading: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // countFacts returns the number of elements of a JSON array of facts.

@@ -280,6 +280,10 @@ func filterEvidence(rows []store.EvidenceRow) []Evidence {
 		if IsDerivedEvidence(e.SourceKind, e.ExtractorID) {
 			continue
 		}
+		assertion := rawOrNil(e.Assertion)
+		if e.SourceKind == store.CertifiedSourceKind {
+			assertion = certifiedAssertion(e.Assertion)
+		}
 		out = append(out, Evidence{
 			ID:               e.EvidenceUID,
 			Source:           e.SourceKind,
@@ -294,12 +298,35 @@ func filterEvidence(rows []store.EvidenceRow) []Evidence {
 			Status:           e.EvidenceStatus,
 			Verification:     e.VerificationStatus,
 			Confidence:       e.Confidence,
-			Assertion:        rawOrNil(e.Assertion),
+			Assertion:        assertion,
 			AssertionKind:    e.AssertionKind,
 			AssertionVersion: e.AssertionVersion,
 		})
 	}
 	return out
+}
+
+// certifiedAssertion keeps what a certification row says about the decision
+// (decision, reviewer, decided_at) and nothing else: the reviewer's free-text
+// reason is private to the local database and must not be committed to git in
+// graph.jsonl. Whitelisting, not deleting "reason", so a key a later version
+// adds stays out until it is added here on purpose.
+func certifiedAssertion(raw string) json.RawMessage {
+	var in map[string]any
+	if json.Unmarshal([]byte(raw), &in) != nil {
+		return nil
+	}
+	out := map[string]any{}
+	for _, k := range []string{"decision", "reviewer", "decided_at"} {
+		if v, ok := in[k]; ok {
+			out[k] = v
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return b
 }
 
 // formatRange renders an evidence row's source location: "L:C-L:C" when

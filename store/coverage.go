@@ -13,6 +13,13 @@ import (
 // store-side source of truth; snapshot.FactSchema is expected to equal it.
 const FactSchemaVersion = 1
 
+// Model coverage outcomes record what reached graph resolution for a file.
+const (
+	ModelCoverageFacts               = "model_facts"
+	ModelCoverageEmpty               = "model_empty"
+	ModelCoverageEmptyWithCandidates = "model_empty_with_candidates"
+)
+
 // CoverageRow is one row of file_coverage: what one extractor saw the last
 // time it looked at one file — its outcome (Status) and the git blob of the
 // file's content at that moment (BlobSHA).

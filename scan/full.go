@@ -24,6 +24,9 @@ import (
 // FullOptions drive one full scan: a repository from an empty database to a
 // complete graph without an agent.
 type FullOptions struct {
+	planOnly bool
+	packIDs  []string
+	OnStage  func(string)
 	// RepoRoot is the working copy at the commit being scanned; the caller has
 	// already done paths.SetProjectRoot(RepoRoot).
 	RepoRoot    string
@@ -58,6 +61,10 @@ type FullOptions struct {
 	// OnPlan is called once per domain, after the files to send are known and
 	// before the first request to the model.
 	OnPlan func(Plan)
+	// OnFacts is called for each file of a committed wave with the model's facts
+	// counted by FactGroup (only for files that have any). They are the facts the
+	// model stated, not graph nodes: resolution happens after the last wave.
+	OnFacts func(path string, groups map[string]int)
 }
 
 // Plan is what a domain's scan is about to do, for progress reporting.
@@ -66,6 +73,9 @@ type Plan struct {
 	InScope        int // files to consider (a full scan: the scan scope; an incremental one: the changed and retried files)
 	AlreadyCovered int // of them, covered at the same blob (a restored build state included)
 	ToSend         int // going to the model
+	// Layers counts the files going to the model per extraction layer
+	// (LayerNames); nil when none go.
+	Layers map[string]int `json:"layers,omitempty"`
 }
 
 // FailedFile is a file the scan could not finish, or deliberately passed over.
@@ -94,6 +104,7 @@ type DomainReport struct {
 // FullReport is the outcome of FullScan. On error or cancellation the report
 // is partial and the state on disk is fit to resume from.
 type FullReport struct {
+	droppedScope    map[string]bool
 	HeadSHA         string         `json:"head_sha"`
 	ManifestCreated bool           `json:"manifest_created"`
 	Domains         []DomainReport `json:"domains"`
@@ -235,6 +246,9 @@ func (r *fullRun) refusedDomain(key string) (int, bool, error) {
 // finish fills the report's closing fields from what the run accumulated. A
 // store error while judging the model's output is returned.
 func (r *fullRun) finish(ctx context.Context, runErr error) error {
+	if r.o.planOnly {
+		return nil
+	}
 	rep := r.rep
 	rep.ModelCoverage = r.coverage
 	refused := map[string]int{}
@@ -269,7 +283,7 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 	if g == nil {
 		return rep, errors.New("scan: FullScan needs a graph")
 	}
-	if o.Backend == nil && !o.NoExtract {
+	if o.Backend == nil && !o.NoExtract && !o.planOnly {
 		return rep, errors.New("scan: FullScan needs a backend unless NoExtract is set")
 	}
 	if o.Concurrency <= 0 {
@@ -387,9 +401,12 @@ func (r *fullRun) guide() (*headless.GuideSet, error) {
 		}
 		r.cat = cat
 	}
-	tech := append([]string{}, r.m.Tech...)
-	if r.o.Profile != nil {
-		tech = append(tech, techIDs(*r.o.Profile)...) // the profile's pack choices join the manifest's technologies
+	tech := r.o.packIDs
+	if tech == nil {
+		tech = append([]string{}, r.m.Tech...)
+		if r.o.Profile != nil {
+			tech = append(tech, techIDs(*r.o.Profile)...) // the profile's pack choices join the manifest's technologies
+		}
 	}
 	return headless.NewGuide(r.cat, tech), nil
 }
@@ -422,26 +439,28 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	defer func() { r.rep.Domains = append(r.rep.Domains, dr) }()
 	r.noteDomain(d.Key)
 
-	// Structural pass: no model, no previous scan needed. A failure here is not
-	// fatal — extraction does not depend on it — but the scan is then incomplete.
-	sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, true)
-	dr.Structural = sr
-	switch {
-	case serr != nil:
-		r.structuralOK = false
-		r.addExtra("structural pass failed: " + serr.Error())
-	case sr != nil && !sr.Complete:
-		r.structuralOK = false
-	}
-	// The manifest's infrastructure (brokers, caches, databases) is part of
-	// the structural picture: without a model run nothing else would create
-	// those nodes, and C1 would say the system touches nothing.
-	if sr != nil {
-		if err := r.g.EnsureManifestInfra(d.Key, sr.RevisionID, r.m); err != nil {
-			r.addExtra("manifest infrastructure: " + err.Error())
+	if !r.o.planOnly {
+		// Structural pass: no model, no previous scan needed. A failure here is not
+		// fatal — extraction does not depend on it — but the scan is then incomplete.
+		sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, true)
+		dr.Structural = sr
+		switch {
+		case serr != nil:
+			r.structuralOK = false
+			r.addExtra("structural pass failed: " + serr.Error())
+		case sr != nil && !sr.Complete:
+			r.structuralOK = false
 		}
-		if _, err := r.g.EnsureManifestProduct(d.Key, sr.RevisionID, r.m); err != nil {
-			r.addExtra("manifest product: " + err.Error())
+		// The manifest's infrastructure (brokers, caches, databases) is part of
+		// the structural picture: without a model run nothing else would create
+		// those nodes, and C1 would say the system touches nothing.
+		if sr != nil {
+			if err := r.g.EnsureManifestInfra(d.Key, sr.RevisionID, r.m); err != nil {
+				r.addExtra("manifest infrastructure: " + err.Error())
+			}
+			if _, err := r.g.EnsureManifestProduct(d.Key, sr.RevisionID, r.m); err != nil {
+				r.addExtra("manifest product: " + err.Error())
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -463,8 +482,10 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err != nil {
 		return err
 	}
-	if err := r.retireDeleted(d, &dr); err != nil {
-		return err
+	if !r.o.planOnly {
+		if err := r.retireDeleted(d, &dr); err != nil {
+			return err
+		}
 	}
 	todo, done, err := pendingFiles(st, d.Key, r.o.RepoRoot, list, versionFrom(guide, r.o.RepoRoot))
 	if err != nil {
@@ -474,17 +495,24 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	todo, done = forceConfigConsumers(r.o.RepoRoot, table, list, todo, done, pending)
 	dr.AlreadyCovered = len(done)
 	dr.Sent = len(todo)
-	if err := reopenObligations(st, d.Key, r.head, done); err != nil {
-		return err
-	}
 	if r.o.OnPlan != nil {
 		send := len(todo)
 		if r.o.NoExtract {
 			send = 0
 		}
-		r.o.OnPlan(Plan{Domain: d.Key, InScope: len(list), AlreadyCovered: len(done), ToSend: send})
+		var layers map[string]int
+		if send > 0 {
+			layers = layerCounts(todo)
+		}
+		r.o.OnPlan(Plan{Domain: d.Key, InScope: len(list), AlreadyCovered: len(done), ToSend: send, Layers: layers})
 	}
 
+	if r.o.planOnly {
+		return nil
+	}
+	if err := reopenObligations(st, d.Key, r.head, done); err != nil {
+		return err
+	}
 	switch {
 	case r.o.NoExtract:
 		dr.Sent = 0
@@ -797,9 +825,16 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 		G: r.g, RepoRoot: r.o.RepoRoot, ChronicleDir: paths.DirAt(r.o.RepoRoot), Domain: d.Key, Manifest: r.m,
 		HeadSHA: r.head, Files: todo, Backend: r.o.Backend, Concurrency: r.o.Concurrency,
 		ContextWindow: r.o.ContextWindow, FileTimeout: r.o.FileTimeout,
-		OnFileDone: r.o.OnFileDone, Guide: guide, VersionFor: versionFrom(guide, r.o.RepoRoot), IsTest: r.isTest(d),
+		OnFileDone: r.o.OnFileDone, OnLayer: r.o.OnStage, Guide: guide, VersionFor: versionFrom(guide, r.o.RepoRoot), IsTest: r.isTest(d),
 		Note: r.configNote(d.Key),
 		OnFiles: func(fs []headless.FileUsage) {
+			if r.o.OnFacts != nil {
+				for _, f := range fs {
+					if g := FactGroups(f.Kinds); len(g) > 0 {
+						r.o.OnFacts(f.Path, g)
+					}
+				}
+			}
 			ms := MetricsFrom(model, fs, time.Now())
 			r.rep.Metrics = append(r.rep.Metrics, ms...)
 			if r.o.OnFiles != nil {
