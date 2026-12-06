@@ -105,15 +105,16 @@ func httpFact(rule string, f *FileCtx, l lex.Line, value, cfgKey string) (truth.
 func init() {
 	isCS := func(p string) bool { return hasExt(p, ".cs") }
 	isJS := func(p string) bool { return hasExt(p, ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") }
+	isJSOrHTML := func(p string) bool { return isJS(p) || isHTMLPath(p) } // inline <script> blocks too
 	isPy := func(p string) bool { return hasExt(p, ".py") }
 	Rules = append(Rules,
 		funcRule{"csharp.httpclient_base", isCS, applyCSharpBase},
 		funcRule{"csharp.http_literal", isCS, lineRule("csharp.http_literal", csHTTPLiteral)},
 		funcRule{"csharp.refit", isCS, lineRule("csharp.refit", csRefit)},
 		funcRule{"csharp.webclient_literal", isCS, lineRule("csharp.webclient_literal", csWebClientLiteral)},
-		funcRule{"axios.create", isJS, applyAxiosCreate},
-		funcRule{"fetch.literal", isJS, lineRule("fetch.literal", jsFetch)},
-		funcRule{"fetch.template", isJS, applyFetchTemplate},
+		funcRule{"axios.create", isJSOrHTML, withInlineScripts(applyAxiosCreate)},
+		funcRule{"fetch.literal", isJSOrHTML, withInlineScripts(lineRule("fetch.literal", jsFetch))},
+		funcRule{"fetch.template", isJSOrHTML, withInlineScripts(applyFetchTemplate)},
 		funcRule{"nest.httpservice", isJS, lineRule("nest.httpservice", nestHTTP)},
 		funcRule{"requests.literal", isPy, lineRule("requests.literal", pyRequests)},
 	)

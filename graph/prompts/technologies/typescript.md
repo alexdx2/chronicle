@@ -27,6 +27,13 @@ Recognize these HTTP clients when URL and method are visible:
 Relative URLs => `calls_endpoint`
 Absolute external URLs => `http_call`
 
+Browser code is the exception: its relative URLs (`request('api/vet/vets')`) are
+`{"kind":"http_call","method":"GET","target":"/api/vet/vets"}`. The scan links it to the service that serves the page.
+One `http_call` per call site, not for a wrapper's `fetch`.
+
+`new WebSocketServer({ path: '/x' })`, or a `url.startsWith('/relay')` branch in
+`server.on('upgrade', ...)` that reaches `handleUpgrade`, is an `endpoint` with `method: "WS"`.
+
 ## Type annotations vs runtime usage
 
 TypeScript type annotations (`: User`, `as Order`) are NOT `uses_model`.

@@ -52,9 +52,11 @@ var peerLocalReceivers = map[string]bool{
 }
 
 // peerCallSchemes are the schemes a service is called through. A connection
-// string (postgres, redis, amqp, s3) or a mail address is not a call.
+// string (postgres, redis, amqp, s3) or a mail address is not a call. lb is
+// the load-balanced discovery address of Spring Cloud (lb://customers-service):
+// the host is the name a service registers under.
 var peerCallSchemes = map[string]bool{
-	"http": true, "https": true, "ws": true, "wss": true, "grpc": true, "grpcs": true,
+	"http": true, "https": true, "ws": true, "wss": true, "grpc": true, "grpcs": true, "lb": true,
 }
 
 // peerPlaceholderHosts are single-label hosts that stand for "no value".

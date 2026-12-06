@@ -103,6 +103,7 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 	var namedUses []namedUse
 	classDecls := map[string][]classDecl{}
 	var useFiles []string // sources a client may be built in; read again once the table is complete
+	manifestOf := nearestManifestFn(sorted)
 	defer func() {
 		if tooBig > 0 {
 			log.Printf("scan: config: skipped %d files larger than %d bytes", tooBig, maxConfigBytes)
@@ -174,6 +175,7 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 		case isGenericConfigFile(p) && !strings.HasPrefix(lower, "appsettings") && !strings.HasPrefix(lower, ".env") &&
 			!strings.HasPrefix(lower, "docker-compose") && !strings.HasPrefix(lower, "compose."):
 			parseGenericConfig(t, p, body)
+			parseGatewayConfig(t, p, body, manifestOf)
 		case strings.HasSuffix(lower, ".json"):
 			parseAppsettings(t, p, body)
 		case strings.HasPrefix(lower, ".env"):

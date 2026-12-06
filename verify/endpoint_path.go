@@ -24,24 +24,36 @@ var (
 	endpointRegistration     = regexp.MustCompile(`(?i)(?:@controller|\b(?:get|post|put|patch|delete|head|options|all|route|use|path|re_path|register|handle(?:func)?|map\w+|http(?:get|post|put|patch|delete|head|options)|(?:get|post|put|patch|delete|request)mapping))\s*$`)
 	endpointBareRegistration = regexp.MustCompile(`^\s*(?:get|post|put|patch|delete|head|options|match)\s+$`)
 	endpointLookup           = regexp.MustCompile(`(?i)\b(?:cache|map)\s*\.\s*get\s*$`)
-	endpointExcludedCall     = regexp.MustCompile(`\b(?:fetch|require|import|new\s+URL|axios(?:\s*\.\s*\w+)?|https?\s*\.\s*(?:get|request))\s*$`)
-	endpointImportLiteral    = regexp.MustCompile(`\b(?:from|import)\s*$`)
-	endpointRegexRoute       = regexp.MustCompile(`(?:\(|,)\s*/(?:\\.|[^/\\\n])+/[a-z]*\s*[,)]`)
-	endpointRegexCall        = regexp.MustCompile(`\b(?:re_path|(?:new\s+)?RegExp)\s*$`)
-	endpointOpenAPI          = regexp.MustCompile(`(?m)^\s*(?:"?(?:openapi|swagger)"?\s*:|["']?/[^\s"']*["']?\s*:\s*(?:$|\{|&))`)
-	endpointHTTPMethod       = regexp.MustCompile(`^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+`)
-	endpointTemplatePrefix   = regexp.MustCompile(`^\$\{[^{}]+\}/`)
-	endpointRailsResource    = regexp.MustCompile(`^\s*resources?\s+:\w+`)
+	endpointExcludedCall     = regexp.MustCompile(`(?:\b(?:fetch|require|import|new\s+URL|axios(?:\s*\.\s*\w+)?|https?\s*\.\s*(?:get|request)|(?:ky|got|superagent)(?:\s*\.\s*\w+)?|httpClient\s*\.\s*\w+|this\s*\.\s*http\s*\.\s*\w+|jQuery\s*\.\s*\w+)|\$(?:http|resource)(?:\s*\.\s*\w+)?|\$\s*\.\s*(?:get|post|put|patch|delete|ajax|getJSON))\s*$`)
+	// A browser router declares the states and pages of a client application,
+	// not routes a server answers. A file that imports one, or configures the
+	// AngularJS providers, has its path literals read as registrations only
+	// when they sit inside a registration call.
+	endpointClientRouter = regexp.MustCompile(`(?m)^\s*(?:(?:import\b[^'"\n]*?|\}\s*)from\s*|import\s*|(?:(?:export\s+)?(?:const|let|var)\s+[^=\n'"]+=\s*(?:await\s+)?)?(?:require|import)\s*\(\s*)['"](?:vue-router(?:/[\w-]+)?|react-router(?:-dom)?(?:/(?:dom|native))?|@remix-run/router|@angular/router|@reach/router|@tanstack/(?:react-)?router|wouter|navigo|svelte-routing|svelte-spa-router|angular-ui-router|@uirouter/[\w-]+)['"]|\$(?:stateProvider|routeProvider|urlRouterProvider)\b|\bnew\s+VueRouter\b`)
+	// A file that registers routes with a server API is not a client application
+	// whatever it imports: react-router-dom/server renders on a server too.
+	endpointServerForms = regexp.MustCompile(`\b(?:app|server|srv|router|fastify|api|express|koa|hapi|mux|routes?)\s*\.\s*(?:get|post|put|patch|delete|head|options|all|add|route|handle|handlefunc)\s*\(|\bhttps?\s*\.\s*createServer\b|\bcreateServer\s*\(|@Controller\s*\(`)
+	// A route object that names a handler or an HTTP method is a server route.
+	endpointServerRouteHint = regexp.MustCompile(`\b(?:handler|method)\s*:`)
+	endpointImportLiteral   = regexp.MustCompile(`\b(?:from|import)\s*$`)
+	endpointRegexRoute      = regexp.MustCompile(`(?:\(|,)\s*/(?:\\.|[^/\\\n])+/[a-z]*\s*[,)]`)
+	endpointRegexCall       = regexp.MustCompile(`\b(?:re_path|(?:new\s+)?RegExp)\s*$`)
+	endpointOpenAPI         = regexp.MustCompile(`(?m)^\s*(?:"?(?:openapi|swagger)"?\s*:|["']?/[^\s"']*["']?\s*:\s*(?:$|\{|&))`)
+	endpointHTTPMethod      = regexp.MustCompile(`^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+`)
+	endpointTemplatePrefix  = regexp.MustCompile(`^\$\{[^{}]+\}/`)
+	endpointRailsResource   = regexp.MustCompile(`^\s*resources?\s+:\w+`)
 )
 
 // CheckEndpointPath checks one claimed model endpoint. A valid result has a
 // locator. Unverified means the source did not support the claim. Unsupported
 // means the rule cannot tell and callers may use their legacy verifier.
 func CheckEndpointPath(content []byte, file, claim string, cited int) *Result {
-	return checkEndpointPath(content, file, claim, "", cited)
+	return CheckEndpointPathForMethod(content, file, claim, "", cited)
 }
 
-func checkEndpointPath(content []byte, file, claim, claimMethod string, cited int) *Result {
+// CheckEndpointPathForMethod also distinguishes WebSocket route evidence from
+// HTTP and prefers a matching HTTP method when relocating a citation.
+func CheckEndpointPathForMethod(content []byte, file, claim, claimMethod string, cited int) *Result {
 	incomplete := len(content) >= EndpointPathReadLimit
 	if incomplete {
 		content = content[:EndpointPathReadLimit]
@@ -50,6 +62,15 @@ func checkEndpointPath(content []byte, file, claim, claimMethod string, cited in
 		}
 	}
 	content = srccomment.Strip(file, content)
+	clientRouter := endpointClientRouter.Match(content) && !endpointServerForms.Match(content)
+	if strings.EqualFold(claimMethod, "WS") {
+		if result := checkWebSocketPath(content, claim, cited); result != nil {
+			return result
+		}
+		// Not a Node entry point: the general route rule reads the file, without
+		// the literals that are positively plain HTTP.
+		content = blankHTTPOnlyPaths(content)
+	}
 	if endpointPathConvention(file, content) {
 		return &Result{Status: "unsupported", Reason: "the file uses route conventions or schema declarations"}
 	}
@@ -107,8 +128,8 @@ func checkEndpointPath(content []byte, file, claim, claimMethod string, cited in
 				}
 				bareRegistration := endpointBareRegistration.MatchString(prefix)
 				inRegistration := bareRegistration || enclosing.registration != ""
-				pathArgument := bareRegistration || enclosing.firstArgument ||
-					(enclosing.registration != "" && enclosing.line == lineNumber)
+				pathArgument := bareRegistration ||
+					enclosing.registration != "" && (enclosing.firstArgument || enclosing.line == lineNumber)
 				literal := line[start+1 : end-1]
 				method := enclosing.method
 				switch {
@@ -134,6 +155,9 @@ func checkEndpointPath(content []byte, file, claim, claimMethod string, cited in
 						len(parts) > 0 && len(parts) < len(claimParts) && slices.Equal(parts, claimParts[:len(parts)])
 				}
 				score := endpointLiteralScore(literal, inRegistration, pathArgument, claimParts, claimStatic)
+				if clientRouter && enclosing.registration == "" && !bareRegistration && !endpointServerRouteHint.MatchString(line) {
+					score = 0 // a client router's state or page, outside any registration call
+				}
 				if lineNumber == cited && (score > endpointParameterMatch || score > 0 && len(claimStatic) == 0) {
 					return endpointPathMatch(cited)
 				}

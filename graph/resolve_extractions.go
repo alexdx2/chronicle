@@ -416,34 +416,172 @@ func (g *Graph) LocalHTTPCallCoverage(domainKey string) (local, unmatched, other
 			exposed[e.ToNodeKey] = true
 		}
 	}
-	matched := map[string]bool{}
+	wildcards := g.gatewayWildcards(domainKey, exposes)
+	linked := make(map[string][]httpEndpointLink)
 	for _, e := range endpoints {
 		if exposed[e.ToNodeKey] {
-			matched[e.FromNodeKey] = true
+			linked[e.FromNodeKey] = append(linked[e.FromNodeKey], httpEndpointLink{e.ToNodeKey, g.httpCallSites(e.EdgeID, true)})
 		}
 	}
 	for _, e := range calls {
 		if from, _ := g.store.GetNodeByKey(e.FromNodeKey); from == nil || from.DomainKey != domainKey {
 			continue
 		}
-		address, _ := g.httpCallAddress(e.EdgeID)
-		if !looksURLShaped(address) {
-			continue
-		}
 		to, _ := g.store.GetNodeByKey(e.ToNodeKey)
-		if to == nil || to.NodeType != "service" || to.DomainKey != domainKey {
-			other++
-			continue
-		}
-		if extractPathFromURL(address) == "" {
-			continue
-		}
-		local++
-		if !matched[e.FromNodeKey] {
-			unmatched++
+		for _, call := range g.httpCallSites(e.EdgeID, false) {
+			if to == nil || to.NodeType != "service" || to.DomainKey != domainKey {
+				other++
+				continue
+			}
+			if extractPathFromURL(call.address) == "" {
+				continue
+			}
+			local++
+			if !httpCallLinked(domainKey, call, linked[e.FromNodeKey]) && !gatewayWildcardMatches(wildcards[to.NodeKey], extractPathFromURL(call.address)) {
+				unmatched++
+			}
 		}
 	}
 	return local, unmatched, other
+}
+
+// gatewayWildcards lists, per service, the ANY patterns it exposes with a
+// wildcard (a gateway route `/api/customer/**`). The endpoint belongs to the
+// service that owns the file declaring it.
+func (g *Graph) gatewayWildcards(domainKey string, exposes []store.EdgeRow) map[string][]string {
+	services, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service", Status: "active"})
+	if err != nil || len(services) == 0 {
+		return nil
+	}
+	prefix := "contract:endpoint:" + domainKey + ":"
+	out := map[string][]string{}
+	for _, e := range exposes {
+		rest, ok := strings.CutPrefix(e.ToNodeKey, prefix)
+		if !ok {
+			continue
+		}
+		method, pattern, ok := strings.Cut(rest, ":")
+		if !ok || !strings.EqualFold(method, "any") || !strings.Contains(pattern, "*") {
+			continue
+		}
+		owner, _ := g.store.GetNodeByKey(e.FromNodeKey)
+		if owner == nil || owner.DomainKey != domainKey || owner.FilePath == "" {
+			continue
+		}
+		if svc := serviceOwner(services, owner.FilePath); svc != nil {
+			out[svc.NodeKey] = append(out[svc.NodeKey], pattern)
+		}
+	}
+	return out
+}
+
+// gatewayWildcardMatches reports whether a call path is served by one of the
+// wildcard patterns: `**` takes any number of segments, `*` and `{name}` one.
+func gatewayWildcardMatches(patterns []string, callPath string) bool {
+	call := strings.Split(strings.Trim(callPath, "/"), "/")
+	for _, pattern := range patterns {
+		if gatewayPatternMatches(strings.Split(strings.Trim(pattern, "/"), "/"), call) {
+			return true
+		}
+	}
+	return false
+}
+
+func gatewayPatternMatches(pattern, call []string) bool {
+	for i, seg := range pattern {
+		if seg == "**" {
+			return true
+		}
+		if i >= len(call) {
+			return false
+		}
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			continue
+		}
+		if ok, _ := path.Match(seg, call[i]); !ok {
+			return false
+		}
+	}
+	return len(pattern) == len(call)
+}
+
+type httpCallSite struct {
+	address, method, file string
+	line                  int
+}
+
+type httpEndpointLink struct {
+	key   string
+	calls []httpCallSite
+}
+
+func (g *Graph) httpCallSites(edgeID int64, requireURL bool) []httpCallSite {
+	evidence, _ := g.store.ListEvidenceByEdge(edgeID)
+	seen := make(map[httpCallSite]bool)
+	var calls []httpCallSite
+	for _, ev := range evidence {
+		if ev.EvidencePolarity != "positive" || ev.EvidenceStatus != "valid" && ev.EvidenceStatus != "revalidated" || ev.ASTRule == store.ConfigValueRule ||
+			ev.SourceKind == "synthetic" || store.VerificationRefutes(ev.VerificationStatus) {
+			continue
+		}
+		var assertion struct {
+			URL, Substring, Method, Config string
+		}
+		if json.Unmarshal([]byte(ev.Assertion), &assertion) != nil || assertion.Config != "" {
+			continue
+		}
+		address := assertion.URL
+		if address == "" {
+			if requireURL {
+				continue
+			}
+			address = assertion.Substring
+		}
+		if !looksURLShaped(address) {
+			continue
+		}
+		method := strings.ToUpper(assertion.Method)
+		if method == "" {
+			method = "GET"
+		}
+		call := httpCallSite{address: address, method: method, file: ev.FilePath, line: ev.LineStart}
+		if !seen[call] {
+			seen[call] = true
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+func httpCallLinked(domainKey string, call httpCallSite, endpoints []httpEndpointLink) bool {
+	key, _ := normalizeEndpointKey(domainKey, call.method, extractPathFromURL(call.address))
+	for _, endpoint := range endpoints {
+		for _, linked := range endpoint.calls {
+			if call.address == linked.address && call.method == linked.method && call.file == linked.file &&
+				(call.line == linked.line || call.line == 0 || linked.line == 0) {
+				return true
+			}
+		}
+		if len(endpoint.calls) == 0 && matchesLinkedRoute(key, endpoint.key) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reconciled and older links can name a route without carrying the call URL.
+// Match their route and method, including whole-segment route parameters.
+func matchesLinkedRoute(callKey, routeKey string) bool {
+	call, route := strings.Split(callKey, "/"), strings.Split(routeKey, "/")
+	if len(call) != len(route) {
+		return false
+	}
+	for i, part := range route {
+		if part != call[i] && !(strings.HasPrefix(part, ":") && call[i] != "") {
+			return false
+		}
+	}
+	return true
 }
 
 // finalizeObligationsBeforeResolve enforces the obligation gate before graph resolve.
@@ -713,6 +851,12 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// for the file's own facts. Both ask fileNodeType, so both give one key.
 	g.scanFileIndex = g.buildScanFileIndex(allScanned)
 	defer func() { g.scanFileIndex = scanFileIndex{} }()
+	g.scannedPaths = g.scannedPaths[:0]
+	for _, row := range allScanned {
+		g.scannedPaths = append(g.scannedPaths, row.FilePath)
+	}
+	g.webEntry, g.webEntryDomain, g.webEntryServices = nil, "", nil
+	defer func() { g.scannedPaths, g.webEntry, g.webEntryDomain, g.webEntryServices = nil, nil, "", nil }()
 	g.restateFileNodes(domainKey, revisionID)
 
 	// Snapshot the domain's own hosts (manifest infra + declared services)
@@ -1529,13 +1673,46 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 			_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-				LineStart: callLine(fact), LineEnd: callLine(fact),
+				LineStart: fact.Line, LineEnd: fact.Line,
 				ExtractorID: extractorID, ExtractorVersion: "1.0",
 				Confidence: callConfidence, RevisionID: revisionID,
 				AssertionKind: "text_contains", Assertion: string(assertion),
 			})
 			counts.evidence++
 			g.configEvidence(edgeKey, tgt.cfg, fact, fact.Method, callConfidence, revisionID, extractorID)
+		}
+
+		// A relative URL in browser code is a call to the origin that serves the
+		// page: the repository's web entry point, when there is exactly one.
+		// With none or several the call stays what it was (a path matched to an
+		// endpoint that has an owner, else unresolved).
+		viaEntry := false
+		if pathOnly && g.browserCodeFile(filePath) {
+			if entry := g.webEntryPoint(domainKey, filePath); entry != nil && fromID != 0 {
+				callDerivation, callConfidence := "linked", 0.85
+				if g.detOn() {
+					callDerivation, callConfidence = "inferred", detNameMatchConfidence
+				}
+				edgeKey := fromNodeKey + "->" + entry.NodeKey + ":CALLS_SERVICE"
+				if _, err := g.store.UpsertEdge(store.EdgeRow{
+					EdgeKey: edgeKey, FromNodeKey: fromNodeKey, ToNodeKey: entry.NodeKey,
+					FromNodeID: fromID, ToNodeID: entry.NodeID,
+					EdgeType: "CALLS_SERVICE", DerivationKind: callDerivation, Active: true,
+					LastSeenRevisionID: revisionID, Confidence: callConfidence, Freshness: 1.0, TrustScore: callConfidence,
+					Metadata: "{}", ValidFromRevisionID: 0,
+				}); err == nil {
+					counts.edges++
+					viaEntry = true
+					_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
+						TargetKind: "edge", SourceKind: "file", FilePath: filePath,
+						LineStart: fact.Line, LineEnd: fact.Line,
+						ExtractorID: extractorID, ExtractorVersion: "1.0",
+						Confidence: callConfidence, RevisionID: revisionID,
+						AssertionKind: "text_contains", Assertion: string(assertion),
+					})
+					counts.evidence++
+				}
+			}
 		}
 
 		// Also create CALLS_ENDPOINT edge if we can extract a path from the URL —
@@ -1558,6 +1735,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				err2 = store.ErrNotFound
 			}
 			if err2 != nil && pathOnly {
+				if viaEntry {
+					return counts, nil, nil // linked to the web entry point; no endpoint of its own to name
+				}
 				return counts, g.unresolvedCall(filePath, epDisplayName, "a path with no host and no owning endpoint"), nil
 			}
 			if err2 == nil && !pathOnly && !aliasLocal && !g.hostIsOwn(targetName) && !g.endpointHasOwner(epID, targetName) {
@@ -1592,6 +1772,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				}
 				if _, err := g.resolverEdgeEvidence(callEpEdgeKey, validate.EvidenceInput{
 					TargetKind: "edge", SourceKind: "file", FilePath: filePath,
+					LineStart: fact.Line, LineEnd: fact.Line,
 					ExtractorID: extractorID, ExtractorVersion: "1.0",
 					Confidence: epConfidence, RevisionID: revisionID,
 					AssertionKind: "text_contains", Assertion: string(assertion),
@@ -2281,15 +2462,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			counts.edges++
 		}
 
-		assertion, _ := json.Marshal(map[string]any{
-			"substring": channelEvidence(fact, rawTo),
-		})
-		_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
-			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-			ExtractorID: extractorID, ExtractorVersion: "1.0",
-			Confidence: 0.95, RevisionID: revisionID,
-			AssertionKind: "text_contains", Assertion: string(assertion),
-		})
+		_, _ = g.resolverEdgeEvidence(edgeKey, g.channelEvidenceInput(filePath, fact, rawTo, extractorID, revisionID))
 		counts.evidence++
 		if chanSrc != nil && chanSrc.File != "" && chanSrc.Channel != "" {
 			// the name came from configuration: the config row vouches for it too, and
@@ -2356,15 +2529,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			counts.edges++
 		}
 
-		assertion, _ := json.Marshal(map[string]any{
-			"substring": channelEvidence(fact, rawTo),
-		})
-		_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
-			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-			ExtractorID: extractorID, ExtractorVersion: "1.0",
-			Confidence: 0.95, RevisionID: revisionID,
-			AssertionKind: "text_contains", Assertion: string(assertion),
-		})
+		_, _ = g.resolverEdgeEvidence(edgeKey, g.channelEvidenceInput(filePath, fact, rawTo, extractorID, revisionID))
 		counts.evidence++
 		if chanSrc != nil && chanSrc.File != "" && chanSrc.Channel != "" {
 			// the name came from configuration: the config row vouches for it too, and
@@ -2401,7 +2566,8 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		} else {
 			path = joinRoutePath(basePath, route)
 		}
-		modelOnly := !g.detOn() && extractorID == "chronicle-scan"
+		// A route the config pass read is the file's own text, not a model claim.
+		modelOnly := !g.detOn() && extractorID == "chronicle-scan" && fact.Origin != configUseOrigin
 		assertion, unsupported := g.endpointAssertion(filePath, path, fact.Method, fact.Line, modelOnly)
 		if unsupported {
 			counts.unsupportedEndpoints++
@@ -6745,6 +6911,9 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		}
 		return httpTarget{target: raw}
 	}
+	if rel, ok := g.relativeBrowserURL(filePath, raw); ok {
+		return httpTarget{target: rel, pathOnly: true}
+	}
 	base, rest := SplitCallTarget(raw)
 	if base == "" {
 		if rest == "" {
@@ -7034,13 +7203,6 @@ func isConfigKeyShaped(base string) bool {
 // config table's constructor / factory uses (never from the model).
 const configUseOrigin = "config-use"
 
-func callLine(f Fact) int {
-	if f.Origin == configUseOrigin {
-		return f.Line
-	}
-	return 0
-}
-
 // injectConfigUses adds, to each extracted file the scan saw passing a config
 // value to a constructor or client factory, an http_call to that value's host:
 // `new NotifyClient(process.env.NOTIFY_SVC_URL)` is a call to the configured
@@ -7055,8 +7217,10 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 		idx[f.filePath] = i
 	}
 	seen := map[string]bool{}
+	g.registerApplicationNames(domainKey)
 	files = g.injectRoutingConfig(files, idx, seen, domainKey)
 	files = g.injectChannelBindings(files, idx, seen)
+	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	if len(g.domainConfig.Uses) == 0 {
 		return files
 	}
@@ -7221,6 +7385,78 @@ func evidenceSubstring(raw, canon string) string {
 		return canon
 	}
 	return strings.TrimSpace(raw)
+}
+
+// injectGatewayRoutes turns the Spring Cloud Gateway routes of the config table
+// into facts of the file that declares them: an endpoint (any method) for every
+// Path predicate pattern, which the gateway's service serves, and a call to the
+// route's uri. A discovery address (lb://customers-service) names the module
+// whose spring.application.name is that name: the name becomes an alias of the
+// module's service node, so the call lands on it like any other host that is
+// one of the repository's own services. A name that no module of the
+// repository carries stays unresolved (never a node of its own).
+func (g *Graph) injectGatewayRoutes(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
+	c := g.domainConfig
+	if c == nil || len(c.Routes) == 0 {
+		return files
+	}
+	for _, r := range c.Routes {
+		i, ok := idx[r.File]
+		add := func(f Fact, key string) {
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			if !ok {
+				files = append(files, fileFacts{filePath: r.File})
+				i = len(files) - 1
+				idx[r.File] = i
+				ok = true
+			}
+			files[i].facts = append(files[i].facts, f)
+		}
+		for _, p := range r.Paths {
+			add(Fact{
+				Kind: "endpoint", Method: "ANY", Target: p.Pattern, FromType: "service",
+				Origin: configUseOrigin, Line: p.Line, Text: p.Pattern, Confidence: 1.0,
+				Note: "gateway route " + r.ID,
+			}, r.File+"\x00route\x00"+p.Pattern+"\x00"+fmt.Sprint(p.Line))
+		}
+		add(Fact{
+			Kind: "http_call", Target: r.URI, FromType: "service",
+			Origin: configUseOrigin, Line: r.URILine, Text: r.URI, Confidence: 1.0,
+			Note: "gateway route " + r.ID,
+		}, r.File+"\x00uri\x00"+r.URI+"\x00"+fmt.Sprint(r.URILine))
+	}
+	return files
+}
+
+// registerApplicationNames gives each module's service node the
+// spring.application.name its config declares, as a discovery name (a dns
+// alias): a name two modules both carry is ambiguous and is not registered.
+func (g *Graph) registerApplicationNames(domainKey string) {
+	// A module often states its name twice (application.yml and
+	// application-docker.yml, bootstrap.yml): count the manifests that carry a
+	// name, not the config rows.
+	owners := map[string]map[string]bool{}
+	for _, a := range g.domainConfig.AppNames {
+		name := strings.ToLower(a.Name)
+		if owners[name] == nil {
+			owners[name] = map[string]bool{}
+		}
+		owners[name][a.Manifest] = true
+	}
+	registered := map[string]bool{}
+	for _, a := range g.domainConfig.AppNames {
+		name := strings.ToLower(a.Name)
+		if a.Manifest == "" || len(owners[name]) != 1 || registered[name+"\x00"+a.Manifest] {
+			continue
+		}
+		registered[name+"\x00"+a.Manifest] = true
+		if svc, err := g.store.GetServiceNodeByFilePath(domainKey, a.Manifest); err == nil && svc != nil {
+			g.registerNodeAlias(svc.NodeID, a.Name, "dns")
+		}
+	}
 }
 
 // injectChannelBindings turns channel bindings declared in configuration into

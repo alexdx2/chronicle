@@ -249,8 +249,8 @@ Constructor injection: `public OrderController(OrderService service)` => `{"kind
 
 ## Events
 
-`applicationEventPublisher.publishEvent(new OrderCreated(order))` => `{"kind":"produces","to":"OrderCreated","method":"publishEvent"}`
-`@EventListener public void handle(OrderCreated event)` => `{"kind":"consumes","to":"OrderCreated","method":"handle"}`
+`@KafkaListener(topics = "orders")` => `{"kind":"consumes","to":"orders","transport":"kafka"}`
+Local `ApplicationEventPublisher` and `@EventListener` handlers stay in process.
 
 ## Hierarchy — Parent Assignment
 

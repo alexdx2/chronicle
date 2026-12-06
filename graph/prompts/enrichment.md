@@ -48,8 +48,8 @@ For every item in `candidates`, output exactly one decision in `candidate_decisi
 ```json
 {"kind":"calls_service","to":"ServiceName","method":"methodName"}
 {"kind":"uses_model","to":"ModelName"}
-{"kind":"produces","to":"event.name","method":"methodName"}
-{"kind":"consumes","to":"event.name","method":"methodName"}
+{"kind":"produces","to":"orders","method":"publish"}
+{"kind":"consumes","to":"orders","method":"subscribe"}
 {"kind":"http_call","method":"POST","target":"https://example.com/path"}
 {"kind":"calls_endpoint","method":"GET","target":"/api/path"}
 ```
@@ -77,10 +77,15 @@ Use one of: `generic_utility`, `local_helper`, `language_builtin`, `logging`, `n
 - local private helpers with no architectural boundary
 - test assertions
 - framework lifecycle methods without business meaning
+- channel candidates derived from lifecycle callbacks, WebSocket message types, HTTP actions,
+  local emitter events, file or module names, type names, or message fields such as `event.name`
 
 # Part 2: additional facts
 
 After classifying candidates, check for architectural facts NOT in candidates or ast_facts.
+
+Include inbound WebSocket paths as `endpoint` facts with `method: "WS"`. Look for path
+checks in `server.on('upgrade', ...)` handlers and the `path` option in `new WebSocketServer`.
 
 Output them in `additional_facts`:
 

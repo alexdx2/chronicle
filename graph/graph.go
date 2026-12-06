@@ -28,6 +28,12 @@ type Graph struct {
 
 	// scanFileIndex is populated during ResolveExtractions for class-name → file_path lookup.
 	scanFileIndex scanFileIndex
+	// scannedPaths are the files the running resolve knows; webEntry caches the
+	// repository's one web entry point (browser_calls.go).
+	scannedPaths     []string
+	webEntry         *store.NodeRow
+	webEntryServices []store.NodeRow
+	webEntryDomain   string
 	// fileTypes is the per-resolve state of "one node per file, one rule for
 	// its type" (file_node.go); nil outside a resolve.
 	fileTypes *fileTypes
@@ -504,7 +510,8 @@ func verifyAssertionAtCreation(filePath, assertionKind, assertion string) creati
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		// File not readable — can't verify, but don't reject
-		if verify.IsEndpointPathAssertion(assertionKind, json.RawMessage(assertion)) {
+		if verify.IsEndpointPathAssertion(assertionKind, json.RawMessage(assertion)) ||
+			verify.IsChannelNameAssertion(assertionKind, json.RawMessage(assertion)) {
 			return creationVerifyResult{status: "unsupported", reason: "file not readable: " + err.Error()}
 		}
 		return creationVerifyResult{status: "unverified", reason: "file not readable: " + err.Error()}

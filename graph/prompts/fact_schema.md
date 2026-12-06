@@ -225,8 +225,8 @@ DO NOT emit `dependency` from source code files — a source-level import is an 
 ## Events / messaging
 
 ```json
-{"kind":"produces","to":"event.name","method":"publishMethod"}
-{"kind":"consumes","to":"event.name","method":"handleMethod"}
+{"kind":"produces","to":"orders","method":"publish"}
+{"kind":"consumes","to":"orders","method":"subscribe"}
 ```
 
 `produces` = publishes/emits/sends a message, event, or queue item.
@@ -235,8 +235,10 @@ DO NOT emit `dependency` from source code files — a source-level import is an 
 `to` is the name of the CHANNEL, whatever the broker calls it: a Kafka topic or stream (including the input and
 output topics of a Kafka Streams topology, a ksqlDB `KAFKA_TOPIC`, a Kafka Connect `topics`, a Spring Cloud Stream
 `destination`), an AMQP exchange or queue, a NATS subject, a Redis stream or pub/sub channel, an MQTT topic, a
-Service Bus or Pub/Sub topic, an SNS topic, an SQS queue, an EventBridge bus. Set `transport` to the broker when you
+Service Bus, Pub/Sub or SNS topic, an SQS queue, an EventBridge bus. Set `transport` to the broker when you
 know it (kafka, amqp, nats, redis, mqtt, servicebus, pubsub, sns, sqs, eventbridge).
+- Not channels: lifecycle events, WebSocket message types, HTTP action names,
+  local emitter events, file or module names, type names, `event.name` in a message handler.
 - AMQP: when the code binds its queue to an exchange, the shared channel is the exchange; otherwise the queue.
 - A subscription (Service Bus, Pub/Sub) whose topic is not named in the code is the channel by its own name.
 - Channels the framework creates by itself (Kafka Streams changelog and repartition topics, dead-letter and retry
@@ -260,7 +262,7 @@ A wrong fact poisons the graph more than a missing one. Each rule below targets 
 - `uses_model`: a model that exists in the data layer, reached through an ORM or database client. NOT a row, state or
   DTO type, and not a name that only appears in a comment.
 - `provides`: module / DI-container registration only. NOT the exported functions or classes of an ordinary file.
-- `produces` / `consumes`: message brokers, queues, event buses and topics only. NOT SDK calls, file writes,
+- `produces` / `consumes`: broker or realtime channels, queues and topics only. NOT SDK calls, file writes,
   database writes or HTTP.
 - `endpoint`: an inbound route this file serves. An outbound absolute URL is `http_call`, never `endpoint`.
 - A file of pure logic with no external effects has no facts: return `no_runtime_architecture` with an empty list.

@@ -650,3 +650,53 @@ func TestServiceNameOfPackage(t *testing.T) {
 		}
 	}
 }
+
+// A multi-module Maven repository: every module that runs is a service node
+// from its own pom, and each module's <parent> inside the repository is a
+// DEPENDS_ON edge from the module's service to the aggregator's package node
+// (the aggregator is not an application, so it has no service node).
+func TestWriteDepsExtractions_MavenModulesAreServicesWithParentEdge(t *testing.T) {
+	root := t.TempDir()
+	put := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent := "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version></parent>\n"
+	put("pom.xml", "<project>\n<groupId>com.acme</groupId><artifactId>shop</artifactId><packaging>pom</packaging></project>\n")
+	put("shop-api/pom.xml", "<project>\n"+parent+"<artifactId>shop-api</artifactId>\n<dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webmvc</artifactId></dependency></dependencies></project>\n")
+	put("shop-worker/pom.xml", "<project>\n"+parent+"<artifactId>shop-worker</artifactId></project>\n")
+	put("shop-worker/src/main/java/Worker.java", "@SpringBootApplication class Worker { void m() { SpringApplication.run(Worker.class); } }")
+	rep, err := deps.Scan(root, []string{"pom.xml", "shop-api/pom.xml", "shop-worker/pom.xml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, st, rev := setupTestGraph(t)
+	if _, err := g.WriteDepsExtractions("d", rev, rep); err != nil {
+		t.Fatal(err)
+	}
+	aggregator := packageNodeKey("d", "maven", "com.acme:shop")
+	edges, _ := st.ListEdges(store.EdgeFilter{EdgeType: "DEPENDS_ON"})
+	from := map[string]bool{}
+	for _, e := range edges {
+		if e.ToNodeKey == aggregator {
+			from[e.FromNodeKey] = true
+		}
+	}
+	for _, mod := range []string{"shop-api", "shop-worker"} {
+		svc, err := st.GetServiceNodeByFilePath("d", mod+"/pom.xml")
+		if err != nil || svc == nil {
+			t.Fatalf("%s: no service node (err %v)", mod, err)
+		}
+		if !from[svc.NodeKey] {
+			t.Errorf("%s: no DEPENDS_ON from %s to %s; edges %+v", mod, svc.NodeKey, aggregator, edges)
+		}
+	}
+	if svc, _ := st.GetServiceNodeByFilePath("d", "pom.xml"); svc != nil {
+		t.Errorf("the aggregator must not be a service: %s", svc.NodeKey)
+	}
+}

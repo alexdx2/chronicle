@@ -64,6 +64,38 @@ type ConfigHosts struct {
 	// them only for a call whose host is that variable, when the value names
 	// a service of the domain.
 	HostValues []ConfigEntry
+	// Routes are the Spring Cloud Gateway routes the config pass read from
+	// application*.yml / .properties: each is an endpoint the gateway serves
+	// (one per Path predicate) and a call to the route's target.
+	Routes []GatewayRoute
+	// AppNames are the spring.application.name values of the config files,
+	// each with the manifest (pom.xml) of the module that owns the file: the
+	// name a service is known by to a discovery client (lb://<name>).
+	AppNames []AppName
+}
+
+// GatewayRoute is one Spring Cloud Gateway route: `uri` is where traffic is
+// forwarded, every Path predicate pattern is a route the gateway serves.
+type GatewayRoute struct {
+	File    string
+	ID      string
+	URI     string // as written: lb://customers-service, http://host:8080
+	URILine int    // 1-based line of the uri value
+	Paths   []GatewayPath
+}
+
+// GatewayPath is one pattern of a Path predicate, with the line that holds it.
+type GatewayPath struct {
+	Pattern string
+	Line    int
+}
+
+// AppName is a spring.application.name read from File; Manifest is the
+// pom.xml of the module that owns File ("" when none was found).
+type AppName struct {
+	Name     string
+	File     string
+	Manifest string
 }
 
 // HostAlias maps a host name to a service name.
@@ -185,7 +217,7 @@ func (c *ConfigHosts) AddClient(b ClientBinding) {
 
 // Empty reports whether the table holds nothing.
 func (c *ConfigHosts) Empty() bool {
-	return c == nil || (len(c.Entries) == 0 && len(c.Clients) == 0 && len(c.RuleChannels) == 0)
+	return c == nil || (len(c.Entries) == 0 && len(c.Clients) == 0 && len(c.RuleChannels) == 0 && len(c.Routes) == 0)
 }
 
 func dirOf(file string) string {

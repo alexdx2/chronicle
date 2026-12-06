@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/alexdx2/chronicle-core/internal/srccomment"
 )
 
 // Version identifies the parser in extraction rows.
@@ -56,6 +58,15 @@ type Report struct {
 	// Directory.Packages.props): they complete other manifests' entries and
 	// are not dependencies of the props file.
 	central map[string]string
+	// parents are Maven <parent> references. Scan keeps only those whose
+	// target is published by a manifest of the same scan, as internal
+	// dependencies (an aggregator or a shared parent project inside the
+	// repository); an outside parent such as spring-boot-starter-parent is
+	// not a dependency of the module.
+	parents []Dependency
+	// aggregators are the Maven manifests with <packaging>pom</packaging>:
+	// they bundle modules, they never run, whatever their dependencies are.
+	aggregators map[string]bool
 }
 
 type parser interface {
@@ -144,6 +155,13 @@ func Scan(root string, files []string) (Report, error) {
 			markAppsByFramework(&r)
 			out.Publishes = append(out.Publishes, r.Publishes...)
 			out.Depends = append(out.Depends, r.Depends...)
+			out.parents = append(out.parents, r.parents...)
+			for file := range r.aggregators {
+				if out.aggregators == nil {
+					out.aggregators = map[string]bool{}
+				}
+				out.aggregators[file] = true
+			}
 			for name, v := range r.central {
 				if out.central == nil {
 					out.central = map[string]string{}
@@ -156,6 +174,13 @@ func Scan(root string, files []string) (Report, error) {
 		}
 	}
 	markAppsByDockerfile(root, files, &out)
+	markMavenAppsByMain(root, &out)
+	for i := range out.Publishes {
+		if out.aggregators[out.Publishes[i].File] {
+			out.Publishes[i].App = false
+		}
+	}
+	addInternalParents(&out)
 	fillCentralNuGetVersions(out.Depends, out.central)
 	sort.Strings(out.Warnings)
 	sort.SliceStable(out.Publishes, func(i, j int) bool {
@@ -209,7 +234,7 @@ func joinRoot(root, rel string) string { return filepath.Join(root, filepath.Fro
 // signals in their parsers.)
 var appFrameworks = map[string][]string{
 	"python": {"faust", "faust-streaming", "fastapi", "flask", "django", "starlette", "uvicorn", "gunicorn", "aiohttp", "tornado", "sanic", "quart", "falcon", "celery", "hypercorn", "daphne", "litestar"},
-	"maven":  {"org.springframework.boot:spring-boot-starter-web", "org.springframework.boot:spring-boot-starter-webflux", "org.springframework.boot:spring-boot-starter", "io.quarkus:quarkus-resteasy", "io.quarkus:quarkus-rest", "io.micronaut:micronaut-http-server-netty", "io.vertx:vertx-web", "org.apache.kafka:kafka-streams", "io.ktor:ktor-server-core", "io.ktor:ktor-server-netty", "io.javalin:javalin", "org.http4k:http4k-core"},
+	"maven":  {"org.springframework.boot:spring-boot-starter-web", "org.springframework.boot:spring-boot-starter-webmvc", "org.springframework.boot:spring-boot-starter-webflux", "org.springframework.cloud:spring-cloud-config-server", "org.springframework.cloud:spring-cloud-starter-netflix-eureka-server", "org.springframework.cloud:spring-cloud-starter-gateway", "org.springframework.cloud:spring-cloud-starter-gateway-server-webflux", "org.springframework.cloud:spring-cloud-starter-gateway-server-webmvc", "org.springframework.boot:spring-boot-starter", "io.quarkus:quarkus-resteasy", "io.quarkus:quarkus-rest", "io.micronaut:micronaut-http-server-netty", "io.vertx:vertx-web", "org.apache.kafka:kafka-streams", "io.ktor:ktor-server-core", "io.ktor:ktor-server-netty", "io.javalin:javalin", "org.http4k:http4k-core"},
 	"go":     {"github.com/go-chi/chi", "github.com/gin-gonic/gin", "github.com/labstack/echo", "github.com/gofiber/fiber", "github.com/gorilla/mux", "google.golang.org/grpc", "github.com/julienschmidt/httprouter"},
 	"cargo":  {"axum", "actix-web", "rocket", "warp", "tide", "poem", "tonic"},
 	"gem":    {"rails", "sinatra", "hanami", "grape", "sidekiq", "puma", "padrino"},
@@ -279,4 +304,89 @@ func markAppsByDockerfile(root string, _ []string, r *Report) {
 			p.App = true
 		}
 	}
+}
+
+// addInternalParents turns the Maven <parent> references of the scan into
+// internal dependencies when the parent is published by a manifest of the same
+// scan (and is not the module itself).
+func addInternalParents(r *Report) {
+	if len(r.parents) == 0 {
+		return
+	}
+	published := map[string]string{}
+	for _, p := range r.Publishes {
+		if p.Ecosystem == "maven" {
+			published[p.Name] = p.File
+		}
+	}
+	for _, d := range r.parents {
+		if file, ok := published[d.Name]; ok && file != d.File {
+			r.Depends = append(r.Depends, d)
+		}
+	}
+	r.parents = nil
+}
+
+var (
+	mavenMainRe       = regexp.MustCompile(`@SpringBootApplication\b|SpringApplication\s*\.\s*run\s*\(|runApplication\s*<`)
+	mavenMainMaxFiles = 4000
+)
+
+// markMavenAppsByMain: a Maven module whose own sources start a Spring Boot
+// application (@SpringBootApplication, SpringApplication.run, Kotlin
+// runApplication) is a deployable application, whatever its starters are
+// called. Starter names change between Spring Boot generations (-web became
+// -webmvc) and server roles hide behind cloud artifacts (config server,
+// Eureka server), so the dependency list alone misses real applications.
+// The walk stays inside the module directory, skips the directories of nested
+// modules (their own manifests are judged on their own sources) and reads at
+// most mavenMainMaxFiles source files per module.
+func markMavenAppsByMain(root string, r *Report) {
+	manifestDirs := map[string]bool{}
+	for _, p := range r.Publishes {
+		if p.Ecosystem == "maven" && base(p.File) == "pom.xml" {
+			manifestDirs[path.Dir(filepath.ToSlash(p.File))] = true
+		}
+	}
+	for i := range r.Publishes {
+		p := &r.Publishes[i]
+		if p.App || p.Ecosystem != "maven" || base(p.File) != "pom.xml" {
+			continue
+		}
+		dir := path.Dir(filepath.ToSlash(p.File))
+		if hasSpringBootMain(root, dir, manifestDirs) {
+			p.App = true
+		}
+	}
+}
+
+func hasSpringBootMain(root, dir string, manifestDirs map[string]bool) bool {
+	start := joinRoot(root, path.Join(dir, "src", "main"))
+	found, seen := false, 0
+	_ = filepath.WalkDir(start, func(p string, d os.DirEntry, err error) error {
+		if found {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			if rel, e := filepath.Rel(root, p); e == nil && manifestDirs[filepath.ToSlash(rel)] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if ext := strings.ToLower(filepath.Ext(p)); ext != ".java" && ext != ".kt" {
+			return nil
+		}
+		if seen++; seen > mavenMainMaxFiles {
+			return filepath.SkipAll
+		}
+		// A comment or a javadoc that names the annotation does not start an application.
+		if body, e := osReadFile(p); e == nil && mavenMainRe.Match(srccomment.Strip(p, body)) {
+			found = true
+		}
+		return nil
+	})
+	return found
 }

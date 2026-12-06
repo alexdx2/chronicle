@@ -17,7 +17,7 @@ type TextAssertion struct {
 	Substring string `json:"substring"`
 	Context   string `json:"context,omitempty"` // e.g. "import", "class", "function"
 	Line      int    `json:"line,omitempty"`
-	File      string `json:"file,omitempty"`   // comment syntax for endpoint paths
+	File      string `json:"file,omitempty"`   // comment syntax for source checks
 	Method    string `json:"method,omitempty"` // preferred method when relocating endpoint evidence
 }
 
@@ -26,11 +26,20 @@ const EndpointPathContext = "endpoint_path"
 
 // IsEndpointPathAssertion recognizes the context stored on model endpoint evidence.
 func IsEndpointPathAssertion(kind string, assertion json.RawMessage) bool {
+	return isTextAssertionContext(kind, assertion, EndpointPathContext)
+}
+
+// IsChannelNameAssertion recognizes the context stored on model channel evidence.
+func IsChannelNameAssertion(kind string, assertion json.RawMessage) bool {
+	return isTextAssertionContext(kind, assertion, ChannelNameContext)
+}
+
+func isTextAssertionContext(kind string, assertion json.RawMessage, context string) bool {
 	if kind != "text_contains" {
 		return false
 	}
 	var a TextAssertion
-	return json.Unmarshal(assertion, &a) == nil && a.Context == EndpointPathContext
+	return json.Unmarshal(assertion, &a) == nil && a.Context == context
 }
 
 func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, oldLocator *Locator) (*Result, error) {
@@ -42,13 +51,20 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 		return nil, fmt.Errorf("text_contains assertion missing 'substring' field")
 	}
 
-	if a.Context == EndpointPathContext {
-		line := a.Line
-		if oldLocator != nil {
-			line = oldLocator.LineStart
-		}
-		result := checkEndpointPath(fileContent, a.File, a.Substring, a.Method, line)
+	line := a.Line
+	if oldLocator != nil {
+		line = oldLocator.LineStart
+	}
+	switch a.Context {
+	case ChannelNameContext:
+		return checkChannelName(fileContent, a.File, a.Substring, line), nil
+	case EndpointPathContext:
+		result := CheckEndpointPathForMethod(fileContent, a.File, a.Substring, a.Method, line)
 		if result.Status != "unsupported" {
+			return result, nil
+		}
+		if strings.EqualFold(a.Method, "WS") {
+			result.SuggestedAction = KeepAsserted
 			return result, nil
 		}
 		// Conventions, regex routes and unread source can only be checked

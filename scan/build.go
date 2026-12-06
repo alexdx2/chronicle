@@ -445,7 +445,7 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	if q, err := viewmodel.RepositoryFactQuality(g.Store()); err == nil {
 		stage.file.FactQuality = &q
 	}
-	stage.file.UnsupportedEndpoints = countSnapshotUnsupportedEndpoints(snapOut)
+	stage.file.UnsupportedEndpoints, stage.file.UnsupportedChannels = countSnapshotUnsupportedContracts(snapOut)
 	if m, err := manifest.Load(res.Files.Domain); err == nil {
 		recordSnapshotModelCoverage(&stage.file, snapOut, m, wt, res.Failed, res.Skipped)
 		if stage.file.ModelCoverage != nil && stage.file.ModelCoverage.Sent == 0 && res.ModelCoverage.Sent > 0 {
@@ -487,31 +487,66 @@ func omitDroppedScope(s *snapshot.Snapshot, dropped map[string]bool) {
 	s.Coverage = slices.DeleteFunc(s.Coverage, func(c snapshot.Coverage) bool { return dropped[c.Path] })
 }
 
-// countSnapshotUnsupportedEndpoints counts each live exposed endpoint once,
-// including model evidence carried forward from an earlier build.
-func countSnapshotUnsupportedEndpoints(snap *snapshot.Snapshot) int {
-	active := make(map[string]bool)
-	for _, n := range snap.Nodes {
-		if n.Type == "endpoint" && n.Status == "active" {
-			active[n.ID] = true
+// countSnapshotUnsupportedContracts counts active contract nodes whose model
+// evidence is unsupported and has no live corroborating or inconclusive evidence.
+func countSnapshotUnsupportedContracts(snap *snapshot.Snapshot) (endpoints, channels int) {
+	type evidenceGrade uint8
+	const (
+		unsupported evidenceGrade = 1 << iota
+		other
+	)
+	addEvidence := func(grade evidenceGrade, rows []snapshot.Evidence, isAssertion func(string, json.RawMessage) bool) evidenceGrade {
+		for _, evidence := range rows {
+			if evidence.Polarity != "positive" || (evidence.Status != "valid" && evidence.Status != "revalidated") ||
+				evidence.Source == "synthetic" || evidence.Verification == "rejected" || evidence.Verification == "missing" {
+				continue
+			}
+			if evidence.Verification == "unverified" && isAssertion(evidence.AssertionKind, evidence.Assertion) {
+				grade |= unsupported
+			} else {
+				grade |= other
+			}
 		}
+		return grade
 	}
-	count := 0
-	for _, edge := range snap.Edges {
-		if edge.Type != "EXPOSES_ENDPOINT" || !edge.Active || !active[edge.To] {
+	activeEndpoints, activeChannels := make(map[string]evidenceGrade), make(map[string]evidenceGrade)
+	for _, n := range snap.Nodes {
+		if n.Status != "active" {
 			continue
 		}
-		for _, evidence := range edge.Evidence {
-			if evidence.Verification == "unverified" && evidence.Polarity == "positive" &&
-				(evidence.Status == "valid" || evidence.Status == "revalidated") &&
-				verify.IsEndpointPathAssertion(evidence.AssertionKind, evidence.Assertion) {
-				count++
-				delete(active, edge.To)
-				break
+		switch n.Type {
+		case "endpoint":
+			activeEndpoints[n.ID] = 0
+		case "topic", "queue", "async_channel":
+			activeChannels[n.ID] = addEvidence(0, n.Evidence, verify.IsChannelNameAssertion)
+		}
+	}
+	for _, edge := range snap.Edges {
+		if !edge.Active {
+			continue
+		}
+		switch edge.Type {
+		case "EXPOSES_ENDPOINT":
+			if grade, ok := activeEndpoints[edge.To]; ok {
+				activeEndpoints[edge.To] = addEvidence(grade, edge.Evidence, verify.IsEndpointPathAssertion)
+			}
+		case "PUBLISHES_TOPIC", "CONSUMES_TOPIC":
+			if grade, ok := activeChannels[edge.To]; ok {
+				activeChannels[edge.To] = addEvidence(grade, edge.Evidence, verify.IsChannelNameAssertion)
 			}
 		}
 	}
-	return count
+	for _, grade := range activeEndpoints {
+		if grade == unsupported {
+			endpoints++
+		}
+	}
+	for _, grade := range activeChannels {
+		if grade == unsupported {
+			channels++
+		}
+	}
+	return endpoints, channels
 }
 
 // recordSnapshotModelCoverage folds the current blob's file outcomes from

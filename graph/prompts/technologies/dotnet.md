@@ -100,15 +100,7 @@ Do NOT emit `uses_model` for entity class definitions — only for query/persist
 Request handlers are providers:
 `public class CreateOrderHandler : IRequestHandler<CreateOrderCommand, OrderDto>` => extract as provider
 
-The command/query being handled:
-`IRequestHandler<CreateOrderCommand, OrderDto>` => `{"kind":"consumes","to":"CreateOrderCommand"}`
-
-Sending commands:
-`_mediator.Send(new CreateOrderCommand(...))` => `{"kind":"produces","to":"CreateOrderCommand"}`
-
-Notification handlers:
-`INotificationHandler<OrderCreatedEvent>` => `{"kind":"consumes","to":"OrderCreatedEvent"}`
-`_mediator.Publish(new OrderCreatedEvent(...))` => `{"kind":"produces","to":"OrderCreatedEvent"}`
+MediatR commands and notifications stay in process. Emit channel facts for broker destinations.
 
 ## SignalR Hubs
 
@@ -125,8 +117,7 @@ hub class, not the wrapper: `IHubContext<ScoreHub> hub` => `{"kind":"injects","t
 Hub methods exposed to clients:
 `public async Task JoinRoom(string room)` => `{"kind":"endpoint","method":"WS","target":"JoinRoom"}`
 
-Client invocations (server push):
-`Clients.All.SendAsync("BattleUpdate", data)` => `{"kind":"produces","to":"BattleUpdate","method":"SendAsync"}`
+Client invocations such as `Clients.All.SendAsync("BattleUpdate", data)` name client methods.
 
 ## Background Services
 
@@ -151,13 +142,8 @@ constant or a config value, report the string it holds; if you cannot read it, o
 
 ## Events / Messaging
 
-For message bus integration (MassTransit, NServiceBus, CAP):
-- `IConsumer<OrderCreated>` => `{"kind":"consumes","to":"OrderCreated"}`
-- `_publishEndpoint.Publish(new OrderCreated())` => `{"kind":"produces","to":"OrderCreated"}`
-- `_bus.Send(new ProcessOrder())` => `{"kind":"produces","to":"ProcessOrder"}`
-
-For domain events:
-- `AddDomainEvent(new OrderCreated())` => `{"kind":"produces","to":"OrderCreated"}`
+For message bus integration (MassTransit, NServiceBus, CAP), use the channel name shown by
+the broker call or configuration. A payload type or an in-process domain event is not a channel name.
 
 ## Hierarchy — Parent Assignment
 

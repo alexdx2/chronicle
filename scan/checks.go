@@ -300,16 +300,21 @@ func checkMessaging(g *graph.Graph, domainKey string, prof Profile) LayerCheck {
 	return LayerCheck{Layer: "messaging", Status: CheckFailed, Detail: fmt.Sprintf("messaging technology in the profile, %d topics and queues but no producer or consumer links", topics)}
 }
 
+// A single unmatched call is too small a sample for a repository verdict.
+const minLocalHTTPCalls = 2
+
 func checkIntegrations(g *graph.Graph, domainKey string) LayerCheck {
 	total, unmatched, other := g.LocalHTTPCallCoverage(domainKey)
 	check := LayerCheck{Layer: "integrations", Status: CheckNA, Detail: "no local HTTP calls"}
-	if total > 0 {
+	if total >= minLocalHTTPCalls {
 		pct := (unmatched*100 + total/2) / total
 		check.Status = CheckOK
 		check.Detail = fmt.Sprintf("%d%% unmatched (%d of %d HTTP calls)", pct, unmatched, total)
 		if unmatched*2 > total {
 			check.Status = CheckFailed
 		}
+	} else if total == 1 {
+		check.Detail = "1 local HTTP call, too few to judge"
 	}
 	if other == 1 {
 		check.Detail += "; 1 call to other systems, not checked here"

@@ -57,6 +57,23 @@ func TestEndpointPathEvidence(t *testing.T) {
 		{"multiline parameter", "app.ts", "app.get(\n  '/:id',\n  h)", "/:id", "valid"},
 		{"multiline FastAPI parameter", "app.py", "@router.get(\n    \"/{id}\",\n    response_model=Item)", "/items/{id}", "valid"},
 		{"multiline root", "app.ts", "app.get(\n  '/', h)", "/", "valid"},
+		{"vue-router state", "router.js", "import { createRouter } from 'vue-router';\nexport const router = createRouter({ routes: [{\n  path: '/owners/new',\n  component: OwnerFormPage\n}] });", "/owners/new", "unverified"},
+		{"vue-router parameter state", "router.js", "import { createRouter } from 'vue-router';\nroutes: [{ path: '/owners/:ownerId/edit', component: X }]", "/owners/:ownerId/edit", "unverified"},
+		{"vue-router redirect", "router.js", "import { createRouter } from 'vue-router';\nroutes: [{ path: '/welcome', redirect: '/' }]", "/welcome", "unverified"},
+		{"react-router element", "App.jsx", "import { Route } from 'react-router-dom';\n<Route path=\"/owners/new\" element={<Form/>} />", "/owners/new", "unverified"},
+		{"angular router module", "app.routes.ts", "import { Routes } from '@angular/router';\nexport const routes: Routes = [{ path: 'owners', component: X }, { path: '/vets', component: Y }];", "/vets", "unverified"},
+		{"AngularJS ui-router state", "app.js", "$stateProvider.state('owners', {\n  url: '/owners',\n  templateUrl: 'owners.html'\n});", "/owners", "unverified"},
+		{"AngularJS route provider", "app.js", "$routeProvider.when('/owners', { templateUrl: 'x.html' })", "/owners", "unverified"},
+		{"server keeps registrations beside a client router import", "server.js", "import { StaticRouter } from 'react-router-dom/server';\napp.get('/owners', h)", "/owners", "valid"},
+		{"route table without a client router", "routes.ts", "export const routes = [{ path: '/owners/new', handler: h }]", "/owners/new", "valid"},
+		{"AngularJS $http get", "owners.js", "$http.get('api/vet/vets').then(f)", "/api/vet/vets", "unverified"},
+		{"AngularJS $http post", "owners.js", "$http.post('/api/customer/owners', body)", "/api/customer/owners", "unverified"},
+		{"jQuery get", "owners.js", "$.get('/api/customer/owners', f)", "/api/customer/owners", "unverified"},
+		{"jQuery ajax", "owners.js", "jQuery.ajax('/api/customer/owners')", "/api/customer/owners", "unverified"},
+		{"Angular HttpClient", "owners.service.ts", "this.http.get('/api/customer/owners')", "/api/customer/owners", "unverified"},
+		{"ky", "owners.js", "ky.get('/api/customer/owners')", "/api/customer/owners", "unverified"},
+		{"got", "owners.js", "got.post('/api/customer/owners', { json })", "/api/customer/owners", "unverified"},
+		{"server get after a client call", "server.js", "$http.get('/owners')\napp.get('/owners', h)", "/owners", "valid"},
 		{"multiline parameter in second argument", "app.ts", "app.get(\n  handler,\n  '/:id')", "/:id", "unverified"},
 		{"plain root", "app.ts", "const x = '/'", "/", "unverified"},
 		{"parameter shape mismatch", "app.ts", "app.get('/:id', h)", "/api/users", "unverified"},
@@ -84,6 +101,45 @@ func TestEndpointPathEvidence(t *testing.T) {
 			result := CheckEndpointPath([]byte(tt.source), tt.file, tt.path, 1)
 			if result.Status != tt.status {
 				t.Fatalf("want %s, got %+v", tt.status, result)
+			}
+		})
+	}
+}
+
+func TestWebSocketEndpointPathEvidence(t *testing.T) {
+	const upgrade = "server.on('upgrade', (req, socket, head) => {\n" +
+		"  if (req.url.startsWith('/relay')) relay.handleUpgrade(req, socket, head)\n" +
+		"  else if (req.url.startsWith('/media')) media.handleUpgrade(req, socket, head)\n" +
+		"})\n" +
+		"if (url.startsWith('/other')) log()\n"
+	for _, tt := range []struct {
+		name, source, route, status string
+		line                        int
+	}{
+		{"upgrade prefix", upgrade, "/relay", "valid", 2},
+		{"second upgrade prefix", upgrade, "/media", "valid", 3},
+		{"outside upgrade handler", upgrade, "/other", "unverified", 0},
+		{"HTTP route", "app.get('/relay', h)", "/relay", "unverified", 0},
+		{"plain HTTP URL comparison", "if (req.url === '/relay') handle()", "/relay", "unverified", 0},
+		{"named upgrade handler", "server.on('upgrade', onUpgrade)\nfunction onUpgrade(req, socket, head) {\n  if (req.url.startsWith('/relay')) relay.handleUpgrade(req, socket, head)\n}", "/relay", "valid", 3},
+		{"named upgrade handler with exact comparison", "server.on('upgrade', onUpgrade)\nfunction onUpgrade(req, socket, head) {\n  if (req.url === '/relay') relay.handleUpgrade(req, socket, head)\n}", "/relay", "valid", 3},
+		{"handler never registered for upgrade", "server.on('request', onUpgrade)\nfunction onUpgrade(req, socket, head) {\n  if (req.url.startsWith('/relay')) relay.handleUpgrade(req, socket, head)\n}", "/relay", "unverified", 0},
+		{"constructor path", "new WebSocketServer({\n  path: '/x'\n})", "/x", "valid", 2},
+		{"constructor nested unrelated path", "new WebSocketServer({ unrelated: { path: '/ws' } })", "/ws", "unverified", 0},
+		{"constructor non-path", "new WebSocketServer({ label: '/x' })", "/x", "unverified", 0},
+		{"constructor root", "new WebSocketServer({ path: '/' })", "/", "valid", 1},
+		{"legacy ws constructor", "new WebSocket.Server({ server, path: '/relay' })", "/relay", "valid", 1},
+		{"ws constructor alias", "new ws.Server({\n  path: '/relay'\n})", "/relay", "valid", 2},
+		{"unrelated Server constructor", "new http.Server({ path: '/relay' })", "/relay", "unverified", 0},
+		{"optional chain in upgrade handler", "server.on('upgrade', async function (req, socket, head) {\n  if (req.url?.startsWith('/relay')) go()\n})", "/relay", "valid", 2},
+		{"fastify websocket route", "app.get('/relay', { websocket: true }, handler)", "/relay", "valid", 1},
+		{"URL comparison with an unread upgrade handler", "server.on('upgrade', makeHandler())\nif (req.url === '/relay') go()", "/relay", "valid", 0},
+		{"relocated upgrade path", "const unrelated = 1\n" + upgrade, "/relay", "valid", 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CheckEndpointPathForMethod([]byte(tt.source), "server.ts", tt.route, "WS", 1)
+			if got.Status != tt.status || tt.line != 0 && (got.NewLocator == nil || got.NewLocator.LineStart != tt.line) {
+				t.Fatalf("want %s at line %d, got %+v", tt.status, tt.line, got)
 			}
 		})
 	}

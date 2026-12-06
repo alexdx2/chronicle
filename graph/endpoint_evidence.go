@@ -20,7 +20,7 @@ func (g *Graph) endpointAssertion(filePath, path, method string, line int, model
 			assertion.Method = "GET"
 		}
 		if source, ok := g.readSourceForConfig(filePath); ok {
-			unsupported = verify.CheckEndpointPath([]byte(source), filePath, path, line).Status == "unverified"
+			unsupported = verify.CheckEndpointPathForMethod([]byte(source), filePath, path, assertion.Method, line).Status == "unverified"
 		}
 	}
 	raw, _ := json.Marshal(assertion)

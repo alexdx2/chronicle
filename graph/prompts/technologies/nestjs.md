@@ -88,9 +88,7 @@ Rules (use the MOST SPECIFIC match):
 
 ## Events
 
-`this.eventEmitter.emit('order.created', payload)` => `{"kind":"produces","to":"order.created","method":"emit"}`
-
-Event handlers with listener decorators => `{"kind":"consumes","to":"event.name","method":"handlerName"}`
+Local `EventEmitter` and `@OnEvent` handlers stay in process. Emit channel facts for broker destinations.
 
 ## Guards / Interceptors / Pipes
 

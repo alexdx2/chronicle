@@ -131,16 +131,16 @@ func TestLayerChecks_IntegrationsUnmatched(t *testing.T) {
 func TestLayerChecks_IntegrationsOnlyGradesLocalCalls(t *testing.T) {
 	g, s := checksGraph(t)
 	call := addNode(t, s, "c", "method")
-	callService := func(key, typ, address string) int64 {
+	callService := func(caller int64, callerKey, key, typ, address string) int64 {
 		target := addNode(t, s, key, typ)
-		id := addEdge(t, s, call, target, "c", key, "CALLS_SERVICE")
+		id := addEdge(t, s, caller, target, callerKey, key, "CALLS_SERVICE")
 		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm",
 			ExtractorID: "t", ExtractorVersion: "1", Assertion: address}); err != nil {
 			t.Fatal(err)
 		}
 		return target
 	}
-	callService("service:external_system:d:vendor", "external_system", `{"url":"https://vendor.example/orders"}`)
+	callService(call, "c", "service:external_system:d:vendor", "external_system", `{"url":"https://vendor.example/orders"}`)
 	check := func(status, detail string) {
 		t.Helper()
 		got := checkIntegrations(g, "d")
@@ -149,13 +149,80 @@ func TestLayerChecks_IntegrationsOnlyGradesLocalCalls(t *testing.T) {
 		}
 	}
 	check(CheckNA, "no local HTTP calls")
-	local := callService("service:service:d:orders", "service", `{"url":"http://orders/orders/123"}`)
-	check(CheckFailed, "1 of 1 HTTP calls")
+	local := callService(call, "c", "service:service:d:orders", "service", `{"url":"http://orders/orders/123"}`)
+	check(CheckNA, "1 local HTTP call, too few to judge")
+	second := addNode(t, s, "c2", "method")
+	callService(second, "c2", "service:service:d:returns", "service", `{"url":"http://returns/orders/123"}`)
+	check(CheckFailed, "2 of 2 HTTP calls")
 	const registered = "contract:endpoint:d:get:/orders/:id"
 	endpoint := addNode(t, s, registered, "endpoint")
 	addEdge(t, s, local, endpoint, "service:service:d:orders", registered, "EXPOSES_ENDPOINT")
 	addEdge(t, s, call, endpoint, "c", registered, "CALLS_ENDPOINT")
-	check(CheckOK, "0 of 1 HTTP calls")
+	check(CheckOK, "1 of 2 HTTP calls")
+}
+
+func TestLayerChecks_IntegrationsCountsCallSitesOnOneEdge(t *testing.T) {
+	g, s := checksGraph(t)
+	const callerKey, serviceKey = "code:provider:d:caller", "service:service:d:orders"
+	caller := addNode(t, s, callerKey, "provider")
+	service := addNode(t, s, serviceKey, "service")
+	serviceEdge := addEdge(t, s, caller, service, callerKey, serviceKey, "CALLS_SERVICE")
+	addCall := func(edge int64, path string, line int) {
+		t.Helper()
+		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: edge, SourceKind: "file",
+			ExtractorID: "t", ExtractorVersion: "1", FilePath: "caller.ts", LineStart: line, LineEnd: line,
+			Assertion: `{"url":"http://orders` + path + `","method":"GET"}`}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(status, detail string) {
+		t.Helper()
+		if got := checkIntegrations(g, "d"); got.Status != status || got.Detail != detail {
+			t.Errorf("want %s with %q, got %+v", status, detail, got)
+		}
+	}
+	addCall(serviceEdge, "/missing-a", 1)
+	check(CheckNA, "1 local HTTP call, too few to judge")
+	addCall(serviceEdge, "/missing-b", 2)
+	check(CheckFailed, "100% unmatched (2 of 2 HTTP calls)")
+
+	const endpointKey = "contract:endpoint:d:get:/missing-a"
+	endpoint := addNode(t, s, endpointKey, "endpoint")
+	addEdge(t, s, service, endpoint, serviceKey, endpointKey, "EXPOSES_ENDPOINT")
+	endpointEdge := addEdge(t, s, caller, endpoint, callerKey, endpointKey, "CALLS_ENDPOINT")
+	addCall(endpointEdge, "/missing-a", 1)
+	check(CheckOK, "50% unmatched (1 of 2 HTTP calls)")
+}
+
+// A refuted or synthetic row asserts no call: one live unmatched call stays
+// too few to judge however many such rows sit beside it.
+func TestLayerChecks_IntegrationsIgnoresRefutedAndSyntheticCalls(t *testing.T) {
+	g, s := checksGraph(t)
+	const callerKey, serviceKey = "code:provider:d:caller", "service:service:d:orders"
+	caller := addNode(t, s, callerKey, "provider")
+	service := addNode(t, s, serviceKey, "service")
+	edge := addEdge(t, s, caller, service, callerKey, serviceKey, "CALLS_SERVICE")
+	add := func(path, sourceKind, verification string, line int) {
+		t.Helper()
+		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: edge, SourceKind: sourceKind,
+			ExtractorID: "t", ExtractorVersion: "1", FilePath: "caller.ts", LineStart: line, LineEnd: line,
+			VerificationStatus: verification, Assertion: `{"url":"http://orders` + path + `","method":"GET"}`}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(status, detail string) {
+		t.Helper()
+		if got := checkIntegrations(g, "d"); got.Status != status || got.Detail != detail {
+			t.Errorf("want %s with %q, got %+v", status, detail, got)
+		}
+	}
+	add("/live", "file", "verified", 1)
+	add("/rejected", "file", "rejected", 2)
+	add("/missing", "file", "missing", 3)
+	add("/synthetic", "synthetic", "", 4)
+	check(CheckNA, "1 local HTTP call, too few to judge")
+	add("/live-two", "file", "verified", 5)
+	check(CheckFailed, "100% unmatched (2 of 2 HTTP calls)")
 }
 
 func TestLayerChecks_Coverage(t *testing.T) {

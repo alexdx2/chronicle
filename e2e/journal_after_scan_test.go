@@ -14,6 +14,7 @@ import (
 	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/scan"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 func gitIn(t *testing.T, dir string, args ...string) {
@@ -42,7 +43,7 @@ func verifyJournal(t *testing.T, g *graph.Graph) {
 	}
 }
 
-// A scan, and a rescan that retires one fact and revives another, must leave a
+// Scans that retire deleted facts and change channel grades must leave a
 // journal that replays to the live graph.
 func TestJournalVerify_AfterFullScan(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
@@ -51,6 +52,23 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join("..", "fixtures", "tom-and-jerry")
 	copyTree(t, src, root)
+	edit := func(rel, from, to string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), from) {
+			t.Fatalf("%s has no %q", rel, from)
+		}
+		if err := os.WriteFile(p, []byte(strings.Replace(string(b), from, to, 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const producerFile = "arena-api/src/arena/battle-result.producer.ts"
+	edit(producerFile, "// In production: this.kafka.producer.send({ topic: TOPIC, messages: [...] })",
+		"await this.kafka.producer.send({ topic: 'battle-results', messages: [] });")
 	os.RemoveAll(filepath.Join(root, ".depbot"))
 	gitIn(t, root, "init", "-q", "-b", "main")
 	gitIn(t, root, "add", "-A")
@@ -70,38 +88,47 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	g := graph.New(st, reg)
 	backend := llm.NewFake(filepath.Join("testdata", "journal-scan"))
 	opts := scan.FullOptions{RepoRoot: root, ProjectPath: "tom-and-jerry", Backend: backend, Concurrency: 1}
+	mustChannelGrade := func(key, want string) {
+		t.Helper()
+		edge, err := st.GetEdgeByKey(key)
+		if err != nil || !edge.Active {
+			t.Fatalf("want %s active, got %+v (%v)", key, edge, err)
+		}
+		rows, err := st.ListEvidenceByEdge(edge.EdgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if (row.EvidenceStatus == "valid" || row.EvidenceStatus == "revalidated") &&
+				verify.IsChannelNameAssertion(row.AssertionKind, []byte(row.Assertion)) {
+				if row.VerificationStatus != want {
+					t.Errorf("edge %s grade = %s, want %s", key, row.VerificationStatus, want)
+				}
+				return
+			}
+		}
+		t.Errorf("edge %s has no live model channel assertion", key)
+	}
 
 	if _, err := scan.FullScan(context.Background(), g, opts); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
 	const topicKey = "contract:topic:tom-and-jerry:battle-started"
+	const startedEdge = "code:provider:tom-and-jerry:arena-api/src/arena/arena-service->" + topicKey + ":PUBLISHES_TOPIC"
+	const producerEdge = "code:provider:tom-and-jerry:arena-api/src/arena/battle-result-producer->contract:topic:tom-and-jerry:battle-results:PUBLISHES_TOPIC"
 	const notifKey = "code:provider:tom-and-jerry:spectators-api/src/spectators/notification-service"
-	// The invented topic is rejected: its edge is off before the journal is read.
-	mustStatus(t, g, topicKey, "stale")
+	mustStatus(t, g, topicKey, "active")
+	// The model restates battle-started with no line. The file only has
+	// publish(event), a computed name, so the claim is inconclusive, not unsupported.
+	mustChannelGrade(startedEdge, "unsupported")
+	mustChannelGrade(producerEdge, "verified")
 	verifyJournal(t, g)
 
-	const producerEdge = "code:provider:tom-and-jerry:arena-api/src/arena/battle-result-producer->contract:topic:tom-and-jerry:battle-results:PUBLISHES_TOPIC"
-	mustEdgeActive(t, g, producerEdge, true)
-
-	// Second run: the producer loses its topic literal, so the model restating
-	// the fact is rejected by the verifier and the edge is retired while the
-	// topic stays active (two consumers still state it); the previously
-	// invented battle-started topic becomes true (its node is revived).
-	edit := func(rel, from, to string) {
-		p := filepath.Join(root, rel)
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(b), from) {
-			t.Fatalf("%s has no %q", rel, from)
-		}
-		if err := os.WriteFile(p, []byte(strings.Replace(string(b), from, to, 1)), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	edit("arena-api/src/arena/battle-result.producer.ts", "'battle-results'", "process.env.RESULT_TOPIC")
-	edit("arena-api/src/arena/arena.service.ts", "const tom = await", "const topic = 'battle-started';\n    const tom = await")
+	// The producer changes destinations while the model keeps its old answer.
+	// A new publish call confirms the previously unsupported battle-started claim.
+	edit(producerFile, "topic: 'battle-results'", "topic: 'battle-results-v2'")
+	edit("arena-api/src/arena/arena.service.ts", "const tom = await",
+		"await this.battleResultProducer.publish({ channel: 'battle-started' });\n    const tom = await")
 	// Two files go away: the node and edges only they backed are retired.
 	gitIn(t, root, "rm", "-q", "spectators-api/src/spectators/notification.service.ts", "arena-api/src/arena/tom.client.ts")
 	gitIn(t, root, "commit", "-qam", "change topics")
@@ -110,8 +137,9 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 		t.Fatalf("second scan: %v", err)
 	}
 	mustStatus(t, g, topicKey, "active")
+	mustChannelGrade(startedEdge, "verified")
+	mustChannelGrade(producerEdge, "unverified")
 	mustStatus(t, g, notifKey, "stale")
-	mustEdgeActive(t, g, producerEdge, false)
 	mustStatus(t, g, "contract:topic:tom-and-jerry:battle-results", "active")
 	verifyJournal(t, g)
 }
@@ -124,16 +152,5 @@ func mustStatus(t *testing.T, g *graph.Graph, key, want string) {
 	}
 	if n.Status != want {
 		t.Errorf("node %s status = %s, want %s (the scenario no longer exercises its path)", key, n.Status, want)
-	}
-}
-
-func mustEdgeActive(t *testing.T, g *graph.Graph, key string, want bool) {
-	t.Helper()
-	e, err := g.Store().GetEdgeByKey(key)
-	if err != nil {
-		t.Fatalf("edge %s: %v", key, err)
-	}
-	if e.Active != want {
-		t.Errorf("edge %s active = %v, want %v", key, e.Active, want)
 	}
 }

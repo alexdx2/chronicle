@@ -879,6 +879,9 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 		}
 	}
 	if res != nil {
+		if line := headless.WindowOverflowLimitation(res.Files); line != "" {
+			r.addExtra(line)
+		}
 		dr.Retired += int(res.Retired.Edges + res.Retired.Nodes)
 		if res.Resolve != nil {
 			r.rep.UnsupportedEndpoints += res.Resolve.UnsupportedEndpoints

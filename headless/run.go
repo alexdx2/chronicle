@@ -106,6 +106,10 @@ type FileUsage struct {
 	// HeaderCut is set when a part after the first went out with the file header
 	// cut short or left out because the window had no room for all of it.
 	HeaderCut bool `json:"header_cut,omitempty"`
+	// WindowOverflow is set (text starting with prompt_exceeds_window) when the
+	// fixed part of the prompt leaves less than the minimum chunk of the model
+	// window: the request went out oversized.
+	WindowOverflow string `json:"window_overflow,omitempty"`
 	// Facts is the number of the model's facts left after sanitizeFacts and
 	// the commit's cleaner.
 	Facts int `json:"facts,omitempty"`
@@ -564,6 +568,28 @@ func summarize(res *RunResult, b llm.Backend) {
 	}
 	res.CostUSD, res.CostKnown = llm.Cost(b.Model(), res.Totals)
 	res.Limitations = []string{"reconcile_endpoints phase not run", "trace_flow phase not run"}
+	if line := WindowOverflowLimitation(res.Files); line != "" {
+		res.Limitations = append(res.Limitations, line)
+	}
+}
+
+// WindowOverflowLimitation summarises the files whose request outgrew the
+// model window: how many, and the first one's numbers. Empty when none did.
+func WindowOverflowLimitation(files []FileUsage) string {
+	n, first, path := 0, "", ""
+	for _, f := range files {
+		if f.WindowOverflow == "" {
+			continue
+		}
+		if n == 0 {
+			first, path = f.WindowOverflow, f.Path
+		}
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d file(s) were sent in a request larger than the model window, e.g. %s: %s", n, path, first)
 }
 
 func dedupe(in []string) []string {
@@ -732,7 +758,7 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 				}
 			}
 		}
-		sys, _ := guide.ForContent(item.FilePath, content)
+		sys, packs := guide.ForContent(item.FilePath, content)
 		if in.IsTest != nil && in.IsTest(item.FilePath) {
 			sys += testFileNote
 		}
@@ -751,6 +777,9 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		header := partHeader(content)
 		fullHeader := len(header)
 		if fixed := BuildPrompt(sys, item.FilePath, nil, cands); window > 0 {
+			// The floor below keeps the chunk loop going; the run says so when
+			// the prompt itself is what does not fit.
+			fu.WindowOverflow = windowOverflow(window, fixed, packs)
 			// Every part after the first carries the header: reserve room for it.
 			// In a tight window the header is cut to a quarter of the room the
 			// file has, and dropped when with it the window is down to the

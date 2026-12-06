@@ -99,3 +99,22 @@ func TestAmqpExchangeNamedByAConfigObjectProperty(t *testing.T) {
 		t.Fatalf("an unresolvable name gave a fact: %v", got)
 	}
 }
+
+// A multi-module repository: the reference names every deployable module as a
+// service and never the aggregator (packaging pom), so a scan that finds all
+// modules is not compared with a reference that knows one.
+func TestMavenMultiModuleEveryApplicationModuleIsAService(t *testing.T) {
+	agg := `<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent>
+<groupId>com.acme</groupId><artifactId>shop</artifactId><packaging>pom</packaging>
+<modules><module>shop-api</module><module>shop-core</module></modules></project>`
+	child := func(name string) string {
+		return `<project><parent><groupId>com.acme</groupId><artifactId>shop</artifactId></parent>
+<artifactId>` + name + `</artifactId>
+<dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webmvc</artifactId></dependency></dependencies></project>`
+	}
+	files := map[string]string{"pom.xml": agg, "shop-api/pom.xml": child("shop-api"), "shop-core/pom.xml": child("shop-core")}
+	got := strings.Join(extractKeys(t, files, "services"), ",")
+	if got != "own:shopapi,own:shopcore" {
+		t.Fatalf("services = %q, want the two modules and not the aggregator", got)
+	}
+}

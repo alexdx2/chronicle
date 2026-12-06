@@ -25,8 +25,11 @@ func (jvm) parse(root, rel string, body []byte) (Report, error) {
 type pomDoc struct {
 	GroupID    string `xml:"groupId"`
 	ArtifactID string `xml:"artifactId"`
+	Packaging  string `xml:"packaging"`
 	Parent     struct {
-		GroupID string `xml:"groupId"`
+		GroupID    string `xml:"groupId"`
+		ArtifactID string `xml:"artifactId"`
+		Version    string `xml:"version"`
 	} `xml:"parent"`
 	Dependencies []struct {
 		GroupID    string `xml:"groupId"`
@@ -42,7 +45,10 @@ func parsePom(rel string, body []byte) (Report, error) {
 		return Report{}, err
 	}
 	var r Report
-	ownLine, depLines := pomLines(body)
+	if strings.EqualFold(strings.TrimSpace(doc.Packaging), "pom") {
+		r.aggregators = map[string]bool{rel: true}
+	}
+	ownLine, depLines, parentLine := pomLines(body)
 	group := strings.TrimSpace(doc.GroupID)
 	if group == "" {
 		group = strings.TrimSpace(doc.Parent.GroupID)
@@ -50,6 +56,16 @@ func parsePom(rel string, body []byte) (Report, error) {
 	if art := strings.TrimSpace(doc.ArtifactID); art != "" && group != "" {
 		r.Publishes = append(r.Publishes, Package{
 			Name: Normalize("maven", group+":"+art), Ecosystem: "maven", File: rel, Line: ownLine, Text: "artifactId",
+		})
+	}
+	// The <parent> is the module's tie to its aggregator. It is kept apart
+	// from the dependencies: Scan turns it into an internal dependency only
+	// when the parent is a project published inside the same repository.
+	if pa, pg := strings.TrimSpace(doc.Parent.ArtifactID), strings.TrimSpace(doc.Parent.GroupID); pa != "" && pg != "" && parentLine > 0 {
+		r.parents = append(r.parents, Dependency{
+			Name: Normalize("maven", pg+":"+pa), Version: strings.TrimSpace(doc.Parent.Version),
+			Section: "parent", Ecosystem: "maven", File: rel, Line: parentLine, Internal: true,
+			Text: "<artifactId>" + pa + "</artifactId>",
 		})
 	}
 	for i, d := range doc.Dependencies {
@@ -71,16 +87,16 @@ func parsePom(rel string, body []byte) (Report, error) {
 }
 
 // pomLines walks the document and returns the line of the project's own
-// artifactId and, in document order, of the artifactId of every
+// artifactId, in document order the line of the artifactId of every
 // project/dependencies/dependency (not dependencyManagement, plugins or
-// exclusions).
-func pomLines(body []byte) (own int, deps []int) {
+// exclusions), and the line of the artifactId of project/parent.
+func pomLines(body []byte) (own int, deps []int, parent int) {
 	dec := xml.NewDecoder(bytes.NewReader(body))
 	var stack []string
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return own, deps
+			return own, deps, parent
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -89,6 +105,8 @@ func pomLines(body []byte) (own int, deps []int) {
 			switch path {
 			case "project/artifactId":
 				own = lineOf(body, int(dec.InputOffset()))
+			case "project/parent/artifactId":
+				parent = lineOf(body, int(dec.InputOffset()))
 			case "project/dependencies/dependency":
 				deps = append(deps, 0)
 			case "project/dependencies/dependency/artifactId":

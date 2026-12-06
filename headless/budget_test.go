@@ -411,3 +411,59 @@ func TestRun_FileSentWholeIsUnchanged(t *testing.T) {
 		t.Fatalf("whole file got part decoration: %q", wb.reqs[0].User)
 	}
 }
+
+// An operator must hear when the fixed prompt leaves no room for the minimum
+// chunk: the floor still lets the request go, but not silently.
+func TestWindowOverflow(t *testing.T) {
+	req := llm.Request{System: strings.Repeat("s", 9000), User: strings.Repeat("u", 300)}
+	packs := []prompts.PackRef{{ID: "typescript", Version: "1"}, {ID: "nestjs", Version: "1"}}
+	if got := windowOverflow(0, req, packs); got != "" {
+		t.Errorf("no window, no overflow: %q", got)
+	}
+	if got := windowOverflow(16384, req, packs); got != "" {
+		t.Errorf("a window with room reported an overflow: %q", got)
+	}
+	got := windowOverflow(4096, req, packs)
+	for _, want := range []string{ErrCodePromptExceedsWindow, "window 4096 tokens", "system 9000 chars", "typescript,nestjs", "leaves 0 bytes", "2048-byte minimum"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("overflow %q lacks %q", got, want)
+		}
+	}
+	// the boundary: with window 8000 the room is 2049 bytes at 15615 chars of
+	// system prompt and 2046 at 15618
+	if got := windowOverflow(8000, llm.Request{System: strings.Repeat("s", 15615)}, nil); got != "" {
+		t.Errorf("room 2049 >= %d reported an overflow: %q", minChunkBytes, got)
+	}
+	if got := windowOverflow(8000, llm.Request{System: strings.Repeat("s", 15618)}, nil); got == "" {
+		t.Error("room 2046 < 2048 went unreported")
+	}
+}
+
+func TestRun_TightWindowReportsTheOverflow(t *testing.T) {
+	e := newRunEnv(t)
+	tight := &windowBackend{window: 4096}
+	res, err := Run(context.Background(), e.input(tight, "src/a.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Files[0].WindowOverflow; !strings.HasPrefix(got, ErrCodePromptExceedsWindow+": window 4096 tokens") {
+		t.Fatalf("file overflow = %q", got)
+	}
+	found := false
+	for _, l := range res.Limitations {
+		found = found || strings.Contains(l, ErrCodePromptExceedsWindow) && strings.Contains(l, "src/a.ts")
+	}
+	if !found {
+		t.Errorf("limitations do not name the overflow: %v", res.Limitations)
+	}
+	// absence: a window with room says nothing
+	e2 := newRunEnv(t)
+	roomy := &windowBackend{window: 32768}
+	res2, err := Run(context.Background(), e2.input(roomy, "src/a.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Files[0].WindowOverflow != "" || WindowOverflowLimitation(res2.Files) != "" {
+		t.Errorf("a roomy window reported %q", res2.Files[0].WindowOverflow)
+	}
+}

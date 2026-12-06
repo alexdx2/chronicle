@@ -13,6 +13,7 @@ import (
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/snapshot"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 // newCodeRepoT is a plain committed repository (the "code repo" of BuildInput),
@@ -663,12 +664,14 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 	files["src/f1.ts"] = "const name = 'apply'\n"
 	files["src/f2.ts"] = "const name = 'reject'\n"
 	files["src/f3.ts"] = "app.use('/api', router)\n"
+	files["src/f5.ts"] = "app.get('/list', handler)\n"
 	files["src/f6.ts"] = "const otherName = 'reject'\n"
 	root, head := newCodeRepoT(t, files)
 	model := allAnswers(files, emptyAnswer)
-	model.answers["src/f1.ts"] = ctrlAnswer("/apply")
+	model.answers["src/f1.ts"] = ctrlAnswer("/apply", "/list")
 	model.answers["src/f2.ts"] = ctrlAnswer("/reject")
 	model.answers["src/f3.ts"] = ctrlAnswer("/api/login")
+	model.answers["src/f5.ts"] = ctrlAnswer("/list")
 	model.answers["src/f6.ts"] = ctrlAnswer("/reject")
 	var base *Base
 	build := func(sha string, wantCount, wantSent int) {
@@ -689,6 +692,19 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 		if pf.UnsupportedEndpoints != wantCount {
 			t.Errorf("unsupported endpoints = %d, want %d", pf.UnsupportedEndpoints, wantCount)
 		}
+		var verified, unsupported bool
+		for _, edge := range decodeT(t, res.Files).Edges {
+			if edge.Type != "EXPOSES_ENDPOINT" || !edge.Active || !strings.HasSuffix(edge.To, ":get:/list") {
+				continue
+			}
+			for _, evidence := range edge.Evidence {
+				verified = verified || evidence.Verification == "verified"
+				unsupported = unsupported || evidence.Verification == "unverified"
+			}
+		}
+		if !verified || !unsupported {
+			t.Errorf("GET /list should have one verified citation and one unsupported citation")
+		}
 		base = &Base{CodeSha: sha, Files: res.Files}
 	}
 	build(head, 2, 6)
@@ -696,6 +712,121 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 	build(commitAllT(t, root, "unrelated change"), 2, 1)
 	writeT(t, root, "src/f1.ts", "app.get('/apply', handler)\n")
 	build(commitAllT(t, root, "register existing endpoint"), 1, 1)
+}
+
+func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {
+	files := sixFiles()
+	files["src/f1.ts"] = "client.on('ghost-events', handler)\nclient.on('orders', handler)\n"
+	files["src/f2.ts"] = "client.once('ghost-events', handler)\nnc.subscribe('orders')\n"
+	files["src/f3.ts"] = "realtime.publish(supportChannel(id), payload)\n"
+	files["src/f4.ts"] = "emitter.emit('ast-event', payload)\n"
+	root, head := newCodeRepoT(t, files)
+	model := allAnswers(files, emptyAnswer)
+	model.answers["src/f1.ts"] = `[
+		{"kind":"consumes","to":"ghost-events","line":1},
+		{"kind":"consumes","to":"orders","line":2}
+	]`
+	model.answers["src/f2.ts"] = `[
+		{"kind":"consumes","to":"ghost-events","line":1},
+		{"kind":"consumes","to":"orders","line":2}
+	]`
+	model.answers["src/f3.ts"] = `[{"kind":"produces","to":"supportChannel(id)","line":1}]`
+	model.answers["src/f4.ts"] = `[{"kind":"produces","to":"ast-event","line":1}]`
+	res, err := BuildSnapshot(t.Context(), buildIn(root, head, t.TempDir(), model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := ParseProfileFile(res.Files.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pf.UnsupportedChannels != 1 || !bytes.Contains(res.Files.Profile, []byte(`"unsupported_channels"`)) {
+		t.Errorf("want one unsupported channel in profile, got %d", pf.UnsupportedChannels)
+	}
+	snap := decodeT(t, res.Files)
+	names := map[string]string{}
+	for _, node := range snap.Nodes {
+		if node.Type == "topic" && node.Status == "active" {
+			names[node.ID] = node.Name
+		}
+	}
+	grades := make(map[string]map[string]int)
+	var astVerified bool
+	for _, edge := range snap.Edges {
+		name := names[edge.To]
+		if !edge.Active || name == "" || (edge.Type != "PUBLISHES_TOPIC" && edge.Type != "CONSUMES_TOPIC") {
+			continue
+		}
+		for _, evidence := range edge.Evidence {
+			astVerified = astVerified || name == "ast-event" && evidence.Extractor == "chronicle-structural" &&
+				evidence.Verification == "verified" && !verify.IsChannelNameAssertion(evidence.AssertionKind, evidence.Assertion)
+			if evidence.Status == "valid" && verify.IsChannelNameAssertion(evidence.AssertionKind, evidence.Assertion) {
+				if grades[name] == nil {
+					grades[name] = map[string]int{}
+				}
+				grades[name][evidence.Verification]++
+			}
+		}
+	}
+	if grades["ghost-events"]["unverified"] != 2 || grades["orders"]["unverified"] != 1 ||
+		grades["orders"]["verified"] != 1 || grades["supportChannel(id)"]["unsupported"] != 1 {
+		t.Errorf("expected active unsupported, supported and computed channel evidence, got %v", grades)
+	}
+	if !astVerified {
+		t.Error("structurally extracted channel evidence should keep its grade")
+	}
+
+	in := buildIn(root, head, t.TempDir(), model)
+	in.Base = &Base{CodeSha: head, Files: res.Files}
+	writeT(t, root, "src/f1.ts", "client.subscribe('ghost-events', handler)\nclient.on('orders', handler)\n")
+	in.Sha = commitAllT(t, root, "subscribe to ghost-events")
+	next, err := BuildSnapshot(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(next.Files.Profile, []byte(`"unsupported_channels"`)) {
+		t.Error("zero unsupported_channels should be omitted")
+	}
+}
+
+func TestBuild_WebSocketUpgradeEndpoints(t *testing.T) {
+	files := sixFiles()
+	files["src/f1.ts"] = "server.on('upgrade', (req, socket, head) => {\n" +
+		"  if (req.url.startsWith('/relay')) relay.handleUpgrade(req, socket, head)\n" +
+		"  else if (req.url.startsWith('/media')) media.handleUpgrade(req, socket, head)\n" +
+		"})\napp.get('/http-only', handler)\n"
+	root, head := newCodeRepoT(t, files)
+	model := allAnswers(files, emptyAnswer)
+	model.answers["src/f1.ts"] = `[
+		{"kind":"endpoint","method":"WS","target":"/relay","line":2},
+		{"kind":"endpoint","method":"WS","target":"/media","line":3},
+		{"kind":"endpoint","method":"WS","target":"/http-only","line":5}
+	]`
+	res, err := BuildSnapshot(t.Context(), buildIn(root, head, t.TempDir(), model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := decodeT(t, res.Files)
+	routes := map[string]snapshot.Evidence{}
+	for _, edge := range snap.Edges {
+		if edge.Type == "EXPOSES_ENDPOINT" && edge.Active {
+			for _, evidence := range edge.Evidence {
+				if evidence.Extractor == "chronicle-scan" {
+					routes[edge.To] = evidence
+				}
+			}
+		}
+	}
+	prefix := "contract:endpoint:" + snap.Header.Domains[0] + ":ws:"
+	for route, want := range map[string]struct{ grade, line string }{
+		"/relay":     {"verified", "2-2"},
+		"/media":     {"verified", "3-3"},
+		"/http-only": {"unverified", "5-5"},
+	} {
+		if got := routes[prefix+route]; got.Verification != want.grade || got.Range != want.line {
+			t.Errorf("%s: want %s at %s, got %+v", route, want.grade, want.line, got)
+		}
+	}
 }
 
 func TestBuild_IncrementalAllEmptyOverModelEvidenceIsNotPartial(t *testing.T) {

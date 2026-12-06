@@ -3,6 +3,7 @@ package headless
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -220,12 +221,46 @@ func fileBudget(window int, req llm.Request) int {
 	if window <= 0 {
 		return 0
 	}
-	fixed := (len(req.System) + len(req.User) + partLabelReserve) / charsPerToken
-	free := window - outputReserve - fixed
-	if free*charsPerToken < minChunkBytes {
-		return minChunkBytes
+	if room := windowRoom(window, req); room >= minChunkBytes {
+		return room
 	}
-	return free * charsPerToken
+	return minChunkBytes
+}
+
+// windowRoom is the bytes of file content the window leaves after the fixed
+// part of the request and the answer reserve. It is negative when the fixed
+// part alone does not fit.
+func windowRoom(window int, req llm.Request) int {
+	fixed := (len(req.System) + len(req.User) + partLabelReserve) / charsPerToken
+	return (window - outputReserve - fixed) * charsPerToken
+}
+
+// ErrCodePromptExceedsWindow starts the text of a window overflow: the fixed
+// prompt leaves less room than minChunkBytes, so the floor in fileBudget lets
+// an oversized request go out and the runtime may cut it at the front.
+const ErrCodePromptExceedsWindow = "prompt_exceeds_window"
+
+// windowOverflow says, in a line an operator can act on, that the fixed prompt
+// leaves no room for the minimum chunk. Empty when it does.
+func windowOverflow(window int, req llm.Request, packs []prompts.PackRef) string {
+	if window <= 0 {
+		return ""
+	}
+	room := windowRoom(window, req)
+	if room >= minChunkBytes {
+		return ""
+	}
+	ids := make([]string, 0, len(packs))
+	for _, p := range packs {
+		ids = append(ids, p.ID)
+	}
+	list := "none"
+	if len(ids) > 0 {
+		list = strings.Join(ids, ",")
+	}
+	return fmt.Sprintf("%s: window %d tokens, answer reserve %d, fixed prompt about %d tokens (system %d chars, user %d chars, packs: %s) leaves %d bytes for the file, under the %d-byte minimum; the request goes out oversized and may be cut at the front",
+		ErrCodePromptExceedsWindow, window, outputReserve, (len(req.System)+len(req.User)+partLabelReserve)/charsPerToken,
+		len(req.System), len(req.User), list, max(room, 0), minChunkBytes)
 }
 
 // splitLines cuts content into pieces of at most max bytes at line boundaries.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 // activeNamed returns the active nodes of the test domain with the given name.
@@ -35,20 +36,79 @@ func (e *blobEnv) activeOfType(t *testing.T, typ string) []store.NodeRow {
 	return out
 }
 
-func TestResolve_RejectedTopicLeavesNoNode(t *testing.T) {
+func TestResolve_ModelChannelEvidenceKeepsBothGradesActive(t *testing.T) {
 	e := newBlobEnv(t)
-	blob := e.checkout(t, "src/battle.producer.ts", "emit('battle-results', payload)\n")
+	file := "src/battle.producer.ts"
+	blob := e.checkout(t, file, "broker.publish('battle-results', payload)\nemitter.emit('local-result', payload)\n")
 	r := e.rev(t)
-	e.read(t, r, "src/battle.producer.ts", blob,
-		`[{"kind":"produces","to":"battle-results","transport":"kafka"},{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.read(t, r, file, blob, `[
+		{"kind":"produces","to":"battle-results","transport":"kafka","line":1},
+		{"kind":"produces","to":"local-result","line":2},
+		{"kind":"produces","to":"invented-channel","line":2}
+	]`)
 	e.resolve(t, r)
 
-	if got := e.activeNamed(t, "battle-results"); len(got) != 1 {
-		t.Errorf("want topic battle-results active, got %v", got)
+	edges, err := e.s.ListEdges(store.EdgeFilter{EdgeType: "PUBLISHES_TOPIC"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := e.activeNamed(t, "battle.result"); len(got) != 0 {
-		t.Errorf("invented topic battle.result is still active: %v", got)
+	byTopic := make(map[string]store.EdgeRow)
+	for _, edge := range edges {
+		byTopic[edge.ToNodeKey] = edge
 	}
+	for _, tt := range []struct {
+		name, grade string
+		line        int
+	}{
+		{"battle-results", "verified", 1},
+		{"local-result", "unverified", 2},
+		{"invented-channel", "unverified", 2},
+	} {
+		node, err := e.s.GetNodeByKey("contract:topic:testapp:" + tt.name)
+		if err != nil || node.Status != "active" {
+			t.Fatalf("want %s active, got %+v (%v)", tt.name, node, err)
+		}
+		edge := byTopic[node.NodeKey]
+		if !edge.Active {
+			t.Fatalf("want active producer for %s, got %+v", tt.name, edge)
+		}
+		rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+		if err != nil || len(rows) != 1 || rows[0].EvidenceStatus != "valid" ||
+			rows[0].VerificationStatus != tt.grade || rows[0].LineStart != tt.line ||
+			!verify.IsChannelNameAssertion(rows[0].AssertionKind, []byte(rows[0].Assertion)) {
+			t.Errorf("want %s grade %s at line %d, got %+v (%v)", tt.name, tt.grade, tt.line, rows, err)
+		}
+	}
+}
+
+func TestResolve_ModelChannelReverificationRelocatesCitation(t *testing.T) {
+	e := newBlobEnv(t)
+	const file, call = "src/broker.ts", "broker.publish('orders', data)\n"
+	blob := e.checkout(t, file, call)
+	rev := e.rev(t)
+	e.read(t, rev, file, blob, `[{"kind":"produces","to":"orders","line":1}]`)
+	e.resolve(t, rev)
+	const edgeKey = "code:provider:testapp:src/broker->contract:topic:testapp:orders:PUBLISHES_TOPIC"
+	check := func(line int) {
+		t.Helper()
+		edge, err := e.s.GetEdgeByKey(edgeKey)
+		if err != nil || !edge.Active {
+			t.Fatalf("expected active producer edge, got %+v (%v)", edge, err)
+		}
+		rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+		if err != nil || len(rows) != 1 || rows[0].VerificationStatus != "verified" || rows[0].LineStart != line {
+			t.Fatalf("expected verified producer evidence at line %d, got %+v (%v)", line, rows, err)
+		}
+	}
+	check(1)
+	e.checkout(t, file, "const unrelated = 1\n"+call)
+	if _, _, _, err := e.s.MarkEvidenceStaleByFiles([]string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.g.VerifyFileEvidence(file, e.rev(t), "testapp"); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
 }
 
 func TestResolve_RejectedHTTPCallLeavesNoExternal(t *testing.T) {
@@ -114,7 +174,7 @@ func TestResolve_CallsServiceToKnownService(t *testing.T) {
 	}
 }
 
-func TestResolve_RejectedTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
+func TestResolve_UnsupportedTopicStaysAssertedAfterTrustRecalc(t *testing.T) {
 	e := newBlobEnv(t)
 	blob := e.checkout(t, "src/battle.producer.ts", "emit('battle-results', payload)\n")
 	r := e.rev(t)
@@ -127,8 +187,8 @@ func TestResolve_RejectedTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := e.activeNamed(t, "battle.result"); len(got) != 0 {
-		t.Errorf("trust recalculation revived the invented topic: %v", got)
+	if got := e.activeNamed(t, "battle.result"); len(got) != 1 {
+		t.Errorf("trust recalculation should keep the asserted topic active: %v", got)
 	}
 }
 
@@ -193,19 +253,26 @@ func TestResolve_RejectedFactDoesNotRetireAnotherFilesNode(t *testing.T) {
 
 func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
 	e := newBlobEnv(t)
-	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
+	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\n")
 	r1 := e.rev(t)
 	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r1)
-	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
-		t.Fatalf("run 1: topic status %s, want stale", s)
-	}
-	b2 := e.checkout(t, "src/p.ts", "emit('battle.result')\n")
-	r2 := e.rev(t)
-	e.read(t, r2, "src/p.ts", b2, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
-	e.resolve(t, r2)
 	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
-		t.Errorf("run 2: topic status %s, want active", s)
+		t.Fatalf("run 1: topic status %s, want active", s)
+	}
+	gone := e.checkout(t, "src/p.ts", "export {}\n")
+	r2 := e.rev(t)
+	e.read(t, r2, "src/p.ts", gone, `[]`)
+	retireTopicsReadAsEmpty(t, e, r2)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
+		t.Fatalf("run 2: topic status %s, want stale", s)
+	}
+	b3 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', newPayload)\n")
+	r3 := e.rev(t)
+	e.read(t, r3, "src/p.ts", b3, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r3)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
+		t.Errorf("run 3: topic status %s, want active", s)
 	}
 	nodes, _ := e.s.ListNodes(store.NodeFilter{Domain: "testapp", NodeType: "topic"})
 	for _, n := range nodes {
@@ -218,23 +285,42 @@ func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
 
 func TestResolve_RetiredNodeComesBackWhenStatedByAnotherFile(t *testing.T) {
 	e := newBlobEnv(t)
-	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
+	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\n")
 	r1 := e.rev(t)
 	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r1)
-	b2 := e.checkout(t, "src/c.ts", "on('battle.result')\n")
+	gone := e.checkout(t, "src/p.ts", "export {}\n")
 	r2 := e.rev(t)
-	e.read(t, r2, "src/c.ts", b2, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
-	e.resolve(t, r2)
+	e.read(t, r2, "src/p.ts", gone, `[]`)
+	retireTopicsReadAsEmpty(t, e, r2)
+	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
+		t.Fatalf("topic status %s, want stale after removal", s)
+	}
+	b3 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\n")
+	r3 := e.rev(t)
+	e.read(t, r3, "src/c.ts", b3, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
+	e.resolve(t, r3)
 	if s := nodeStatusByName(t, e, "battle.result"); s != "active" {
 		t.Errorf("topic status %s, want active", s)
+	}
+}
+
+func retireTopicsReadAsEmpty(t *testing.T, e *blobEnv, revision int64) {
+	t.Helper()
+	files := []string{"src/p.ts"}
+	if _, _, _, err := e.s.MarkEvidenceStaleByFiles(files); err != nil {
+		t.Fatal(err)
+	}
+	e.resolve(t, revision)
+	if _, _, err := e.s.RetireUnbackedByFiles("testapp", files, revision); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestResolve_NodeAlsoStatedByVerifiedFileStays(t *testing.T) {
 	e := newBlobEnv(t)
 	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
-	b2 := e.checkout(t, "src/c.ts", "on('battle.result')\n")
+	b2 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\n")
 	r := e.rev(t)
 	e.read(t, r, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.read(t, r, "src/c.ts", b2, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
