@@ -109,22 +109,53 @@ func TestLayerChecks_Messaging(t *testing.T) {
 
 func TestLayerChecks_IntegrationsUnmatched(t *testing.T) {
 	g, s := checksGraph(t)
-	ext := addNode(t, s, "service:external:d:ext", "service")
-	ep := addNode(t, s, "ep", "endpoint")
+	svc := addNode(t, s, "service:service:d:orders", "service")
+	ep := addNode(t, s, "contract:endpoint:d:get:/orders", "endpoint")
+	addEdge(t, s, svc, ep, "service:service:d:orders", "contract:endpoint:d:get:/orders", "EXPOSES_ENDPOINT")
 	for _, k := range []string{"c1", "c2", "c3"} {
 		c := addNode(t, s, k, "method")
-		id := addEdge(t, s, c, ext, k, "service:external:d:ext", "CALLS_SERVICE")
-		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm", ExtractorID: "t", ExtractorVersion: "1", ObservedAt: "2026-01-01T00:00:00Z", Assertion: `{"url":"http://ext/orders","method":"GET"}`}); err != nil {
+		id := addEdge(t, s, c, svc, k, "service:service:d:orders", "CALLS_SERVICE")
+		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm", ExtractorID: "t", ExtractorVersion: "1", ObservedAt: "2026-01-01T00:00:00Z", Assertion: `{"url":"http://orders/orders","method":"GET"}`}); err != nil {
 			t.Fatal(err)
 		}
 		if k == "c3" {
-			addEdge(t, s, c, ep, k, "ep", "CALLS_ENDPOINT")
+			addEdge(t, s, c, ep, k, "contract:endpoint:d:get:/orders", "CALLS_ENDPOINT")
 		}
 	}
 	c := byLayer(LayerChecks(g, "d", Profile{}, nil, nil))["integrations"]
 	if c.Status != "failed" || !strings.Contains(c.Detail, "67% unmatched") {
 		t.Fatalf("%+v", c)
 	}
+}
+
+func TestLayerChecks_IntegrationsOnlyGradesLocalCalls(t *testing.T) {
+	g, s := checksGraph(t)
+	call := addNode(t, s, "c", "method")
+	callService := func(key, typ, address string) int64 {
+		target := addNode(t, s, key, typ)
+		id := addEdge(t, s, call, target, "c", key, "CALLS_SERVICE")
+		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm",
+			ExtractorID: "t", ExtractorVersion: "1", Assertion: address}); err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	callService("service:external_system:d:vendor", "external_system", `{"url":"https://vendor.example/orders"}`)
+	check := func(status, detail string) {
+		t.Helper()
+		got := checkIntegrations(g, "d")
+		if got.Status != status || !strings.Contains(got.Detail, detail) || !strings.Contains(got.Detail, "1 call to other systems") {
+			t.Fatalf("check = %+v, want %s and %q with external count", got, status, detail)
+		}
+	}
+	check(CheckNA, "no local HTTP calls")
+	local := callService("service:service:d:orders", "service", `{"url":"http://orders/orders/123"}`)
+	check(CheckFailed, "1 of 1 HTTP calls")
+	const registered = "contract:endpoint:d:get:/orders/:id"
+	endpoint := addNode(t, s, registered, "endpoint")
+	addEdge(t, s, local, endpoint, "service:service:d:orders", registered, "EXPOSES_ENDPOINT")
+	addEdge(t, s, call, endpoint, "c", registered, "CALLS_ENDPOINT")
+	check(CheckOK, "0 of 1 HTTP calls")
 }
 
 func TestLayerChecks_Coverage(t *testing.T) {
@@ -165,16 +196,17 @@ func TestLayerChecks_ThresholdsAreStrict(t *testing.T) {
 
 	// Two http calls, one matched: exactly 50% unmatched.
 	g2, s := checksGraph(t)
-	ext := addNode(t, s, "service:external:d:ext", "service")
-	ep := addNode(t, s, "ep", "endpoint")
+	svc := addNode(t, s, "service:service:d:orders", "service")
+	ep := addNode(t, s, "contract:endpoint:d:get:/orders", "endpoint")
+	addEdge(t, s, svc, ep, "service:service:d:orders", "contract:endpoint:d:get:/orders", "EXPOSES_ENDPOINT")
 	for _, k := range []string{"c1", "c2"} {
 		c := addNode(t, s, k, "method")
-		id := addEdge(t, s, c, ext, k, "service:external:d:ext", "CALLS_SERVICE")
-		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm", ExtractorID: "t", ExtractorVersion: "1", ObservedAt: "2026-01-01T00:00:00Z", Assertion: `{"url":"http://ext/orders","method":"GET"}`}); err != nil {
+		id := addEdge(t, s, c, svc, k, "service:service:d:orders", "CALLS_SERVICE")
+		if _, err := s.AddEvidence(store.EvidenceRow{TargetKind: "edge", EdgeID: id, SourceKind: "llm", ExtractorID: "t", ExtractorVersion: "1", ObservedAt: "2026-01-01T00:00:00Z", Assertion: `{"url":"http://orders/orders","method":"GET"}`}); err != nil {
 			t.Fatal(err)
 		}
 		if k == "c2" {
-			addEdge(t, s, c, ep, k, "ep", "CALLS_ENDPOINT")
+			addEdge(t, s, c, ep, k, "contract:endpoint:d:get:/orders", "CALLS_ENDPOINT")
 		}
 	}
 	if c := byLayer(LayerChecks(g2, "d", Profile{}, nil, nil))["integrations"]; c.Status != "ok" || !strings.Contains(c.Detail, "50% unmatched") {

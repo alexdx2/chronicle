@@ -26,6 +26,7 @@ import (
 	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/snapshot"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 // ErrIncomplete is returned (wrapped) by BuildWithStore, together with the
@@ -444,8 +445,9 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	if q, err := viewmodel.RepositoryFactQuality(g.Store()); err == nil {
 		stage.file.FactQuality = &q
 	}
+	stage.file.UnsupportedEndpoints = countSnapshotUnsupportedEndpoints(snapOut)
 	if m, err := manifest.Load(res.Files.Domain); err == nil {
-		recordSnapshotModelCoverage(&stage.file, snapOut, m, wt, res.Failed)
+		recordSnapshotModelCoverage(&stage.file, snapOut, m, wt, res.Failed, res.Skipped)
 		if stage.file.ModelCoverage != nil && stage.file.ModelCoverage.Sent == 0 && res.ModelCoverage.Sent > 0 {
 			stage.file.CoverageScope = "run"
 			stage.file.ModelCoverage = &res.ModelCoverage
@@ -485,17 +487,48 @@ func omitDroppedScope(s *snapshot.Snapshot, dropped map[string]bool) {
 	s.Coverage = slices.DeleteFunc(s.Coverage, func(c snapshot.Coverage) bool { return dropped[c.Path] })
 }
 
+// countSnapshotUnsupportedEndpoints counts each live exposed endpoint once,
+// including model evidence carried forward from an earlier build.
+func countSnapshotUnsupportedEndpoints(snap *snapshot.Snapshot) int {
+	active := make(map[string]bool)
+	for _, n := range snap.Nodes {
+		if n.Type == "endpoint" && n.Status == "active" {
+			active[n.ID] = true
+		}
+	}
+	count := 0
+	for _, edge := range snap.Edges {
+		if edge.Type != "EXPOSES_ENDPOINT" || !edge.Active || !active[edge.To] {
+			continue
+		}
+		for _, evidence := range edge.Evidence {
+			if evidence.Verification == "unverified" && evidence.Polarity == "positive" &&
+				(evidence.Status == "valid" || evidence.Status == "revalidated") &&
+				verify.IsEndpointPathAssertion(evidence.AssertionKind, evidence.Assertion) {
+				count++
+				delete(active, edge.To)
+				break
+			}
+		}
+	}
+	return count
+}
+
 // recordSnapshotModelCoverage folds the current blob's file outcomes from
 // the signed graph. It includes earlier readings that survived an incremental
 // build and marks old, skipped, or missing observations separately.
-func recordSnapshotModelCoverage(pf *ProfileFile, snap *snapshot.Snapshot, m *manifest.Manifest, root string, failed []FailedFile) {
+func recordSnapshotModelCoverage(pf *ProfileFile, snap *snapshot.Snapshot, m *manifest.Manifest, root string, failed, skipped []FailedFile) {
 	files, err := trackedIndex(root)
 	if err != nil {
 		return
 	}
+	skippedPaths := make(map[string]bool, len(skipped))
+	for _, f := range skipped {
+		skippedPaths[f.Path] = true
+	}
 	paths := make([]string, 0, len(files))
 	for p, entry := range files {
-		if entry.mode == "100644" || entry.mode == "100755" {
+		if entry.mode == "100644" || entry.mode == "100755" || skippedPaths[p] {
 			paths = append(paths, p)
 		}
 	}
@@ -526,12 +559,15 @@ func recordSnapshotModelCoverage(pf *ProfileFile, snap *snapshot.Snapshot, m *ma
 			}
 			continue
 		}
-		switch coverage[p] {
-		case store.ModelCoverageFacts:
+		switch {
+		case coverage[p] == "skipped" || skippedPaths[p]:
+			c.Skipped++
+			continue
+		case coverage[p] == store.ModelCoverageFacts:
 			c.WithFacts++
-		case store.ModelCoverageEmpty:
+		case coverage[p] == store.ModelCoverageEmpty:
 			c.Empty++
-		case store.ModelCoverageEmptyWithCandidates:
+		case coverage[p] == store.ModelCoverageEmptyWithCandidates:
 			c.Empty++
 			c.EmptyWithCandidates++
 

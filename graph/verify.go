@@ -12,12 +12,12 @@ import (
 
 // VerifyFileResult is the result of verifying all stale evidence in a file.
 type VerifyFileResult struct {
-	File                string              `json:"file"`
-	VerifierID          string              `json:"verifier_id"`
-	VerifierVersion     string              `json:"verifier_version"`
+	File                string               `json:"file"`
+	VerifierID          string               `json:"verifier_id"`
+	VerifierVersion     string               `json:"verifier_version"`
 	Results             []EvidenceVerifyItem `json:"results"`
 	Summary             VerifySummary        `json:"summary"`
-	ObligationSatisfied bool                `json:"obligation_satisfied"`
+	ObligationSatisfied bool                 `json:"obligation_satisfied"`
 }
 
 // EvidenceVerifyItem is the result for a single evidence row.
@@ -102,7 +102,7 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 			result.Summary.Missing++
 		case "ambiguous":
 			result.Summary.Ambiguous++
-		case "unsupported":
+		case "unsupported", "unverified":
 			result.Summary.Unsupported++
 		default:
 			result.Summary.Changed++
@@ -167,6 +167,11 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 	item.ChangeType = vResult.ChangeType
 	item.Reason = vResult.Reason
 
+	if vResult.SuggestedAction == verify.KeepAsserted {
+		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", vResult.Status, vResult.Reason, 0, 0, revisionID)
+		item.ActionTaken = "kept_asserted"
+		return item
+	}
 	switch vResult.Status {
 	case "valid":
 		// Evidence confirmed — return to valid
@@ -180,6 +185,10 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 		}
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", "verified", vResult.Reason, lineStart, lineEnd, revisionID)
 		item.ActionTaken = "verified"
+
+	case "unverified":
+		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", "unverified", vResult.Reason, 0, 0, revisionID)
+		item.ActionTaken = "kept_asserted"
 
 	case "missing":
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", "missing", vResult.Reason, 0, 0, revisionID)
@@ -246,7 +255,7 @@ type LiveCheckItem struct {
 	EvidenceID    int64  `json:"evidence_id"`
 	FilePath      string `json:"file_path"`
 	AssertionKind string `json:"assertion_kind"`
-	Status        string `json:"status"`        // valid, missing, moved, ambiguous, unsupported
+	Status        string `json:"status"` // valid, missing, moved, ambiguous, unsupported, unverified
 	ChangeType    string `json:"change_type,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 }

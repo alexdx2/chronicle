@@ -301,16 +301,22 @@ func checkMessaging(g *graph.Graph, domainKey string, prof Profile) LayerCheck {
 }
 
 func checkIntegrations(g *graph.Graph, domainKey string) LayerCheck {
-	total := countEdgesFrom(g, domainKey, "CALLS_SERVICE")
-	if total == 0 {
-		return LayerCheck{Layer: "integrations", Status: CheckNA, Detail: "no http calls"}
+	total, unmatched, other := g.LocalHTTPCallCoverage(domainKey)
+	check := LayerCheck{Layer: "integrations", Status: CheckNA, Detail: "no local HTTP calls"}
+	if total > 0 {
+		pct := (unmatched*100 + total/2) / total
+		check.Status = CheckOK
+		check.Detail = fmt.Sprintf("%d%% unmatched (%d of %d HTTP calls)", pct, unmatched, total)
+		if unmatched*2 > total {
+			check.Status = CheckFailed
+		}
 	}
-	unmatched, _ := g.FindUnmatchedHTTPCalls(domainKey)
-	pct := (len(unmatched)*100 + total/2) / total
-	if len(unmatched)*2 > total {
-		return LayerCheck{Layer: "integrations", Status: CheckFailed, Detail: fmt.Sprintf("%d%% unmatched (%d of %d http calls)", pct, len(unmatched), total)}
+	if other == 1 {
+		check.Detail += "; 1 call to other systems, not checked here"
+	} else if other > 1 {
+		check.Detail += fmt.Sprintf("; %d calls to other systems, not checked here", other)
 	}
-	return LayerCheck{Layer: "integrations", Status: CheckOK, Detail: fmt.Sprintf("%d%% unmatched (%d of %d http calls)", pct, len(unmatched), total)}
+	return check
 }
 
 func checkCoverage(domainKey string, rep *FullReport) LayerCheck {

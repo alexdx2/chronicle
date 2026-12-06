@@ -22,6 +22,7 @@ import (
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
+	"github.com/alexdx2/chronicle-core/verify"
 )
 
 // Fact represents a single extracted observation from a source file.
@@ -52,7 +53,7 @@ type Fact struct {
 	Section      string `json:"section,omitempty"`   // manifest section for "dependency" facts: dependencies|optionalDependencies|peerDependencies|devDependencies (default "dependencies")
 	Version      string `json:"version,omitempty"`   // dependency version as written in the manifest
 	Ecosystem    string `json:"ecosystem,omitempty"` // npm | nuget | go | python | maven | gradle
-	Line         int    `json:"line,omitempty"`      // manifest line of a deps-pass fact (set only by WriteDepsExtractions)
+	Line         int    `json:"line,omitempty"`      // line cited by the model or the dependencies pass
 	Text         string `json:"text,omitempty"`      // manifest text on that line, the manifest_line assertion's anchor
 	// Flow-specific fields
 	FlowName string   `json:"flow_name,omitempty"` // use case name (e.g. "Tom attacks Jerry")
@@ -157,16 +158,17 @@ func (o ResolveOptions) derivedPassesOn() bool {
 
 // ResolveExtractionsResult is returned by ResolveExtractions.
 type ResolveExtractionsResult struct {
-	FilesProcessed      int               `json:"files_processed"`
-	ExtractionsResolved int               `json:"extractions_resolved"`
-	NodesCreated        int               `json:"nodes_created"`
-	EdgesCreated        int               `json:"edges_created"`
-	EvidenceCreated     int               `json:"evidence_created"`
-	Hygiene             GraphHygieneStats `json:"hygiene"`
-	QualityWarnings     []QualityWarning  `json:"quality_warnings,omitempty"`
-	Unresolved          []UnresolvedRef   `json:"unresolved,omitempty"`
-	Degraded            bool              `json:"degraded,omitempty"`
-	DegradedFiles       []string          `json:"degraded_files,omitempty"`
+	FilesProcessed       int               `json:"files_processed"`
+	ExtractionsResolved  int               `json:"extractions_resolved"`
+	NodesCreated         int               `json:"nodes_created"`
+	EdgesCreated         int               `json:"edges_created"`
+	EvidenceCreated      int               `json:"evidence_created"`
+	UnsupportedEndpoints int               `json:"unsupported_endpoints,omitempty"`
+	Hygiene              GraphHygieneStats `json:"hygiene"`
+	QualityWarnings      []QualityWarning  `json:"quality_warnings,omitempty"`
+	Unresolved           []UnresolvedRef   `json:"unresolved,omitempty"`
+	Degraded             bool              `json:"degraded,omitempty"`
+	DegradedFiles        []string          `json:"degraded_files,omitempty"`
 
 	// UnresolvedCount is how many name lookups a deterministic resolve
 	// refused (0 or >1 candidates → no edge). Zero in legacy mode.
@@ -346,33 +348,7 @@ func (g *Graph) FindUnmatchedHTTPCalls(domainKey string) ([]UnmatchedHTTPCall, [
 			host = parts[3]
 		}
 
-		// Find evidence to get original URL and method. The http_call handler
-		// (resolveOneFact) already writes the fact's method into the same
-		// evidence assertion JSON as "method" — that's the simplest honest
-		// source (no edge-metadata read-modify-write needed): read it back
-		// here instead of hardcoding "GET". Default to "GET" only when no
-		// evidence carried a method at all (e.g. an older/degraded fact).
-		evidence, _ := g.store.ListEvidenceByEdge(e.EdgeID)
-		targetURL := ""
-		method := ""
-		for _, ev := range evidence {
-			var assertion map[string]any
-			if json.Unmarshal([]byte(ev.Assertion), &assertion) == nil {
-				// "url" carries the full resolved URL; "substring" is only the
-				// path since assertions assert source-literal text.
-				if u, ok := assertion["url"].(string); ok && u != "" {
-					targetURL = u
-				} else if sub, ok := assertion["substring"].(string); ok {
-					targetURL = sub
-				}
-				if m, ok := assertion["method"].(string); ok && m != "" {
-					method = m
-				}
-			}
-		}
-		if method == "" {
-			method = "GET"
-		}
+		targetURL, method := g.httpCallAddress(e.EdgeID)
 		// calls_service noise: an unresolved service-locator string like
 		// "SupportOutbox" has no URL shape at all (no scheme, no slash, no
 		// dot) — it's not an HTTP call and doesn't belong in HTTP reconcile.
@@ -393,6 +369,81 @@ func (g *Graph) FindUnmatchedHTTPCalls(domainKey string) ([]UnmatchedHTTPCall, [
 		})
 	}
 	return result, allEndpoints
+}
+
+// httpCallAddress reads the stored URL and method of a CALLS_SERVICE edge.
+func (g *Graph) httpCallAddress(edgeID int64) (string, string) {
+	// Find evidence to get original URL and method. The http_call handler
+	// (resolveOneFact) already writes the fact's method into the same
+	// evidence assertion JSON as "method" — that's the simplest honest
+	// source (no edge-metadata read-modify-write needed): read it back
+	// here instead of hardcoding "GET". Default to "GET" only when no
+	// evidence carried a method at all (e.g. an older/degraded fact).
+	evidence, _ := g.store.ListEvidenceByEdge(edgeID)
+	targetURL := ""
+	method := ""
+	for _, ev := range evidence {
+		var assertion map[string]any
+		if json.Unmarshal([]byte(ev.Assertion), &assertion) == nil {
+			// "url" carries the full resolved URL; "substring" is only the
+			// path since assertions assert source-literal text.
+			if u, ok := assertion["url"].(string); ok && u != "" {
+				targetURL = u
+			} else if sub, ok := assertion["substring"].(string); ok {
+				targetURL = sub
+			}
+			if m, ok := assertion["method"].(string); ok && m != "" {
+				method = m
+			}
+		}
+	}
+	if method == "" {
+		method = "GET"
+	}
+	return targetURL, method
+}
+
+// LocalHTTPCallCoverage measures whether the graph linked calls to its own
+// services to an exposed endpoint. Calls to other systems are counted separately.
+func (g *Graph) LocalHTTPCallCoverage(domainKey string) (local, unmatched, other int) {
+	active := true
+	calls, _ := g.store.ListEdges(store.EdgeFilter{EdgeType: "CALLS_SERVICE", Active: &active})
+	exposes, _ := g.store.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT", Active: &active})
+	endpoints, _ := g.store.ListEdges(store.EdgeFilter{EdgeType: "CALLS_ENDPOINT", Active: &active})
+	exposed := map[string]bool{}
+	for _, e := range exposes {
+		if owner, _ := g.store.GetNodeByKey(e.FromNodeKey); owner != nil && owner.DomainKey == domainKey {
+			exposed[e.ToNodeKey] = true
+		}
+	}
+	matched := map[string]bool{}
+	for _, e := range endpoints {
+		if exposed[e.ToNodeKey] {
+			matched[e.FromNodeKey] = true
+		}
+	}
+	for _, e := range calls {
+		if from, _ := g.store.GetNodeByKey(e.FromNodeKey); from == nil || from.DomainKey != domainKey {
+			continue
+		}
+		address, _ := g.httpCallAddress(e.EdgeID)
+		if !looksURLShaped(address) {
+			continue
+		}
+		to, _ := g.store.GetNodeByKey(e.ToNodeKey)
+		if to == nil || to.NodeType != "service" || to.DomainKey != domainKey {
+			other++
+			continue
+		}
+		if extractPathFromURL(address) == "" {
+			continue
+		}
+		local++
+		if !matched[e.FromNodeKey] {
+			unmatched++
+		}
+	}
+	return local, unmatched, other
 }
 
 // finalizeObligationsBeforeResolve enforces the obligation gate before graph resolve.
@@ -729,6 +780,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 			result.NodesCreated += created.nodes
 			result.EdgesCreated += created.edges
 			result.EvidenceCreated += created.evidence
+			result.UnsupportedEndpoints += created.unsupportedEndpoints
 			result.addUnresolvedRequires(created.unresolvedRequires)
 			if unresolved != nil {
 				if fact.Kind == "parent" {
@@ -906,9 +958,10 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 }
 
 type createdCounts struct {
-	nodes    int
-	edges    int
-	evidence int
+	unsupportedEndpoints int
+	nodes                int
+	edges                int
+	evidence             int
 	// unresolvedRequires: names a traced flow's requires list gave that match
 	// no node of the domain. No node is minted for them; they are reported.
 	unresolvedRequires []UnresolvedRef
@@ -2328,11 +2381,6 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 
 	case "endpoint":
-		// Endpoint — contract node + evidence
-		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
-		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
-		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
-
 		route := fact.Target
 		if route == "" {
 			route = fact.To
@@ -2353,6 +2401,17 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		} else {
 			path = joinRoutePath(basePath, route)
 		}
+		modelOnly := !g.detOn() && extractorID == "chronicle-scan"
+		assertion, unsupported := g.endpointAssertion(filePath, path, fact.Method, fact.Line, modelOnly)
+		if unsupported {
+			counts.unsupportedEndpoints++
+		}
+
+		// Endpoint — contract node + evidence
+		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
+		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
+		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
+
 		toNodeKey, endpointName := normalizeEndpointKey(domainKey, fact.Method, path)
 		toID := g.ensureNodeID(domainKey, revisionID, toNodeKey, endpointName, "")
 		g.mergeBraceEndpointTwin(domainKey, fact.Method, path, toNodeKey, toID)
@@ -2370,15 +2429,16 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			counts.edges++
 		}
 
-		assertion, _ := json.Marshal(map[string]any{
-			"substring": path,
-		})
-		_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
+		input := validate.EvidenceInput{
 			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 			ExtractorID: extractorID, ExtractorVersion: "1.0",
 			Confidence: 0.90, RevisionID: revisionID,
 			AssertionKind: "text_contains", Assertion: string(assertion),
-		})
+		}
+		if modelOnly {
+			input.LineStart, input.LineEnd = fact.Line, fact.Line
+		}
+		_, _ = g.resolverEdgeEvidence(edgeKey, input)
 		counts.evidence++
 
 	case "declares_channel":
@@ -6736,7 +6796,7 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 }
 
 // maxConfigSourceRead caps how much of a source file hostFromConfigSymbol reads.
-const maxConfigSourceRead = 256 << 10
+const maxConfigSourceRead = verify.EndpointPathReadLimit
 
 // readSourceForConfig reads a repo-relative source file under the scan's repo
 // root (the config table's Root, else ProjectRoot()), at most 256 KB, once per

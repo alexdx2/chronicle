@@ -585,7 +585,7 @@ func TestBuildSnapshot_AllEmptyAnswersIsPartial(t *testing.T) {
 func incrementalAllEmpty(t *testing.T, withModelEvidence bool) *BuildResult {
 	t.Helper()
 	files := manyFiles(13)
-	files["src/f13.ts"] = "// GET /a\n"
+	files["src/f13.ts"] = "route('GET', '/a', a)\n"
 	repo, c1 := newCodeRepoT(t, files)
 	first := allAnswers(files, emptyAnswer)
 	if withModelEvidence {
@@ -611,6 +611,91 @@ func incrementalAllEmpty(t *testing.T, withModelEvidence bool) *BuildResult {
 		t.Fatalf("incremental=%v coverage=%+v, want %d sent", res.Incremental, res.ModelCoverage, want)
 	}
 	return res
+}
+
+func TestBuild_ProfileRecordsUnsupportedEndpoints(t *testing.T) {
+	files := sixFiles()
+	files["src/f1.ts"] = "import { ApplyRequestSchema } from './schema'\nroute('GET', '/orders', handler)\n"
+	root, head := newCodeRepoT(t, files)
+	model := allAnswers(files, emptyAnswer)
+	model.answers["src/f1.ts"] = ctrlAnswer("/orders", "/apply")
+	res, err := BuildSnapshot(t.Context(), buildIn(root, head, t.TempDir(), model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := ParseProfileFile(res.Files.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pf.UnsupportedEndpoints != 1 {
+		t.Errorf("unsupported endpoints = %d, want 1", pf.UnsupportedEndpoints)
+	}
+	if strings.Contains(string(res.Files.Profile), `"rejected_endpoints"`) {
+		t.Error("profile still claims endpoints were rejected")
+	}
+	exposed := map[string]string{}
+	snap := decodeT(t, res.Files)
+	for _, e := range snap.Edges {
+		if !e.Active || e.Type != "EXPOSES_ENDPOINT" {
+			continue
+		}
+		for _, ev := range e.Evidence {
+			if ev.Extractor == "chronicle-scan" {
+				exposed[e.To] = ev.Verification
+			}
+		}
+	}
+	if len(exposed) != 2 {
+		t.Errorf("model exposures = %v, want both GET /orders and GET /apply", exposed)
+	}
+	for _, want := range []struct{ path, verification string }{
+		{"/orders", "verified"}, {"/apply", "unverified"},
+	} {
+		key := "contract:endpoint:" + snap.Header.Domains[0] + ":get:" + want.path
+		if exposed[key] != want.verification {
+			t.Errorf("evidence for %s = %q, want %s", key, exposed[key], want.verification)
+		}
+	}
+}
+
+func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
+	files := sixFiles()
+	files["src/f1.ts"] = "const name = 'apply'\n"
+	files["src/f2.ts"] = "const name = 'reject'\n"
+	files["src/f3.ts"] = "app.use('/api', router)\n"
+	files["src/f6.ts"] = "const otherName = 'reject'\n"
+	root, head := newCodeRepoT(t, files)
+	model := allAnswers(files, emptyAnswer)
+	model.answers["src/f1.ts"] = ctrlAnswer("/apply")
+	model.answers["src/f2.ts"] = ctrlAnswer("/reject")
+	model.answers["src/f3.ts"] = ctrlAnswer("/api/login")
+	model.answers["src/f6.ts"] = ctrlAnswer("/reject")
+	var base *Base
+	build := func(sha string, wantCount, wantSent int) {
+		t.Helper()
+		in := buildIn(root, sha, t.TempDir(), model)
+		in.Base = base
+		res, err := BuildSnapshot(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Incremental != (base != nil) || res.ChangedFiles != wantSent {
+			t.Fatalf("incremental=%v, read %d files, want %d", res.Incremental, res.ChangedFiles, wantSent)
+		}
+		pf, err := ParseProfileFile(res.Files.Profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pf.UnsupportedEndpoints != wantCount {
+			t.Errorf("unsupported endpoints = %d, want %d", pf.UnsupportedEndpoints, wantCount)
+		}
+		base = &Base{CodeSha: sha, Files: res.Files}
+	}
+	build(head, 2, 6)
+	writeT(t, root, "src/f4.ts", "export const changed = 1\n")
+	build(commitAllT(t, root, "unrelated change"), 2, 1)
+	writeT(t, root, "src/f1.ts", "app.get('/apply', handler)\n")
+	build(commitAllT(t, root, "register existing endpoint"), 1, 1)
 }
 
 func TestBuild_IncrementalAllEmptyOverModelEvidenceIsNotPartial(t *testing.T) {

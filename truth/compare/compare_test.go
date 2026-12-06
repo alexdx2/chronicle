@@ -501,3 +501,35 @@ func TestOwnServiceScopeAndDirectoryMatch(t *testing.T) {
 		t.Errorf("root service absorbed: %s", g)
 	}
 }
+
+func TestCompare_WorkspaceDependencyRequiresManifestAndPublication(t *testing.T) {
+	const service = "service:service:d:@team/lib"
+	const packageKey = "code:package:d:npm:@team/lib"
+	rep := &truth.Report{Facts: []truth.Fact{
+		fact(truth.ClassDeps, "npm:@team/lib", "apps/api/package.json", map[string]string{"ecosystem": "npm", "name": "@team/lib"}),
+	}}
+	for _, tc := range []struct {
+		name, source string
+		published    bool
+		want         truth.Status
+	}{
+		{"workspace dependency", "manifest", true, truth.Confirmed},
+		{"workspace peer dependency", "manifest_peer", true, truth.Confirmed},
+		{"code edge", "code", true, truth.Missing},
+		{"same name without publication", "manifest", false, truth.Missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := mkSnapWith(t, []snapshot.Node{
+				{Kind: "node", ID: service, Type: "service", Domain: "d", Name: "@team/lib"},
+				{Kind: "node", ID: packageKey, Type: "package", Domain: "d", Name: "@team/lib"},
+			}, []snapshot.Edge{
+				{Kind: "edge", Type: "DEPENDS_ON", From: "service:service:d:orders-api", To: service, Active: true, DependencySource: tc.source},
+				{Kind: "edge", Type: "PUBLISHES", From: service, To: packageKey, Active: tc.published},
+			}, "apps/api/package.json")
+			v := Compare(rep, snap)
+			if got := statusOf(v, "npm:@team/lib"); got != tc.want {
+				t.Fatalf("dependency = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

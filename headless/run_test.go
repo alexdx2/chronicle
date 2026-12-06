@@ -653,7 +653,7 @@ func activeNodeByName(t *testing.T, e *runEnv, nodeType, contains string) (found
 func TestRun_RereadFileRetiresVanishedFacts(t *testing.T) {
 	e := newRunEnv(t)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a", "/b")}}
-	write(t, e.root, "src/ctrl.ts", "// GET /a GET /b\n")
+	write(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\nroute('GET', '/b', b)\n")
 	commitAll(t, e.root, "ctrl")
 	e.newHead(t)
 	if _, err := Run(context.Background(), e.input(b, "src/ctrl.ts")); err != nil {
@@ -662,7 +662,7 @@ func TestRun_RereadFileRetiresVanishedFacts(t *testing.T) {
 	if found, active := activeNodeByName(t, e, "endpoint", "/b"); !found || !active {
 		t.Fatalf("setup: endpoint /b found=%v active=%v", found, active)
 	}
-	write(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	write(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\n")
 	commitAll(t, e.root, "drop b")
 	e.newHead(t)
 	b.set("src/ctrl.ts", endpointsAnswer("/a"))
@@ -982,7 +982,7 @@ func TestRun_HeaderCutIsRecorded(t *testing.T) {
 func TestRun_EvidenceCarriesModel(t *testing.T) {
 	e := newRunEnv(t)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a")}}
-	write(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	write(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\n")
 	commitAll(t, e.root, "ctrl")
 	e.newHead(t)
 	if _, err := Run(context.Background(), e.input(b, "src/ctrl.ts")); err != nil {
@@ -1031,7 +1031,7 @@ func TestRun_EvidenceCarriesModel(t *testing.T) {
 func TestRun_ContextChangeReplacesFactsAtSameHead(t *testing.T) {
 	e := newRunEnv(t)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": endpointsAnswer("/a", "/b")}}
-	write(t, e.root, "src/ctrl.ts", "// GET /a GET /b\n")
+	write(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\nroute('GET', '/b', b)\n")
 	commitAll(t, e.root, "ctrl")
 	e.newHead(t)
 	in := e.input(b, "src/ctrl.ts")

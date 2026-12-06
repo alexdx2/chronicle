@@ -589,7 +589,7 @@ func activeEndpoints(t *testing.T, e *scanEnv) (nodes, edges []string) {
 
 func TestFullScan_RemovedEndpointIsRetired(t *testing.T) {
 	files := fiveFiles()
-	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	files["src/ctrl.ts"] = "route('GET', '/a', a)\nroute('GET', '/b', b)\n"
 	e := newScanRepoT(t, files, true)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
 	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
@@ -599,7 +599,7 @@ func TestFullScan_RemovedEndpointIsRetired(t *testing.T) {
 	if len(nodes) != 2 || len(edges) != 2 {
 		t.Fatalf("setup: nodes %v edges %v", nodes, edges)
 	}
-	writeT(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	writeT(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\n")
 	commitAllT(t, e.root, "drop b")
 	b.answers["src/ctrl.ts"] = ctrlAnswer("/a")
 	rep, err := FullScan(context.Background(), e.g, fullOpts(e, b))
@@ -617,7 +617,7 @@ func TestFullScan_RemovedEndpointIsRetired(t *testing.T) {
 
 func TestFullScan_DeletedFileRetiresItsFacts(t *testing.T) {
 	files := fiveFiles()
-	files["src/ctrl.ts"] = "// GET /a\n"
+	files["src/ctrl.ts"] = "route('GET', '/a', a)\n"
 	e := newScanRepoT(t, files, true)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a")}}
 	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
@@ -661,7 +661,7 @@ func TestFullScan_DeletedFileRetiresItsFacts(t *testing.T) {
 
 func TestFullScan_ResumeSameHeadRetiresNothing(t *testing.T) {
 	files := fiveFiles()
-	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	files["src/ctrl.ts"] = "route('GET', '/a', a)\nroute('GET', '/b', b)\n"
 	e := newScanRepoT(t, files, true)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
 	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
@@ -707,7 +707,7 @@ func graphSets(t *testing.T, e *scanEnv) (nodes, edges []string) {
 func TestFullScan_InterruptCommitResumeMatchesUninterrupted(t *testing.T) {
 	tree := func() map[string]string {
 		f := fiveFiles()
-		f["src/ctrl.ts"] = "// GET /a GET /b\n"
+		f["src/ctrl.ts"] = "route('GET', '/a', a)\nroute('GET', '/b', b)\n"
 		f["src/w1.ts"] = "// consumes \"jobs\"\n"
 		f["src/w2.ts"] = "// consumes \"jobs\"\n"
 		return f
@@ -839,7 +839,7 @@ func TestFullScan_ConfigValueChangeMovesDerivedCall(t *testing.T) {
 
 func TestFullScan_InterruptedRereadRetiresOnResume(t *testing.T) {
 	files := fiveFiles()
-	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	files["src/ctrl.ts"] = "route('GET', '/a', a)\nroute('GET', '/b', b)\n"
 	e := newScanRepoT(t, files, true)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
 	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
@@ -848,7 +848,7 @@ func TestFullScan_InterruptedRereadRetiresOnResume(t *testing.T) {
 	if nodes, edges := activeEndpoints(t, e); len(nodes) != 2 || len(edges) != 2 {
 		t.Fatalf("setup: nodes %v edges %v", nodes, edges)
 	}
-	writeT(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	writeT(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\n")
 	for i := 1; i <= 5; i++ {
 		writeT(t, e.root, fmt.Sprintf("src/f%d.ts", i), fmt.Sprintf("export const f%d = %d00;\n", i, i))
 	}
@@ -872,13 +872,13 @@ func TestFullScan_InterruptedRereadRetiresOnResume(t *testing.T) {
 
 func TestFullScan_InterruptedRereadWithNothingLeftRetiresOnResume(t *testing.T) {
 	files := fiveFiles()
-	files["src/ctrl.ts"] = "// GET /a GET /b\n"
+	files["src/ctrl.ts"] = "route('GET', '/a', a)\nroute('GET', '/b', b)\n"
 	e := newScanRepoT(t, files, true)
 	b := &answerBackend{answers: map[string]string{"src/ctrl.ts": ctrlAnswer("/a", "/b")}}
 	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
 		t.Fatal(err)
 	}
-	writeT(t, e.root, "src/ctrl.ts", "// GET /a\n")
+	writeT(t, e.root, "src/ctrl.ts", "route('GET', '/a', a)\n")
 	commitAllT(t, e.root, "drop b")
 	b.answers["src/ctrl.ts"] = ctrlAnswer("/a")
 	ctx, cancel := context.WithCancel(context.Background())

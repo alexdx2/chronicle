@@ -483,7 +483,7 @@ func (g *Graph) addEdgeEvidence(edgeKey string, input validate.EvidenceInput) (i
 
 // creationVerifyResult holds the result of verifying an assertion at evidence creation time.
 type creationVerifyResult struct {
-	status     string // "verified", "unverified", "rejected"
+	status     string // "verified", "unverified", "unsupported", "rejected"
 	reason     string
 	confidence float64
 	locator    *verify.Locator
@@ -504,6 +504,9 @@ func verifyAssertionAtCreation(filePath, assertionKind, assertion string) creati
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		// File not readable — can't verify, but don't reject
+		if verify.IsEndpointPathAssertion(assertionKind, json.RawMessage(assertion)) {
+			return creationVerifyResult{status: "unsupported", reason: "file not readable: " + err.Error()}
+		}
 		return creationVerifyResult{status: "unverified", reason: "file not readable: " + err.Error()}
 	}
 
@@ -511,6 +514,9 @@ func verifyAssertionAtCreation(filePath, assertionKind, assertion string) creati
 	result, err := reg.Verify(assertionKind, content, json.RawMessage(assertion), nil)
 	if err != nil {
 		return creationVerifyResult{status: "unverified", reason: "verifier error: " + err.Error()}
+	}
+	if result.SuggestedAction == verify.KeepAsserted {
+		return creationVerifyResult{status: result.Status, reason: result.Reason}
 	}
 
 	switch result.Status {
@@ -528,6 +534,8 @@ func verifyAssertionAtCreation(filePath, assertionKind, assertion string) creati
 			reason:     "assertion not found in file: " + result.Reason,
 			confidence: 0.1,
 		}
+	case "unverified":
+		return creationVerifyResult{status: "unverified", reason: result.Reason}
 	case "ambiguous":
 		return creationVerifyResult{
 			status: "unverified",

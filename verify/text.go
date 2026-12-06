@@ -16,6 +16,21 @@ func (v *TextVerifier) Kind() string { return "text_contains" }
 type TextAssertion struct {
 	Substring string `json:"substring"`
 	Context   string `json:"context,omitempty"` // e.g. "import", "class", "function"
+	Line      int    `json:"line,omitempty"`
+	File      string `json:"file,omitempty"`   // comment syntax for endpoint paths
+	Method    string `json:"method,omitempty"` // preferred method when relocating endpoint evidence
+}
+
+// EndpointPathContext grades model endpoint paths using route literals.
+const EndpointPathContext = "endpoint_path"
+
+// IsEndpointPathAssertion recognizes the context stored on model endpoint evidence.
+func IsEndpointPathAssertion(kind string, assertion json.RawMessage) bool {
+	if kind != "text_contains" {
+		return false
+	}
+	var a TextAssertion
+	return json.Unmarshal(assertion, &a) == nil && a.Context == EndpointPathContext
 }
 
 func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, oldLocator *Locator) (*Result, error) {
@@ -27,6 +42,30 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 		return nil, fmt.Errorf("text_contains assertion missing 'substring' field")
 	}
 
+	if a.Context == EndpointPathContext {
+		line := a.Line
+		if oldLocator != nil {
+			line = oldLocator.LineStart
+		}
+		result := checkEndpointPath(fileContent, a.File, a.Substring, a.Method, line)
+		if result.Status != "unsupported" {
+			return result, nil
+		}
+		// Conventions, regex routes and unread source can only be checked
+		// by the legacy verifier. Keep the claim asserted if it finds no match.
+		a.Context = ""
+		legacy := verifyTextAssertion(fileContent, a)
+		if legacy.Status == "valid" {
+			return legacy, nil
+		}
+		result.SuggestedAction = KeepAsserted
+		return result, nil
+	}
+
+	return verifyTextAssertion(fileContent, a), nil
+}
+
+func verifyTextAssertion(fileContent []byte, a TextAssertion) *Result {
 	content := string(fileContent)
 	lines := strings.Split(content, "\n")
 
@@ -53,17 +92,17 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 		// C# [Route("api/[controller]")] + [HttpGet("history")], SignalR hub
 		// method names without the leading slash).
 		if r := verifyCaseInsensitive(lines, a); r != nil {
-			return r, nil
+			return r
 		}
 		if r := verifyRouteSegments(content, lines, a.Substring); r != nil {
-			return r, nil
+			return r
 		}
 		return &Result{
 			Status:          "missing",
 			Confidence:      0.60,
 			Reason:          fmt.Sprintf("substring %q not found", a.Substring),
 			SuggestedAction: "mark_stale",
-		}, nil
+		}
 	case 1:
 		loc := &Locator{LineStart: matches[0] + 1, LineEnd: matches[0] + 1}
 		return &Result{
@@ -71,7 +110,7 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 			NewLocator:      loc,
 			Confidence:      0.60, // capped
 			SuggestedAction: "revalidate",
-		}, nil
+		}
 	default:
 		// Multiple matches — ambiguous
 		loc := &Locator{LineStart: matches[0] + 1, LineEnd: matches[0] + 1}
@@ -81,7 +120,7 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 			Confidence:      0.40,
 			Reason:          fmt.Sprintf("found %d occurrences of %q", len(matches), a.Substring),
 			SuggestedAction: "needs_claude",
-		}, nil
+		}
 	}
 }
 

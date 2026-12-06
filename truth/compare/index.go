@@ -20,7 +20,7 @@ type chNode struct {
 
 type pkgNode struct {
 	key, name, eco string
-	incoming       bool // has an incoming DEPENDS_ON edge
+	incoming       bool // has an incoming dependency, directly or through its publisher
 	own            bool // target of a PUBLISHES edge
 }
 
@@ -81,6 +81,7 @@ func buildIndex(snap *snapshot.Snapshot) *index {
 	pub, con := map[string]bool{}, map[string]bool{}
 	dependsIn, publishesIn, publishesOut := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	callTargets := map[string]bool{}
+	manifestDependsIn := map[string]bool{}
 	for _, e := range snap.Edges {
 		if !e.Active {
 			continue
@@ -92,11 +93,24 @@ func buildIndex(snap *snapshot.Snapshot) *index {
 			con[e.From], con[e.To] = true, true
 		case "DEPENDS_ON":
 			dependsIn[e.To] = true
+			if e.DependencySource == "manifest" || e.DependencySource == "manifest_peer" {
+				manifestDependsIn[e.To] = true
+			}
 		case "PUBLISHES":
 			publishesIn[e.To] = true
 			publishesOut[e.From] = true
 		case "CALLS_SERVICE", "CALLS_ENDPOINT":
 			callTargets[e.To] = true
+		}
+	}
+	// Workspace dependencies land on the publisher service. Its PUBLISHES
+	// edge identifies the package even when the names differ.
+	for _, e := range snap.Edges {
+		if !e.Active || e.Type != "PUBLISHES" || !manifestDependsIn[e.From] {
+			continue
+		}
+		if publisher, ok := nodes[e.From]; ok && publisher.Type == "service" {
+			dependsIn[e.To] = true
 		}
 	}
 	ids := make([]string, 0, len(nodes))

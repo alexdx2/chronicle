@@ -5,9 +5,12 @@ package verify
 
 import "encoding/json"
 
+// KeepAsserted preserves valid evidence when a verifier cannot assess it.
+const KeepAsserted = "keep_asserted"
+
 // Result is the outcome of verifying a single evidence assertion against a file.
 type Result struct {
-	// Status: "valid", "missing", "ambiguous", "unsupported"
+	// Status: "valid", "missing", "ambiguous", "unsupported", "unverified"
 	Status string `json:"status"`
 
 	// ChangeType: "", "moved", "value_changed", "scope_changed", "target_changed"
@@ -22,7 +25,7 @@ type Result struct {
 	// Confidence in this verification result [0,1].
 	Confidence float64 `json:"confidence"`
 
-	// SuggestedAction: "revalidate", "mark_stale", "needs_claude", "deactivate"
+	// SuggestedAction: "revalidate", "mark_stale", "needs_claude", "deactivate", "keep_asserted"
 	SuggestedAction string `json:"suggested_action"`
 }
 

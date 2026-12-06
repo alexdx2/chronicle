@@ -115,8 +115,9 @@ type FullReport struct {
 	Checks          []LayerCheck   `json:"checks,omitempty"`
 	// ModelCoverage says how much the model found; QualityWarnings are the
 	// limitations that are about answer quality (they are also in Limitations).
-	ModelCoverage   ModelCoverage `json:"model_coverage"`
-	QualityWarnings []string      `json:"quality_warnings"`
+	ModelCoverage        ModelCoverage `json:"model_coverage"`
+	QualityWarnings      []string      `json:"quality_warnings"`
+	UnsupportedEndpoints int           `json:"unsupported_endpoints,omitempty"` // model endpoint claims graded unsupported in this run
 	// Complete: every planned file was processed without failure, the
 	// structural pass finished everywhere and the context was not cancelled.
 	// How much the model found does not enter into it, with one exception: a
@@ -132,7 +133,7 @@ type FullReport struct {
 // domain without any fact stated by the model makes the run incomplete.
 const allEmptyIncomplete = 10
 
-// ModelCoverage counts the files sent to the model by what came back. Empty
+// ModelCoverage counts model outcomes and deliberately skipped files. Empty
 // counts the answers that held no fact (whatever the deterministic merge then
 // added); EmptyWithCandidates those among them where the parser found facts.
 type ModelCoverage struct {
@@ -141,6 +142,7 @@ type ModelCoverage struct {
 	Empty               int `json:"empty"`
 	EmptyWithCandidates int `json:"empty_with_candidates"`
 	Failed              int `json:"failed"`
+	Skipped             int `json:"skipped"` // deliberately not sent
 }
 
 // domainReading is what the model returned for the files of one domain in this run.
@@ -250,6 +252,7 @@ func (r *fullRun) finish(ctx context.Context, runErr error) error {
 		return nil
 	}
 	rep := r.rep
+	r.coverage.Skipped = len(rep.Skipped)
 	rep.ModelCoverage = r.coverage
 	refused := map[string]int{}
 	var ferr error
@@ -877,6 +880,9 @@ func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []st
 	}
 	if res != nil {
 		dr.Retired += int(res.Retired.Edges + res.Retired.Nodes)
+		if res.Resolve != nil {
+			r.rep.UnsupportedEndpoints += res.Resolve.UnsupportedEndpoints
+		}
 	}
 	if runErr != nil {
 		return fmt.Errorf("scan: extract domain %s: %w", d.Key, runErr)

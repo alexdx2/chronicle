@@ -107,7 +107,8 @@ type ProfileFile struct {
 	FailedFiles          []FailedFile           `json:"failed_files,omitempty"`
 	CoverageScope        string                 `json:"coverage_scope,omitempty"`
 	ModelCoverageUnknown int                    `json:"model_coverage_unknown,omitempty"`
-	FixedPacks           bool                   `json:"fixed_packs,omitempty"` // pack IDs are an explicit selection
+	UnsupportedEndpoints int                    `json:"unsupported_endpoints,omitempty"` // active exposed endpoints with unsupported model path evidence in the snapshot
+	FixedPacks           bool                   `json:"fixed_packs,omitempty"`           // pack IDs are an explicit selection
 	PackMatchers         []headless.PackMatcher `json:"pack_matchers,omitempty"`
 	ModelCoverage        *ModelCoverage         `json:"model_coverage,omitempty"`
 	FactQuality          *viewmodel.FactQuality `json:"fact_quality,omitempty"`

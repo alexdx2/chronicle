@@ -225,9 +225,9 @@ func TestBuildCoverageDenominatorFollowsCurrentTreeScopeAndBlob(t *testing.T) {
 	}
 }
 
-// A changed file that the build did not read (too large) keeps no outcome of
-// its previous blob: it is unknown, not counted as facts.
-func TestBuildCoverageUnreadChangedFileIsUnknown(t *testing.T) {
+// A changed file that the worker deliberately skipped keeps no outcome of
+// its previous blob and does not leave snapshot coverage incomplete.
+func TestBuildCoverageUnreadChangedFileIsSkipped(t *testing.T) {
 	files := sixFiles()
 	root, head := newCodeRepoT(t, files)
 	first, err := BuildSnapshot(t.Context(), buildIn(root, head, t.TempDir(), &factsBackend{}))
@@ -246,8 +246,38 @@ func TestBuildCoverageUnreadChangedFileIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pf.ModelCoverage == nil || pf.ModelCoverage.Sent != len(files)-1 || pf.ModelCoverage.WithFacts != len(files)-1 || pf.ModelCoverageUnknown != 1 {
+	if pf.ModelCoverage == nil || pf.ModelCoverage.Sent != len(files)-1 || pf.ModelCoverage.WithFacts != len(files)-1 || pf.ModelCoverageUnknown != 0 || pf.ModelCoverage.Skipped != 1 {
 		t.Fatalf("unread changed file: %+v unknown=%d", pf.ModelCoverage, pf.ModelCoverageUnknown)
+	}
+}
+
+// A current tracked blob with no model observation remains unknown.
+func TestSnapshotCoverageDistinguishesSkippedFromUnattempted(t *testing.T) {
+	root, _ := newCodeRepoT(t, map[string]string{
+		"src/read.ts":    "const read = true",
+		"src/skip.ts":    "const skip = true",
+		"src/unknown.ts": "const unknown = true",
+	})
+	files, err := trackedIndex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &snapshot.Snapshot{Coverage: []snapshot.Coverage{
+		{Path: "src/read.ts", Extractors: []snapshot.ExtractorRun{
+			{ID: snapshot.ModelExtractorID, Blob: files["src/read.ts"].blob, Status: "model_facts"},
+		}},
+		{Path: "src/skip.ts", Extractors: []snapshot.ExtractorRun{
+			{ID: snapshot.ModelExtractorID, Blob: files["src/skip.ts"].blob, Status: "skipped"},
+		}},
+	}}
+	m := &manifest.Manifest{Domains: []manifest.DomainEntry{
+		{Key: "d", Name: "d", Scan: manifest.ScanConfig{Include: []string{"src/**"}}},
+	}}
+	var pf ProfileFile
+	recordSnapshotModelCoverage(&pf, snap, m, root, nil, nil)
+	if want := (ModelCoverage{Sent: 1, WithFacts: 1, Skipped: 1}); pf.ModelCoverage == nil ||
+		*pf.ModelCoverage != want || pf.ModelCoverageUnknown != 1 {
+		t.Fatalf("coverage: %+v, unknown: %d", pf.ModelCoverage, pf.ModelCoverageUnknown)
 	}
 }
 

@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -356,5 +357,166 @@ func TestResolve_RejectedCallDoesNotRetireExistingServiceNode(t *testing.T) {
 	e.resolve(t, r)
 	if s := nodeStatusByName(t, e, "tom-api"); s != "active" {
 		t.Errorf("existing service node is %s", s)
+	}
+}
+
+func TestResolve_ModelEndpointPathGradesAndRepointsEvidence(t *testing.T) {
+	e := newBlobEnv(t)
+	file := "src/routes.ts"
+	blob := e.checkout(t, file, "import { ApplyRequestSchema, OrderSchema } from './schema'\n"+
+		"route('GET', '/orders/:id', order)\n"+
+		"route('GET', '/', index)\n"+
+		"const item = '/listings' // route('GET', '/list')\n")
+	r := e.rev(t)
+	e.read(t, r, file, blob, `[
+		{"kind":"endpoint","target":"/orders/{id}","method":"GET","line":1},
+		{"kind":"endpoint","target":"/","method":"GET","line":1},
+		{"kind":"endpoint","target":"/apply","method":"POST","line":1},
+		{"kind":"endpoint","target":"/list","method":"GET","line":4}
+	]`)
+	result, err := e.g.ResolveExtractions("testapp", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.UnsupportedEndpoints != 2 {
+		t.Errorf("unsupported endpoints = %d, want 2", result.UnsupportedEndpoints)
+	}
+
+	for _, tc := range []struct {
+		key, verification string
+		line              int
+	}{
+		{"get:/orders/:id", "verified", 2},
+		{"get:/", "verified", 3},
+		{"post:/apply", "unverified", 1},
+		{"get:/list", "unverified", 4},
+	} {
+		key := "contract:endpoint:testapp:" + tc.key
+		node, err := e.s.GetNodeByKey(key)
+		if err != nil || node.Status != "active" {
+			t.Fatalf("expected active endpoint %s: %+v, %v", key, node, err)
+		}
+		edge, err := e.s.GetEdgeByKey("code:provider:testapp:src/routes->" + key + ":EXPOSES_ENDPOINT")
+		if err != nil || !edge.Active {
+			t.Fatalf("expected active exposure for %s: %v", key, err)
+		}
+		rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+		if err != nil || len(rows) != 1 || rows[0].EvidenceStatus != "valid" ||
+			rows[0].VerificationStatus != tc.verification || rows[0].LineStart != tc.line {
+			t.Fatalf("endpoint %s evidence, want %s at line %d: %+v, %v", key, tc.verification, tc.line, rows, err)
+		}
+		if tc.verification == "unverified" && rows[0].VerificationReason == "" {
+			t.Errorf("endpoint %s has no stored reason for its proof grade", key)
+		}
+	}
+}
+
+func TestResolve_ModelEndpointReverificationKeepsAssertion(t *testing.T) {
+	e := newBlobEnv(t)
+	file := "src/routes.ts"
+	blob := e.checkout(t, file, "app.get('/api/orders', handler)\n")
+	r := e.rev(t)
+	e.read(t, r, file, blob, `[{"kind":"endpoint","target":"/api/orders","method":"GET","line":1}]`)
+	e.resolve(t, r)
+	const key = "code:provider:testapp:src/routes->contract:endpoint:testapp:get:/api/orders:EXPOSES_ENDPOINT"
+	edge, err := e.s.GetEdgeByKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		source, want string
+		line         int
+	}{
+		{"app.get('/api/orders', handler)\n", "verified", 1},
+		{"fetch('/api/orders')\n", "unverified", 1},
+		{"app.use('/api', router)\n", "unsupported", 1},
+		{"app.get('/unrelated', handler)\napp.get('/api/orders', handler)\n", "verified", 2},
+	} {
+		if i > 0 {
+			e.checkout(t, file, tc.source)
+			if _, _, _, err := e.s.MarkEvidenceStaleByFiles([]string{file}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.g.VerifyFileEvidence(file, e.rev(t), "testapp"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		current, err := e.s.GetEdgeByKey(key)
+		if err != nil || !current.Active {
+			t.Fatalf("case %d: exposure is no longer active: %+v, %v", i, current, err)
+		}
+		rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+		if err != nil || len(rows) != 1 || rows[0].EvidenceStatus != "valid" ||
+			rows[0].VerificationStatus != tc.want || rows[0].LineStart != tc.line {
+			t.Fatalf("case %d: want %s evidence at line %d, got %+v, %v", i, tc.want, tc.line, rows, err)
+		}
+	}
+}
+
+func TestResolve_ModelEndpointRepointsToClaimedMethod(t *testing.T) {
+	e := newBlobEnv(t)
+	file := "src/routes.ts"
+	blob := e.checkout(t, file, "import handler from './handler'\n"+
+		"router.get('/:id', handler)\n"+
+		"router.put('/:id', handler)\n"+
+		"router.delete('/:id', handler)\n")
+	r := e.rev(t)
+	e.read(t, r, file, blob, `[{"kind":"endpoint","target":"/users/:id","method":"PUT","line":1}]`)
+	e.resolve(t, r)
+	const key = "code:provider:testapp:src/routes->contract:endpoint:testapp:put:/users/:id:EXPOSES_ENDPOINT"
+	edge, err := e.s.GetEdgeByKey(key)
+	if err != nil || !edge.Active {
+		t.Fatalf("PUT endpoint exposure: %+v, %v", edge, err)
+	}
+	rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+	if err != nil || len(rows) != 1 || rows[0].VerificationStatus != "verified" || rows[0].LineStart != 3 {
+		t.Fatalf("want verified PUT evidence at line 3, got %+v, %v", rows, err)
+	}
+}
+
+func TestResolve_ModelEndpointFallbackKeepsClaims(t *testing.T) {
+	e := newBlobEnv(t)
+	r := e.rev(t)
+	padding := strings.Repeat("// padding\n", 25000)
+	files := []struct {
+		file, source, facts, key, want string
+	}{
+		{
+			"server/api/orders.get.ts", "export default defineEventHandler(h)\n",
+			`[{"kind":"endpoint","target":"/api/orders","method":"GET","line":1}]`,
+			"get:/api/orders", "unsupported",
+		},
+		{
+			"src/large.ts", padding + "app.get('/late', h)\n",
+			`[{"kind":"endpoint","target":"/late","method":"GET","line":25001}]`,
+			"get:/late", "verified",
+		},
+	}
+	for _, tc := range files {
+		e.read(t, r, tc.file, e.checkout(t, tc.file, tc.source), tc.facts)
+	}
+	res, err := e.g.ResolveExtractions("testapp", r)
+	if err != nil || res.UnsupportedEndpoints != 0 {
+		t.Fatalf("fallback claimed unsupported endpoints: %+v, %v", res, err)
+	}
+	edges, err := e.s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	if err != nil || len(edges) != len(files) {
+		t.Fatalf("fallback exposures: %+v, %v", edges, err)
+	}
+	for _, tc := range files {
+		found := false
+		for _, edge := range edges {
+			if edge.ToNodeKey != "contract:endpoint:testapp:"+tc.key || !edge.Active {
+				continue
+			}
+			rows, err := e.s.ListEvidenceByEdge(edge.EdgeID)
+			if err != nil || len(rows) != 1 || rows[0].EvidenceStatus != "valid" || rows[0].VerificationStatus != tc.want {
+				t.Fatalf("fallback evidence for %s: %+v, %v", tc.key, rows, err)
+			}
+			found = true
+		}
+		if !found {
+			t.Errorf("missing active fallback exposure for %s", tc.key)
+		}
 	}
 }
