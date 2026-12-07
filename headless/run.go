@@ -83,7 +83,7 @@ type RunInput struct {
 }
 
 // testFileNote is appended to the system guide of a file in the scan's test globs.
-const testFileNote = "\n\nThis file is a test: report only contracts and calls (endpoint, http_call, calls_endpoint, topic publish/consume); do not declare services or models from it."
+const testFileNote = "\n\nThis file is a test: report only contracts (endpoint, topic publish/consume); a request it mocks, stubs or asserts on is not a call, so emit no http_call or calls_endpoint; do not declare services or models from it."
 
 const (
 	defaultMaxFileBytes = int64(262144)

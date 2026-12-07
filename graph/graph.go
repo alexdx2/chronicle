@@ -107,6 +107,10 @@ type Graph struct {
 	// srcCache holds the source files hostFromConfigSymbol read during one
 	// ResolveExtractions, by repo-relative path.
 	srcCache map[string]string
+	// callClaims are the source lines already cited as the call site of a
+	// call fact in this resolve, per file, so two calls of one file never
+	// share one line when the file has several that fit.
+	callClaims map[string]map[int]bool
 
 	// domainOwnPackages maps flattenName(package) → the canonical
 	// service:service node key for every package THIS domain publishes:

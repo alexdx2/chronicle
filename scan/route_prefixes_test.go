@@ -461,3 +461,166 @@ func TestRoutePrefixFromConstant(t *testing.T) {
 	})
 	checkRoutes(t, tbl, []routeCase{{"src/users.ts", "/u", "/api/v2/u"}})
 }
+
+func TestGatewayEnvoy(t *testing.T) {
+	tbl := routeFixture(t, map[string]string{
+		"envoy/envoy.yaml": `static_resources:
+  listeners:
+    - name: main
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                route_config:
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/api/orders" }
+                          route: { cluster: orders_svc }
+                        - match:
+                            path: "/health"
+                          route:
+                            cluster: billing_svc
+                        - match: { safe_regex: { regex: "/x/.*" } }
+                          route: { cluster: orders_svc }
+                        - match: { prefix: "/" }
+                          route: { cluster: web }
+  clusters:
+    - name: orders_svc
+      load_assignment:
+        cluster_name: orders_svc
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: orders, port_value: 8080 }
+    - name: billing_svc
+      load_assignment:
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: billing
+                      port_value: 9000
+`,
+	})
+	got := map[string]graph.GatewayRoute{}
+	for _, r := range tbl.Routes {
+		got[r.Paths[0].Pattern] = r
+	}
+	if len(got) != 2 {
+		t.Fatalf("routes = %+v", tbl.Routes)
+	}
+	if r := got["/api/orders"]; r.URI != "http://orders:8080" || r.URIText != "orders_svc" || r.URILine != 14 || r.Paths[0].Line != 13 {
+		t.Errorf("orders route = %+v", r)
+	}
+	if r := got["/health"]; r.URI != "http://billing:9000" || r.URILine != 18 || r.Paths[0].Line != 16 {
+		t.Errorf("billing route = %+v", r)
+	}
+}
+
+func TestGatewayTraefikLabels(t *testing.T) {
+	tbl := routeFixture(t, map[string]string{
+		"deploy/docker-compose.yml": `services:
+  orders:
+    image: orders
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.orders.rule=Host(` + "`shop.test`" + `) && PathPrefix(` + "`/api/orders`" + `)"
+      - "traefik.http.services.orders.loadbalancer.server.port=8080"
+  billing:
+    image: billing
+    labels:
+      traefik.http.routers.bill.rule: "PathPrefix(` + "`/api/bill`, `/bill`" + `)"
+  db:
+    image: postgres
+`,
+	})
+	got := map[string]graph.GatewayRoute{}
+	for _, r := range tbl.Routes {
+		for _, p := range r.Paths {
+			got[p.Pattern] = r
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("routes = %+v", tbl.Routes)
+	}
+	if r := got["/api/orders"]; r.URI != "http://orders:8080" || r.URILine != 7 || r.URIText != "traefik.http.services.orders.loadbalancer.server.port" || r.Paths[0].Line != 6 {
+		t.Errorf("orders = %+v", r)
+	}
+	if r := got["/bill"]; r.URI != "http://billing" || r.Paths[0].Line != 11 {
+		t.Errorf("billing = %+v", r)
+	}
+}
+
+func TestGatewayTraefikFileProvider(t *testing.T) {
+	tbl := routeFixture(t, map[string]string{
+		"traefik/dynamic.yml": `http:
+  routers:
+    orders:
+      rule: "PathPrefix(` + "`/api/orders`" + `)"
+      service: orders-svc
+    web:
+      rule: "Host(` + "`a.test`" + `)"
+      service: orders-svc
+  services:
+    orders-svc:
+      loadBalancer:
+        servers:
+          - url: "http://orders:8080"
+`,
+	})
+	if len(tbl.Routes) != 1 {
+		t.Fatalf("routes = %+v", tbl.Routes)
+	}
+	r := tbl.Routes[0]
+	if r.URI != "http://orders:8080" || r.URILine != 13 || r.Paths[0].Pattern != "/api/orders" || r.Paths[0].Line != 4 {
+		t.Errorf("route = %+v", r)
+	}
+}
+
+func TestGatewayNginxUpstreamInAnotherFileAndDirectResponses(t *testing.T) {
+	tbl := routeFixture(t, map[string]string{
+		"nginx/conf.d/upstreams.conf": "upstream users_upstream {\n  server users:3000;\n}\n",
+		"nginx/conf.d/gateway.conf": `server {
+  location = /healthz {
+    return 200 "ok";
+  }
+  location /api/users/ {
+    proxy_pass http://users_upstream;
+  }
+}
+`,
+	})
+	got := map[string]graph.GatewayRoute{}
+	for _, r := range tbl.Routes {
+		got[r.Paths[0].Pattern] = r
+	}
+	if r := got["/api/users/"]; r.URI != "http://users:3000" || r.URILine != 6 || r.URIText != "http://users_upstream" || r.File != "nginx/conf.d/gateway.conf" {
+		t.Errorf("users route = %+v", r)
+	}
+	if r := got["/healthz"]; r.URI != "" || r.Paths[0].Line != 2 {
+		t.Errorf("healthz route = %+v", r)
+	}
+}
+
+func TestGatewayEnvoyDirectResponse(t *testing.T) {
+	tbl := routeFixture(t, map[string]string{
+		"envoy.yaml": `static_resources:
+  listeners:
+    - filter_chains:
+        - filters:
+            - typed_config:
+                route_config:
+                  virtual_hosts:
+                    - routes:
+                        - match: { path: "/healthz" }
+                          direct_response: { status: 200 }
+`,
+	})
+	if len(tbl.Routes) != 1 || tbl.Routes[0].URI != "" || tbl.Routes[0].Paths[0].Pattern != "/healthz" || tbl.Routes[0].Paths[0].Line != 9 {
+		t.Errorf("routes = %+v", tbl.Routes)
+	}
+}

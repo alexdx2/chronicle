@@ -37,6 +37,10 @@ type ClientBinding struct {
 	Class string
 	Key   string // config key, when the address is read from configuration
 	URL   string // sanitized literal address, when it is written in the code
+	// Expr is the address expression as the registration writes it
+	// (`props.bookingUrl`, `cfg.GeoURL`), when it is neither a key the table
+	// knows nor a literal: the resolver reads it like a call base.
+	Expr string
 	File  string // registration file
 	Dir   string
 }
@@ -86,6 +90,9 @@ type ConfigHosts struct {
 	// name or a route, read from constants classes and modules, so a topic
 	// imported from another file resolves (see StringConst).
 	StringConsts []StringConst
+	// DeclaredCalls are the route-annotated methods of declarative HTTP
+	// clients (OpenFeign, @HttpExchange, Retrofit, Refit): each is a call.
+	DeclaredCalls []DeclaredCall
 }
 
 // GatewayRoute is one Spring Cloud Gateway route: `uri` is where traffic is
@@ -225,7 +232,7 @@ func (c *ConfigHosts) hostValue(filePath, key string) (ConfigEntry, bool) {
 
 // AddClient records a typed client registration.
 func (c *ConfigHosts) AddClient(b ClientBinding) {
-	if b.Class == "" || (b.Key == "" && b.URL == "") {
+	if b.Class == "" || (b.Key == "" && b.URL == "" && b.Expr == "") {
 		return
 	}
 	b.Dir = dirOf(b.File)
@@ -351,6 +358,8 @@ var (
 	cfgIndexRe = regexp.MustCompile(`\[\s*["']?([A-Za-z0-9_:.\-]+)["']?\s*\]`)
 	// GetValue<string>("A:B"), GetSection("A:B"), GetConnectionString("x"), GetString("A")
 	cfgGetRe = regexp.MustCompile(`Get(?:Value|Section|String|ConnectionString)\s*(?:<[^>]*>)?\s*\(\s*["']([^"')]+)["']`)
+	// Laravel config('services.partners.url'), Spring env.getProperty("a.b")
+	cfgFnRe = regexp.MustCompile(`(?:^|[^\w.])config\s*\(\s*["']([\w\-]+(?:\.[\w\-]+)+)["']\s*(?:,[^()]*)?\)|\.getProperty\s*\(\s*["']([^"')]+)["']`)
 	// process.env.X, process.env['X'], env.X, os.environ['X'], os.getenv('X'), Environment.GetEnvironmentVariable("X")
 	envAccessRe = regexp.MustCompile(`(?:process\.env\.|import\.meta\.env\.|(?:^|[^A-Za-z.])env\.|ENV\.)([A-Za-z_][A-Za-z0-9_]*)|(?:process\.env|import\.meta\.env|os\.environ|ENV)\s*\[\s*["']([^"']+)["']\s*\]|(?:os\.getenv|Environment\.GetEnvironmentVariable|System\.getenv)\s*\(\s*["']([^"']+)["']`)
 	// environment.apiUrl, config.api.url, settings.x (a TS/JS config object)
@@ -479,6 +488,12 @@ func ClassifyCallBase(base string) (kind SymbolKind, key string) {
 	if m := cfgGetRe.FindStringSubmatch(inner); m != nil {
 		return SymConfig, m[1]
 	}
+	if m := cfgFnRe.FindStringSubmatch(inner); m != nil {
+		if m[1] != "" {
+			return SymConfig, m[1]
+		}
+		return SymConfig, m[2]
+	}
 	if strings.ContainsAny(inner, "[(") {
 		// Configuration["A:B"], _config["Services"]["X"] ...
 		if ms := cfgIndexRe.FindAllStringSubmatch(inner, -1); len(ms) > 0 {
@@ -567,6 +582,16 @@ func (c *ConfigHosts) ClientBase(filePath string, classes ...string) (ConfigEntr
 		if b.Key != "" {
 			if e, ok := c.lookup(b.File, b.Key); ok {
 				return e, true
+			}
+		}
+		if b.Expr != "" {
+			if _, _, e, ok := c.ResolveSymbol(b.File, b.Expr); ok {
+				return e, true
+			}
+			if i := strings.LastIndex(b.Expr, "."); i >= 0 {
+				if e, ok := c.propertyEntry(b.File, b.Expr[i+1:]); ok {
+					return e, true
+				}
 			}
 		}
 	}

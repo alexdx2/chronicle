@@ -166,7 +166,7 @@ func TestBuildSnapshot_TestGlobFilesGetTheTestNote(t *testing.T) {
 	}
 	var withNote, without int
 	for _, r := range rb.seen {
-		if strings.Contains(r.System, "This file is a test: report only contracts and calls") {
+		if strings.Contains(r.System, "This file is a test: report only contracts") {
 			withNote++
 		} else {
 			without++

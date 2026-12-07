@@ -57,6 +57,8 @@ type routeCtx struct {
 	net      netState
 	consts   []graph.StringConst
 	constIdx map[string][]graph.StringConst
+	// nginxUps are the upstream blocks of every nginx file: name -> first server
+	nginxUps map[string]string
 }
 
 // collectRoutePrefixes runs the pass over files (repo-relative, tracked, sorted)
@@ -93,6 +95,7 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 	c.resolveGo()
 	c.resolveNet()
 	c.t.StringConsts = append(c.t.StringConsts, c.consts...)
+	c.resolveNginxUpstreams()
 	for _, n := range c.t.RouteNotes {
 		log.Printf("scan: route prefix: %s: %s: %s", n.Framework, n.File, n.Reason)
 	}

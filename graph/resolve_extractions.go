@@ -875,7 +875,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.domainConfig = g.configHosts[domainKey]
 	g.currentDomain = domainKey
 	g.srcCache = map[string]string{}
-	defer func() { g.domainConfig = nil; g.srcCache = nil; g.currentDomain = "" }()
+	g.callClaims = map[string]map[int]bool{}
+	defer func() { g.domainConfig = nil; g.srcCache = nil; g.callClaims = nil; g.currentDomain = "" }()
 	allFiles = g.injectConfigUses(allFiles, domainKey)
 
 	// Snapshot the packages this domain publishes itself (existing service
@@ -1528,6 +1529,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "http_call":
 		// External HTTP call — create service edge + evidence
 		// First, try to resolve hostname against known service aliases
+		//
+		// A call site is code in a source file that runs. A test, a fixture, a
+		// mock, an .env / .example file or a config file holds addresses (the
+		// config evidence row), never a call.
+		if fact.Origin != configUseOrigin && isNonCallSiteFile(filePath) {
+			return counts, nil, nil
+		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 
@@ -1543,6 +1551,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if tgt.unresolved != nil {
 			return counts, tgt.unresolved, nil
 		}
+		// A config default that is a loopback or development host names no
+		// service: the callee is named after the config key.
+		tgt = nameLoopbackDefault(tgt)
 		fact.Target = tgt.target
 		pathOnly := tgt.pathOnly
 		if !pathOnly {
@@ -1590,6 +1601,27 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// variable / key / path, never the host. Check that text, on any
 			// kind of line; the config file row below checks the host.
 			assertSubstring, assertCtx = tgt.codeText, ""
+		}
+		if fact.Origin == configUseOrigin && fact.EvidenceText != "" {
+			// A route annotation of a declarative client: the annotation text
+			// on the cited line is the call.
+			assertSubstring, assertCtx = fact.EvidenceText, ""
+		} else if fact.Origin == configUseOrigin && fact.Text != "" && tgt.cfg == nil {
+			// A route table names its upstream in pieces (Envoy `address: orders`
+			// and `port_value: 8080`, a Traefik container): the file holds the
+			// text the scan cited, not the assembled URL.
+			if has, readable := g.sourceHas(filePath, assertSubstring); readable && !has {
+				if txt, _ := g.sourceHas(filePath, fact.Text); txt {
+					assertSubstring, assertCtx = fact.Text, ""
+				}
+			}
+		}
+		// The text the caller file holds for this call, and the line it stands
+		// on. A config key that lives in application.yml is no text of the
+		// caller; the path, or the call expression that spends a constant, is.
+		callLine := fact.Line
+		if fact.Origin != configUseOrigin {
+			assertSubstring, assertCtx, callLine = g.anchorCall(filePath, fact, callMethod, extractPathFromURL(fact.Target), assertSubstring, assertCtx)
 		}
 		assertionMap := map[string]any{
 			"substring": assertSubstring,
@@ -1682,7 +1714,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 			_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-				LineStart: fact.Line, LineEnd: fact.Line,
+				LineStart: callLine, LineEnd: callLine,
 				ExtractorID: extractorID, ExtractorVersion: "1.0",
 				Confidence: callConfidence, RevisionID: revisionID,
 				AssertionKind: "text_contains", Assertion: string(assertion),
@@ -1714,7 +1746,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 					viaEntry = true
 					_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 						TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-						LineStart: fact.Line, LineEnd: fact.Line,
+						LineStart: callLine, LineEnd: callLine,
 						ExtractorID: extractorID, ExtractorVersion: "1.0",
 						Confidence: callConfidence, RevisionID: revisionID,
 						AssertionKind: "text_contains", Assertion: string(assertion),
@@ -1781,7 +1813,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				}
 				if _, err := g.resolverEdgeEvidence(callEpEdgeKey, validate.EvidenceInput{
 					TargetKind: "edge", SourceKind: "file", FilePath: filePath,
-					LineStart: fact.Line, LineEnd: fact.Line,
+					LineStart: callLine, LineEnd: callLine,
 					ExtractorID: extractorID, ExtractorVersion: "1.0",
 					Confidence: epConfidence, RevisionID: revisionID,
 					AssertionKind: "text_contains", Assertion: string(assertion),
@@ -2165,6 +2197,9 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.Target == "" {
 			return counts, nil, nil
 		}
+		if fact.Origin != configUseOrigin && isNonCallSiteFile(filePath) {
+			return counts, nil, nil // a test, fixture, mock or config file is no call site
+		}
 		// An absolute address is an outbound call to a host, not a route of
 		// this domain (the headless sanitizer rewrites it the same way; a fact
 		// that arrives through the MCP tools has seen no sanitizer). It goes
@@ -2178,6 +2213,8 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
 		epKey, epName := normalizeEndpointKey(domainKey, fact.Method, fact.Target)
+		// The path as this file writes it, and the line it stands on.
+		ceSub, _, ceLine := g.anchorCall(filePath, fact, fact.Method, fact.Target, fact.Target, "")
 		// Deterministic: link to an endpoint the graph already exposes. A call
 		// to an endpoint nobody declares is a name with no target — recorded,
 		// never minted (minting it is how a client's guess becomes a contract).
@@ -2198,9 +2235,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			}) {
 				counts.edges++
 			}
-			assertion, _ := json.Marshal(map[string]any{"substring": fact.Target})
+			assertion, _ := json.Marshal(map[string]any{"substring": ceSub})
 			if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
+				LineStart: ceLine, LineEnd: ceLine,
 				ExtractorID: extractorID, ExtractorVersion: "1.0",
 				Confidence: detNameMatchConfidence, RevisionID: revisionID,
 				AssertionKind: "text_contains", Assertion: string(assertion),
@@ -2224,9 +2262,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if err == nil {
 			counts.edges++
 		}
-		assertion, _ := json.Marshal(map[string]any{"substring": fact.Target})
+		assertion, _ := json.Marshal(map[string]any{"substring": ceSub})
 		if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
+			LineStart: ceLine, LineEnd: ceLine,
 			ExtractorID: extractorID, ExtractorVersion: "1.0",
 			Confidence: 0.85, RevisionID: revisionID,
 			AssertionKind: "text_contains", Assertion: string(assertion),
@@ -6920,6 +6959,12 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		if e, ok := g.domainConfig.ClientBase(filePath, fact.From, inferNameFromPath(filePath)); ok {
 			return httpTarget{target: e.URL + rest, cfg: &e, codeText: rest}
 		}
+		// The file builds its client with a base of its own (axios.create,
+		// a Session with base_url, resty SetBaseURL, Http::baseUrl, a wrapper
+		// called with the base before the path): the call is to that host.
+		if fb, ok := g.fileClientBase(filePath, rest); ok {
+			return httpTarget{target: fb.target + rest, cfg: fb.cfg}
+		}
 		return httpTarget{target: rest, pathOnly: true}
 	}
 	kind, key, e, ok := g.domainConfig.ResolveSymbol(filePath, base)
@@ -7219,6 +7264,7 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 	files = g.injectRoutingConfig(files, idx, seen, domainKey)
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
+	files = g.injectDeclaredCalls(files, idx, seen, domainKey)
 	g.applyRoutePrefixes(files)
 	if len(g.domainConfig.Uses) == 0 {
 		return files
@@ -7431,6 +7477,9 @@ func (g *Graph) injectGatewayRoutes(files []fileFacts, idx map[string]int, seen 
 				Origin: configUseOrigin, Line: p.Line, Text: p.Pattern, Confidence: 1.0,
 				Note: "gateway route " + r.ID,
 			}, r.File+"\x00route\x00"+p.Pattern+"\x00"+fmt.Sprint(p.Line))
+		}
+		if r.URI == "" {
+			continue // a route the proxy answers itself: an endpoint, no upstream
 		}
 		uriText := r.URIText
 		if uriText == "" {

@@ -289,3 +289,8 @@ func containsToken(line, sub string) bool {
 func isTokenChar(c byte) bool {
 	return c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
+
+// ContainsToken is containsToken for callers outside the package: whether sub
+// occurs in line as a whole token, the test a text_contains assertion is
+// checked with.
+func ContainsToken(line, sub string) bool { return containsToken(line, sub) }

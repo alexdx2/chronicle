@@ -152,9 +152,40 @@ contract: do NOT emit `endpoint` for its `rpc` lines or turn a message name into
 {"kind":"calls_service","to":"ServiceName","method":"methodName"}
 ```
 
-`http_call` = calls an external URL.
-`calls_endpoint` = calls an internal API endpoint by route path.
-`calls_service` = calls an application service/provider/component.
+One fact per call site, and the call site is the line that makes the request.
+
+- `http_call` = the call has an address with a host: a URL, `${ENV_VAR}/path`, `process.env.X + '/path'`,
+  `config["Services:Pricing"]` + path, `{baseUrl}/path`. Write the address as the code writes it.
+- `calls_endpoint` = a path only, on this repository's own API or on a client whose base address is set up
+  elsewhere (a configured client, an instance created with a base URL, a wrapper that takes the base as its
+  first argument). Write the path as THIS file writes it; do not add the base, the host or a prefix you cannot see.
+- `calls_service` = calls an application service/provider/component by name (not over a URL).
+- A relative path through a configured client IS a call: `http.get('/api/v1/users/' + id)` on an
+  `axios.create({baseURL: import.meta.env.X})` instance, `apiFetch(cfg.pricingUrl, "/v1/quotes/" + id)`,
+  a `requests.Session` / `httpx.Client(base_url=...)`, resty `SetBaseURL`, Guzzle / `Http::baseUrl(...)`,
+  Faraday `conn.get("/api/v1/x/#{id}")`, `WebClient` / `RestClient` `.uri(...)`, `url.JoinPath(cfg.X, "/v1/x")`.
+  Emit it with the method and the path; the base address is read from configuration for you.
+- Declarative clients: every method of an OpenFeign `@FeignClient` interface, a Spring `@HttpExchange` interface,
+  a Retrofit interface (`@GET("...")`), a Refit interface (`[Get("...")]`) that carries a route annotation is
+  one call, at the annotation line: method from the annotation, path = the interface's class-level prefix + the
+  method path. A gRPC client stub call (`client.GetPosition(...)` on a stub dialed from an env address) is
+  `http_call` with method `GRPC` and target `package.Service/Method`; a GraphQL request is `http_call` with method
+  `Query` / `Mutation` and the operation name. A call to an OpenAPI-generated client (`api.getTrip(id)`) is a
+  call at the line that uses it; the generated code itself is not.
+- A path built at run time stays honest: write the part the file spells out; never invent a path. If the
+  whole path is computed, emit nothing for it.
+- Method: the HTTP verb. Unknown or dynamic: omit `method`; never guess `GET`.
+
+NOT a call (emit nothing):
+- test, fixture, mock and stub code (files under `test/`, `tests/`, `__tests__`, `fixtures/`, `mocks/`,
+  `*Test.java`, `*.spec.ts`, `test_*.py`): a `MockRestServiceServer` expectation, a stubbed `fetch`, a nock URL;
+- `.env*`, `*.example`, `appsettings*.json`, `application*.yml`, docker-compose and other config files: they hold
+  addresses (the scan reads them), not calls;
+- the line that only builds a client or sets its base address (`axios.create({baseURL})`, `new Client(base_uri)`,
+  `.baseUrl(url)`): the calls are the lines that use the client;
+- documentation, comments and commented-out code, URLs in log or error messages, an exported helper nobody calls;
+- a loopback or development default (`localhost`, `127.0.0.1`, `host.docker.internal`, `*.test`) is never the
+  service's name: name the service from the config key (`FLEET_URL` -> fleet), not from the default value.
 
 Do NOT use `calls_service` for: logging, array/string operations, validation helpers, data transformations, framework lifecycle methods.
 
