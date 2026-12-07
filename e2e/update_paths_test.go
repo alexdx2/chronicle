@@ -724,8 +724,17 @@ func TestUpdatePaths_FileTypeStatedOutsideTheRegistry(t *testing.T) {
 			if !after.nodes[clientKey] || !after.edges[injects] {
 				t.Errorf("after the update the graph lacks %s or %s", clientKey, injects)
 			}
-			if len(ng) != 0 || len(nl) != 0 || len(eg) != 0 || len(el) != 0 {
-				t.Errorf("the update changed the graph: nodes +%v -%v, edges +%v -%v", ng, nl, eg, el)
+			// the one change is the new call the edit states: an outbound call to a
+			// path nobody of the repository serves (spec W6), an edge of its own
+			const history = clientKey + "->contract:endpoint:tom-and-jerry:get:/prices/:sku/history:CALLS_ENDPOINT"
+			var egOther []string
+			for _, e := range eg {
+				if e != history {
+					egOther = append(egOther, e)
+				}
+			}
+			if len(ng) != 0 || len(nl) != 0 || len(egOther) != 0 || len(el) != 0 {
+				t.Errorf("the update changed the graph: nodes +%v -%v, edges +%v -%v", ng, nl, egOther, el)
 			}
 			for k := range after.nodes {
 				if strings.HasSuffix(k, ":services/pricing-client") && k != clientKey {

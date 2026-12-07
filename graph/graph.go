@@ -80,6 +80,11 @@ type Graph struct {
 	// multiple calls from one file. Materialized as status="external" endpoint
 	// nodes in the post-pass if the target is still external after merging.
 	pendingExtEndpoints []pendingExtEndpoint
+	// pendingCalls holds the calls whose path no endpoint resolved so far;
+	// linkPendingCalls settles them once the batch is resolved. servesCache
+	// remembers, per file, whether it serves routes (one resolve).
+	pendingCalls []pendingCall
+	servesCache  map[string]bool
 	// ownServices is the domain's active service nodes by flattened name for
 	// the resolve in progress (nil = not loaded; a nil entry = two services
 	// share the name). See ownServiceByName.

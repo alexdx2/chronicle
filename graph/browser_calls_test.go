@@ -92,7 +92,8 @@ func TestBrowserCalls_RelativeURLWithoutLeadingSlashIsNotAHost(t *testing.T) {
 }
 
 // With two services serving browser code there is no one entry point: the
-// call stays unresolved, as before.
+// call is not a call to one of them. It is not dropped either (spec W6): it is
+// an outbound call, to the boundary endpoint the path names.
 func TestBrowserCalls_SeveralWebEntryPointsStayUnresolved(t *testing.T) {
 	s, res := browserFixture(t, []string{"shop-gateway", "shop-admin"},
 		srcFacts{gwScripts + "pages/OwnersPage.js", []Fact{{Kind: "http_call", Target: "/api/customer/owners", Method: "GET", Line: 12}}},
@@ -101,8 +102,12 @@ func TestBrowserCalls_SeveralWebEntryPointsStayUnresolved(t *testing.T) {
 	if got := callEdges(t, s); len(got) != 0 {
 		t.Errorf("an ambiguous entry point was chosen: %v", got)
 	}
-	if len(res.Unresolved) != 2 {
-		t.Errorf("unresolved = %+v, want both calls", res.Unresolved)
+	got := activeEdgesOf(t, s, "CALLS_ENDPOINT")
+	if len(got) != 2 || !hasEdge(got, "owners-page", "contract:endpoint:demo:get:/api/customer/owners") || !hasEdge(got, "app", "contract:endpoint:demo:get:/api/admin/users") {
+		t.Errorf("CALLS_ENDPOINT = %v, want one outbound edge per call", got)
+	}
+	if len(res.Unresolved) != 0 {
+		t.Errorf("unresolved = %+v", res.Unresolved)
 	}
 }
 
@@ -118,14 +123,9 @@ func TestBrowserCalls_ServerCodeRelativeURLIsNotLinked(t *testing.T) {
 			t.Errorf("a server file's relative path was linked: %s", e)
 		}
 	}
-	found := false
-	for _, u := range res.Unresolved {
-		if strings.Contains(u.FromFile, "Client.java") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("the server file's call is not reported unresolved: %+v", res.Unresolved)
+	// the server file's path is an outbound call: its own edge, not the entry point's
+	if got := activeEdgesOf(t, s, "CALLS_ENDPOINT"); !hasEdge(got, "client", "contract:endpoint:demo:get:/internal/ping") {
+		t.Errorf("the server file's call is not an outbound edge: %v (unresolved %+v)", got, res.Unresolved)
 	}
 }
 
@@ -211,13 +211,8 @@ func TestBrowserCalls_FileOutsideEveryServiceStaysUnresolved(t *testing.T) {
 			t.Errorf("a file outside every service was linked: %s", e)
 		}
 	}
-	found := false
-	for _, u := range res.Unresolved {
-		if strings.Contains(u.FromFile, "mobile-web/") {
-			found = true
-		}
-	}
+	found := hasEdge(activeEdgesOf(t, s, "CALLS_ENDPOINT"), "app", "contract:endpoint:demo:get:/api/mobile/items") && len(res.Unresolved) == 0
 	if !found {
-		t.Errorf("the mobile-web call is not reported unresolved: %+v", res.Unresolved)
+		t.Errorf("the mobile-web call is not an outbound edge: %v (unresolved %+v)", activeEdgesOf(t, s, "CALLS_ENDPOINT"), res.Unresolved)
 	}
 }

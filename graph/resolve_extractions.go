@@ -458,32 +458,17 @@ func (g *Graph) LocalHTTPCallCoverage(domainKey string) (local, unmatched, other
 	return local, unmatched, other
 }
 
-// gatewayWildcards lists, per service, the ANY patterns it exposes with a
-// wildcard (a gateway route `/api/customer/**`). The endpoint belongs to the
-// service that owns the file declaring it.
+// gatewayWildcards lists, per service, the ANY patterns it exposes that reach
+// more than one path (a gateway route `/api/customer/**`, an nginx or Envoy
+// prefix). The endpoint belongs to the service that owns the file declaring it.
 func (g *Graph) gatewayWildcards(domainKey string, exposes []store.EdgeRow) map[string][]string {
-	services, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, Layer: "service", NodeType: "service", Status: "active"})
-	if err != nil || len(services) == 0 {
+	routes := g.gatewayRoutes(domainKey, exposes)
+	if len(routes) == 0 {
 		return nil
 	}
-	prefix := "contract:endpoint:" + domainKey + ":"
 	out := map[string][]string{}
-	for _, e := range exposes {
-		rest, ok := strings.CutPrefix(e.ToNodeKey, prefix)
-		if !ok {
-			continue
-		}
-		method, pattern, ok := strings.Cut(rest, ":")
-		if !ok || !strings.EqualFold(method, "any") || !strings.Contains(pattern, "*") {
-			continue
-		}
-		owner, _ := g.store.GetNodeByKey(e.FromNodeKey)
-		if owner == nil || owner.DomainKey != domainKey || owner.FilePath == "" {
-			continue
-		}
-		if svc := serviceOwner(services, owner.FilePath); svc != nil {
-			out[svc.NodeKey] = append(out[svc.NodeKey], pattern)
-		}
+	for svc, rs := range routes {
+		out[svc] = patternsOf(rs)
 	}
 	return out
 }
@@ -787,6 +772,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		DegradedFiles:  degradedFiles,
 	}
 	g.pendingExtEndpoints = nil
+	g.pendingCalls, g.servesCache = nil, nil
 	g.evidenceErr = nil
 	g.ensuredNodeIDs = map[int64]bool{}
 	g.infraNodes, g.infraLoaded = nil, false
@@ -1011,6 +997,11 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// the node it named was minted by the ensure-node path with a row of its
 	// own. Retire those before the passes below read the node set: an
 	// external_system that is gone cannot be materialized into an endpoint.
+	// A call whose path no endpoint stated so far: every fact of the batch is
+	// resolved now, and every drop of the precision pass is behind us.
+	if err := g.linkPendingCalls(domainKey, revisionID, result); err != nil {
+		return nil, err
+	}
 	if err := g.reconcileFactNodes(domainKey, revisionID); err != nil {
 		return nil, err
 	}
@@ -1777,10 +1768,22 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			epNodeKey, epDisplayName := normalizeEndpointKey(domainKey, callMethod, endpointPath)
 			// Only create edge if the endpoint node already exists (was exposed by another file)
 			epID, err2 := g.store.GetNodeIDByKey(epNodeKey)
-			if err2 == nil && pathOnly && !g.endpointHasOwner(epID, "") {
+			if err2 == nil && pathOnly && (!g.endpointHasOwner(epID, "") || !g.endpointServed(epID)) {
 				err2 = store.ErrNotFound
 			}
 			if err2 != nil && pathOnly {
+				// No endpoint with an owner is known yet. A controller read later
+				// in this batch, a gateway route or nobody of this repository
+				// serves the path: the call is settled once the batch is resolved
+				// (linkPendingCalls) and is never dropped for want of a target.
+				if queueableCallPath(endpointPath) {
+					g.queueCall(pendingCall{
+						kind: "http_call", fromNodeKey: fromNodeKey, fromID: fromID,
+						file: filePath, line: callLine, method: callMethod, path: endpointPath,
+						assertion: string(assertion), extractorID: extractorID, viaEntry: viaEntry,
+					})
+					return counts, nil, nil
+				}
 				if viaEntry {
 					return counts, nil, nil // linked to the web entry point; no endpoint of its own to name
 				}
@@ -2251,6 +2254,18 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				return counts, nil, err
 			}
 			counts.evidence++
+			return counts, nil, nil
+		}
+		// An endpoint something of this repository serves is the target. Any
+		// other path waits for the batch: a controller read later may serve it,
+		// a gateway route may cover it, and what nobody serves is an outbound
+		// call (linkPendingCalls).
+		if id, nerr := g.store.GetNodeIDByKey(epKey); nerr != nil || !g.endpointHasOwner(id, "") || !g.endpointServed(id) {
+			g.queueCall(pendingCall{
+				kind: "calls_endpoint", fromNodeKey: fromNodeKey, fromID: fromID,
+				file: filePath, line: ceLine, method: fact.Method, path: fact.Target,
+				assertion: string(ceAssertion(ceSub)), extractorID: extractorID,
+			})
 			return counts, nil, nil
 		}
 		epID := g.ensureNodeID(domainKey, revisionID, epKey, epName, "")
@@ -7006,7 +7021,7 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		if be, bok := g.domainConfig.lookup(filePath, base); bok && (isConfigKeyShaped(base) || strings.ContainsAny(base, "._")) {
 			return httpTarget{target: be.URL + rest, cfg: &be, codeText: strings.TrimSpace(base)}
 		}
-		if isConfigKeyShaped(base) {
+		if isConfigKeyShaped(base) && !declaredCallKeyNamed(fact, base) {
 			return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw),
 				"the call address is a configuration key with no value in the repository's config files")}
 		}
@@ -7034,6 +7049,12 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 	case SymUnknown:
 	default:
 		return httpTarget{target: raw}
+	}
+	if name, ok := declaredCallKeyService(fact, base); ok {
+		// The annotation of a declarative client states the call and names the
+		// property that holds its address; the repository's config files do not
+		// have a value for it. The key names the service.
+		return httpTarget{target: "http://" + name + rest}
 	}
 	return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw),
 		"the call address is a configuration symbol with no value in the repository's config files")}

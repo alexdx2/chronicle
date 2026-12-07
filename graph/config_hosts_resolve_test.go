@@ -158,11 +158,14 @@ func TestHTTPCall_PathOnlyMakesNoExternalSystemOrServiceEdge(t *testing.T) {
 	if got := activeEdgesOf(t, s, "CALLS_SERVICE"); len(got) != 0 {
 		t.Errorf("CALLS_SERVICE: %v", got)
 	}
-	if got := activeEdgesOf(t, s, "CALLS_ENDPOINT"); len(got) != 0 {
-		t.Errorf("CALLS_ENDPOINT without an owning endpoint: %v", got)
+	// the calls still exist (spec W6): each is an outbound edge to the boundary
+	// endpoint the path names, never a node of a service
+	got := activeEdgesOf(t, s, "CALLS_ENDPOINT")
+	if len(got) != 2 || !hasEdge(got, "mystery", "contract:endpoint:demo:get:/prices/:sku") || !hasEdge(got, "mystery", "contract:endpoint:demo:post:/notify/order-accepted") {
+		t.Errorf("CALLS_ENDPOINT = %v", got)
 	}
-	if len(res.Unresolved) != 2 {
-		t.Errorf("unresolved = %+v, want both path-only calls", res.Unresolved)
+	if len(res.Unresolved) != 0 {
+		t.Errorf("unresolved = %+v", res.Unresolved)
 	}
 }
 
