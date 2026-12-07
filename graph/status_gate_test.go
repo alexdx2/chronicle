@@ -21,8 +21,11 @@ func TestDeterministicFactsIgnoreTheModelsFileStatus(t *testing.T) {
 			const f = "src/main/java/Api.java"
 			g, s := newTwinGraph(t)
 			cfg := &ConfigHosts{
-				DeclaredCalls:  []DeclaredCall{{File: f, Line: 5, Method: "GET", Path: "/x", Class: "Api", Style: "feign", Text: `@GetMapping("/x")`}},
-				RouteEndpoints: []RouteEndpoint{{File: "src/main/java/Ctl.java", Line: 4, Method: "GET", Path: "/orders", Text: `@GetMapping("/orders")`}},
+				DeclaredCalls: []DeclaredCall{{File: f, Line: 5, Method: "GET", Path: "/x", Class: "Api", Style: "feign", Text: `@GetMapping("/x")`}},
+				RouteModel: &RouteModel{
+					Nodes: []RouteNode{{File: "src/main/java/Ctl.java", Kind: "type", Name: "Ctl"}},
+					Sites: []RouteSite{{File: "src/main/java/Ctl.java", Line: 4, Text: `@GetMapping("/orders")`, Node: 0, Verbs: []string{"GET"}, Local: &RoutePath{Text: "/orders"}}},
+				},
 			}
 			g.SetConfigHosts("demo", cfg)
 			rev, _ := s.CreateRevision("demo", "s1", "", "manual", "full", "{}")

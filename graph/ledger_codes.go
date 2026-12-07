@@ -106,7 +106,8 @@ const (
 
 // Routes from sites (routes.go; spec W7 B4).
 const (
-	CodeRouteNoSite   = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
-	CodeRouteComposed = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
-	CodeRouteVerbless = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
+	CodeRouteNoSite    = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
+	CodeRouteUnmounted = "W7-EP-UNMOUNTED"        // an endpoint claim whose only sites live in a sub-router nothing mounts: it serves nothing
+	CodeRouteComposed  = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
+	CodeRouteVerbless  = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
 )

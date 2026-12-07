@@ -97,6 +97,8 @@ func (s *structure) paramNames(open int) []string {
 		return nil
 	}
 	var out []string
+	// the name comes before its type in these files (`r chi.Router`)
+	nameFirst := strings.HasSuffix(s.f.Path, ".go")
 	for _, seg := range s.splitTop(open+1, cl) {
 		name := ""
 		depth := 0
@@ -111,6 +113,9 @@ func (s *structure) paramNames(open int) []string {
 				break
 			}
 			if depth == 0 && tk.Kind == Ident {
+				if nameFirst && name != "" {
+					break
+				}
 				name = tk.Text
 			}
 		}
@@ -610,7 +615,69 @@ func (s *structure) calls() {
 		c.Args = s.args(op, cl)
 		s.f.Calls = append(s.f.Calls, c)
 	}
+	if syn, ok := s.lx.Syntax(s.fam); ok && syn.CommandCalls {
+		s.commandCalls()
+	}
 	sort.SliceStable(s.f.Calls, func(a, b int) bool { return s.f.Calls[a].Off < s.f.Calls[b].Off })
+}
+
+// commandCalls reads the calls of a family that may leave out the parentheses:
+// `get "/x", to: y`, `scope "/api", Web do`, `member do`, `Rails.application.routes.draw do`.
+// A call starts a statement, is a chain of identifiers, and is followed on its own line by an
+// argument (a literal, a name, a symbol, a list) or by `do`. It ends where the statement ends.
+func (s *structure) commandCalls() {
+	for i := 0; i < len(s.t); i++ {
+		tk := s.t[i]
+		if tk.Kind != Ident || !s.stmtStart(i) || s.lx.IsControlKeyword(tk.Text) || s.lx.IsFuncKeyword(tk.Text) || s.lx.IsTypeKeyword(tk.Text) || tk.Text == "end" || tk.Text == "do" {
+			continue
+		}
+		chain := []string{tk.Text}
+		j := i
+		for s.is(j+1, ".") && j+2 < len(s.t) && s.t[j+2].Kind == Ident {
+			chain = append(chain, s.t[j+2].Text)
+			j += 2
+		}
+		n := j + 1
+		if n >= len(s.t) || s.t[n].Line != s.t[j].Line {
+			continue
+		}
+		nt := s.t[n]
+		startsArg := nt.Kind == Str || nt.Kind == Num || nt.Kind == Ident ||
+			(nt.Kind == Punct && (nt.Text == ":" && n+1 < len(s.t) && s.t[n+1].Kind == Ident && s.t[n+1].Off == nt.End || nt.Text == "[")) ||
+			(nt.Kind == Op && nt.Text == "::" && false)
+		if !startsArg {
+			continue
+		}
+		if nt.Kind == Ident && (nt.Text == "if" || nt.Text == "unless" || nt.Text == "and" || nt.Text == "or" || nt.Text == "in" || nt.Text == "then" || nt.Text == "else") {
+			continue
+		}
+		// the argument list ends at `do`, or where the statement ends
+		end := n
+		depth := 0
+		for k := n; k < len(s.t); k++ {
+			t := s.t[k]
+			if depth == 0 && (k > n && s.t[k].Line > s.t[k-1].Line && s.stmtStart(k) || t.Kind == Ident && t.Text == "do") {
+				break
+			}
+			if t.Kind == Punct && strings.Contains("([{", t.Text) {
+				depth++
+			} else if t.Kind == Punct && strings.Contains(")]}", t.Text) && depth > 0 {
+				depth--
+			}
+			end = k + 1
+		}
+		c := Call{Callee: chain, Line: tk.Line, Off: tk.Off, Scope: s.tokScope[i]}
+		if nt.Kind == Ident && nt.Text == "do" {
+			c.EndLine, c.End = nt.Line, s.t[j].End
+		} else {
+			if end <= n {
+				continue
+			}
+			c.Args = s.args(j, end)
+			c.EndLine, c.End = s.t[end-1].Line, s.t[end-1].End
+		}
+		s.f.Calls = append(s.f.Calls, c)
+	}
 }
 
 // genericEnd returns the index of the `(` that follows the type arguments
@@ -975,6 +1042,13 @@ func (s *structure) imports() {
 					for m := k + 1; m < len(s.t) && s.t[m].Line == s.t[k].Line || (m < len(s.t) && s.is(k+1, "(")); m++ {
 						if nm, ok := s.ident(m); ok && nm != "as" && !(m > 0 && s.word(m-1, "as")) {
 							im.Names = append(im.Names, nm)
+						} else if ok && m >= 2 && s.word(m-1, "as") {
+							if orig, ok2 := s.ident(m - 2); ok2 {
+								if im.As == nil {
+									im.As = map[string]string{}
+								}
+								im.As[nm] = orig
+							}
 						}
 						if m > k+1 && s.is(m, ")") {
 							break

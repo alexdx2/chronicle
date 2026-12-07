@@ -261,7 +261,8 @@ module.exports = router;
 	}
 	engineHas(t, files, "src/routes/users.js", "GET /api/v1/users", "GET /api/v1/users/42")
 	engineHas(t, files, "src/routes/health.js", "GET /health")
-	engineHas(t, files, "src/sub.js", "GET /x")
+	// a router nothing mounts serves nothing (the old pass kept GET /x: the legacy router of lk-users-express)
+	engineHas(t, files, "src/sub.js")
 	// a router mounted twice is served twice (the old pass refused to guess and noted it)
 	engineHas(t, files, "src/twice.js", "GET /a/y", "GET /b/y")
 }

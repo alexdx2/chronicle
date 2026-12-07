@@ -60,15 +60,6 @@ type RoutePrefix struct {
 	fileSet map[string]bool
 }
 
-// RouteRewrite substitutes a token of an in-file path that only the project
-// can answer ("{version:apiVersion}" with a single [ApiVersion("1.0")]).
-type RouteRewrite struct {
-	File string
-	Old  string
-	New  string
-	Site PrefixSite
-}
-
 // RouteProp is a configuration property a route mapping of File references
 // (@RequestMapping("${api.base}/x")), read from the config of the module that
 // owns File.
@@ -142,113 +133,6 @@ func splitRoute(p string) []string {
 		}
 	}
 	return out
-}
-
-// RouteResult is what ApplyRoutePrefix decided for one endpoint path.
-type RouteResult struct {
-	Path  string // the path the node is made from
-	Sites []PrefixSite
-	// Note is set when a prefix was due but could not be chosen.
-	Note string
-}
-
-// ApplyRoutePrefix joins the prefixes that apply to file onto the in-file path.
-// It is idempotent: a path that already starts with the prefix is unchanged,
-// and a part of the prefix the path already starts with is not doubled.
-func (c *ConfigHosts) ApplyRoutePrefix(file, inFile string) RouteResult {
-	return c.applyRoutePrefix(file, inFile, true)
-}
-
-// ApplyRoutePrefixExact is ApplyRoutePrefix for a path the scan composed itself
-// from declarations: it states exactly what the file shows, so a segment that
-// merely equals one of the prefix is no sign the prefix was already joined.
-func (c *ConfigHosts) ApplyRoutePrefixExact(file, inFile string) RouteResult {
-	return c.applyRoutePrefix(file, inFile, false)
-}
-
-func (c *ConfigHosts) applyRoutePrefix(file, inFile string, idempotent bool) RouteResult {
-	res := RouteResult{Path: inFile}
-	if c == nil || (len(c.RoutePrefixes) == 0 && len(c.RouteRewrites) == 0 && len(c.RouteProps) == 0) {
-		return res
-	}
-	p := inFile
-	p, res.Sites = c.rewriteRoute(file, p)
-	chosen, note := c.choosePrefixes(file)
-	if note != "" {
-		res.Note = note
-		res.Path = p
-		return res
-	}
-	var chain []string
-	for _, rp := range chosen {
-		if skipByExclude(rp, p) {
-			continue
-		}
-		if rp.Replace != "" {
-			p = stripLeading(p, rp.Replace)
-		}
-		chain = append(chain, splitRoute(rp.Prefix)...)
-		res.Sites = append(res.Sites, rp.Sites...)
-	}
-	if idempotent {
-		res.Path = joinChain(chain, p)
-	} else if len(chain) > 0 {
-		res.Path = "/" + strings.Join(append(append([]string{}, chain...), splitRoute(p)...), "/")
-	}
-	if res.Path == inFile {
-		res.Sites = nil
-	}
-	return res
-}
-
-// rewriteRoute substitutes placeholders and version tokens in the path.
-func (c *ConfigHosts) rewriteRoute(file, p string) (string, []PrefixSite) {
-	var sites []PrefixSite
-	for _, rw := range c.RouteRewrites {
-		if rw.File == file && strings.Contains(p, rw.Old) {
-			p = strings.ReplaceAll(p, rw.Old, rw.New)
-			sites = append(sites, rw.Site)
-		}
-	}
-	if strings.Contains(p, "${") {
-		p, sites = c.resolvePlaceholders(file, p, sites)
-	}
-	if len(sites) > 0 {
-		p = "/" + strings.Join(splitRoute(p), "/") // a substituted value may bring or lack slashes
-	}
-	return p, sites
-}
-
-// resolvePlaceholders replaces ${key} and ${key:default} with the value the
-// module's configuration holds; a key it does not hold falls back to the
-// default written in the placeholder, else the path keeps it. The value rule
-// is the value resolver's (Resolver.Placeholder).
-func (c *ConfigHosts) resolvePlaceholders(file, p string, sites []PrefixSite) (string, []PrefixSite) {
-	r := &Resolver{Cfg: c}
-	var b strings.Builder
-	for {
-		i := strings.Index(p, "${")
-		if i < 0 {
-			b.WriteString(p)
-			break
-		}
-		j := strings.Index(p[i:], "}")
-		if j < 0 {
-			b.WriteString(p)
-			break
-		}
-		b.WriteString(p[:i])
-		if val, site, ok := r.Placeholder(file, p[i+2:i+j]); ok {
-			b.WriteString(val)
-			if site != nil {
-				sites = append(sites, *site)
-			}
-		} else {
-			b.WriteString(p[i : i+j+1])
-		}
-		p = p[i+j+1:]
-	}
-	return b.String(), sites
 }
 
 // routeProp finds the property the module of file resolved for it.
@@ -374,40 +258,6 @@ func routeMatches(pattern, p string) bool {
 		}
 	}
 	return len(ps) == len(ss)
-}
-
-// stripLeading removes prefix (segment-wise) from the start of p.
-func stripLeading(p, prefix string) string {
-	ps, pre := splitRoute(p), splitRoute(prefix)
-	if len(pre) == 0 || len(pre) > len(ps) {
-		return p
-	}
-	for i := range pre {
-		if ps[i] != pre[i] {
-			return p
-		}
-	}
-	return "/" + strings.Join(ps[len(pre):], "/")
-}
-
-// joinChain puts the chain before p. Segments of the chain that p already
-// carries, in chain order, are not doubled: the model wrote them, or the join was
-// done. The match is a subsequence from the start of p, so a path that holds the
-// version but not the global prefix ("/v1/orders" under [api v1]) still gives
-// "/api/v1/orders".
-func joinChain(chain []string, p string) string {
-	if len(chain) == 0 {
-		return p
-	}
-	ps := splitRoute(p)
-	k := 0
-	for _, seg := range chain {
-		if k < len(ps) && seg == ps[k] {
-			k++
-		}
-	}
-	all := append(append([]string{}, chain...), ps[k:]...)
-	return "/" + strings.Join(all, "/")
 }
 
 // RouteFrameworks returns the sorted, distinct frameworks that have a prefix in

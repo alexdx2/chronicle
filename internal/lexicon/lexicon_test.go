@@ -188,7 +188,7 @@ func TestRouteRows(t *testing.T) {
 	if lx.RouteWord("mount_callers", "get") || lx.RouteWord("mount_callers", "useState") {
 		t.Error("a verb or a look-alike is no mounting call")
 	}
-	if !lx.EngineFile("src/A.java") || !lx.EngineFile("a/b.mts") || lx.EngineFile("a/b.py") {
+	if !lx.EngineFile("src/A.java") || !lx.EngineFile("a/b.mts") || !lx.EngineFile("a/b.py") || !lx.EngineFile("c/d.rb") || lx.EngineFile("a/b.swift") {
 		t.Error("engine_exts")
 	}
 	if lx.RouteVerbMethod("doGet") != "GET" || lx.RouteVerbMethod("get") != "" {

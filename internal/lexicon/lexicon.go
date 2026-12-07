@@ -24,6 +24,8 @@ type Syntax struct {
 	HashNeedsSpace bool              `yaml:"hash_needs_space"`
 	AttrOpener     string            `yaml:"attr_opener"` // a line opener that is not a comment when followed by [ (PHP #[Attr])
 	Interp         map[string]string `yaml:"interp"`      // quote -> interpolation form
+	// CommandCalls: a call may be written without parentheses (`get "/x", to: y`, `scope "/api" do`).
+	CommandCalls bool `yaml:"command_calls"`
 }
 
 // Families maps files to a family name.
@@ -241,6 +243,10 @@ func Parse(b []byte) (*Lexicon, error) {
 		"path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
 		"route_head_calls": set(r.RouteHeadCalls), "mount_callers": set(r.MountCallers), "path_wrappers": set(r.PathWrappers),
 		"scope_prefix_args": set(r.ScopePrefixArgs), "derive_calls": set(r.DeriveCalls), "own_prefix_calls": set(r.OwnPrefixCalls),
+		"verb_path_calls": set(r.VerbPathCalls), "mount_wrappers": set(r.MountWrappers), "verbless_calls": set(r.VerblessCalls),
+		"slashless_exts": set(r.SlashlessExts), "route_receivers": set(r.RouteReceivers), "include_calls": set(r.IncludeCalls), "replace_mounts": set(r.ReplaceMounts),
+		"symbol_path_exts": set(r.SymbolPathExts), "prefix_head_calls": set(r.PrefixHeadCalls), "sub_router_ctors": set(r.SubRouterCtors), "file_calls": set(r.FileCalls),
+		"viewset_registers": set(r.Viewsets.Registers), "root_routers": set(r.Viewsets.RootRouters),
 	}
 	r.verbWord, r.verbMeth = map[string]string{}, map[string]string{}
 	for v, ws := range r.VerbWords {
@@ -560,9 +566,85 @@ type ObjectKeys struct {
 
 // ImplicitRoute is a route a call registers by itself.
 type ImplicitRoute struct {
-	Call   string `yaml:"call"`
-	Key    string `yaml:"key"`
-	Method string `yaml:"method"`
+	Call     string `yaml:"call"`
+	Receiver string `yaml:"receiver"` // the call's qualifier, "" for any
+	Key      string `yaml:"key"`      // the option that names the path
+	Default  string `yaml:"default"`  // the path when the call names none
+	Method   string `yaml:"method"`
+	// Bare: the route is served outside the unit-wide prefixes (a GraphQL endpoint under no global prefix).
+	Bare bool `yaml:"bare"`
+}
+
+// PathToken is a placeholder of a path written in an annotation that stands for a name the code gives
+// elsewhere: the type's name (`[controller]`), the method's, a version an annotation states.
+type PathToken struct {
+	Token string   `yaml:"token"`
+	From  string   `yaml:"from"` // type | method | annot
+	Strip []string `yaml:"strip"`
+	Lower bool     `yaml:"lower"`
+	Annot string   `yaml:"annot"`
+	// TrimSuffix is cut off the annotation's value, Prefix put before it.
+	TrimSuffix string `yaml:"trim_suffix"`
+	Prefix     string `yaml:"prefix"`
+}
+
+// ResourceRoute is one route of a resource action.
+type ResourceRoute struct {
+	Verb string `yaml:"verb"`
+	Path string `yaml:"path"`
+}
+
+// ResourceRow: calls that register the conventional routes of a named resource, the routes of each
+// action, and the actions registered when the call names none.
+type ResourceRow struct {
+	Calls   []string                   `yaml:"calls"`
+	Exts    []string                   `yaml:"exts"`
+	Actions map[string][]ResourceRoute `yaml:"actions"`
+	Default []string                   `yaml:"default"`
+}
+
+// ResourceFilters name the keyword argument or chained call that narrows a resource's actions.
+type ResourceFilters struct {
+	Only   string `yaml:"only"`
+	Except string `yaml:"except"`
+}
+
+// RouteFileRow: a call whose keyword arguments name route files and give each its prefix
+// (`withRouting(api: 'routes/api.php')`), a key that overrides the prefix, a key that is a route of its own.
+type RouteFileRow struct {
+	Call       string            `yaml:"call"`
+	Prefixes   map[string]string `yaml:"prefixes"` // file key -> default prefix
+	PrefixKeys map[string]string `yaml:"prefix_keys"`
+	RouteKey   string            `yaml:"route_key"`
+	RouteVerb  string            `yaml:"route_verb"`
+}
+
+// ViewsetAction is the route a conventional method name stands for.
+type ViewsetAction struct {
+	Verb   string `yaml:"verb"`
+	Detail bool   `yaml:"detail"`
+}
+
+// Viewsets is the convention of a type that serves a resource through named methods and is
+// registered on a router under one prefix: the methods its base classes provide, the methods
+// it defines, the decorator that adds a route, the routers that add a root route.
+type Viewsets struct {
+	Registers       []string                 `yaml:"registers"`
+	Actions         map[string]ViewsetAction `yaml:"actions"`
+	Bases           map[string][]string      `yaml:"bases"`
+	DetailParam     string                   `yaml:"detail_param"`
+	LookupKeys      []string                 `yaml:"lookup_keys"`
+	ActionDecorator string                   `yaml:"action_decorator"`
+	RootRouters     []string                 `yaml:"root_routers"`
+	RootOff         string                   `yaml:"root_off"`
+}
+
+// ModuleManifest names the file that states the module path of the directory it stands in
+// (go.mod `module x`), and the pattern that reads it; an import path that starts with the
+// module path names a directory below the manifest's.
+type ModuleManifest struct {
+	File    string `yaml:"file"`
+	Pattern string `yaml:"pattern"`
 }
 
 // Routes is the routes section.
@@ -582,6 +664,24 @@ type Routes struct {
 	RouteObjectKeys  ObjectKeys          `yaml:"route_object_keys"`
 	DeriveCalls      []string            `yaml:"derive_calls"`
 	OwnPrefixCalls   []string            `yaml:"own_prefix_calls"`
+	VerbPathCalls    []string            `yaml:"verb_path_calls"`
+	MountWrappers    []string            `yaml:"mount_wrappers"`
+	VerblessCalls    []string            `yaml:"verbless_calls"`
+	SlashlessExts    []string            `yaml:"slashless_exts"`
+	RouteReceivers   []string            `yaml:"route_receivers"`
+	IncludeCalls     []string            `yaml:"include_calls"`
+	ReplaceMounts    []string            `yaml:"replace_mounts"`
+	Viewsets         Viewsets            `yaml:"viewsets"`
+	SymbolPathExts   []string            `yaml:"symbol_path_exts"`
+	PrefixHeadCalls  []string            `yaml:"prefix_head_calls"`
+	SubRouterCtors   []string            `yaml:"sub_router_ctors"`
+	FileCalls        []string            `yaml:"file_calls"`
+	Resources        []ResourceRow       `yaml:"resources"`
+	ResourceBlocks   map[string]string   `yaml:"resource_blocks"`
+	ResourceFilters  ResourceFilters     `yaml:"resource_filters"`
+	RouteFiles       []RouteFileRow      `yaml:"route_files"`
+	PathTokens       []PathToken         `yaml:"path_tokens"`
+	ModuleManifests  []ModuleManifest    `yaml:"module_manifests"`
 	FilesystemRoutes []FSRoute           `yaml:"filesystem_routes"`
 	PathParamSyntax  ParamSyntax         `yaml:"path_param_syntax"`
 	ImplicitRoutes   []ImplicitRoute     `yaml:"implicit_routes"`

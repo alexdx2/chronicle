@@ -1,0 +1,315 @@
+package scan
+
+import (
+	"path"
+	"regexp"
+	"strings"
+
+	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
+)
+
+// References of the route engine: how a name written in a mounting call (or a
+// call that hands a router on) reaches the scope it stands for. A name is a
+// variable of the file, a type, a function, or a member of a module the file
+// imports. Modules are found through the code index's import resolution and,
+// for a module path that starts with the module path a manifest states (the
+// lexicon's module_manifests), through the directory of that manifest.
+
+// readManifests reads the module path every module manifest states.
+func (b *routeBuilder) readManifests(root string, files []string) {
+	for _, mm := range b.lx.Routes.ModuleManifests {
+		re, err := regexp.Compile(mm.Pattern)
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if path.Base(f) != mm.File {
+				continue
+			}
+			raw, ok := readSmall(root, f)
+			if !ok {
+				continue
+			}
+			if m := re.FindSubmatch(raw); m != nil {
+				b.modRoots[path.Dir(f)] = string(m[1])
+			}
+		}
+	}
+}
+
+// moduleFiles maps an import specifier to the repository files it names.
+func (b *routeBuilder) moduleFiles(from, spec string) []string {
+	if b.code == nil || spec == "" {
+		return nil
+	}
+	for dir, mod := range b.modRoots {
+		if spec == mod || strings.HasPrefix(spec, mod+"/") {
+			rel := strings.TrimPrefix(strings.TrimPrefix(spec, mod), "/")
+			if dir != "." {
+				rel = path.Join(dir, rel)
+			}
+			var out []string
+			for _, f := range b.code.Files {
+				if path.Dir(f) == path.Clean(rel) {
+					out = append(out, f)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return b.code.ResolveImport(from, spec)
+}
+
+// importedFiles lists the files a name of file's imports stands for: a module
+// named by the import's own last element, a name the import lists (a submodule
+// first, then the module itself).
+func (b *routeBuilder) importedFiles(rf *routeFile, name string) []string {
+	return b.importedFilesOf(rf.path, name)
+}
+
+func (b *routeBuilder) importedFilesOf(file, name string) []string {
+	if b.code == nil || name == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(fs []string) {
+		for _, f := range fs {
+			if !seen[f] && f != file {
+				seen[f] = true
+				out = append(out, f)
+			}
+		}
+	}
+	for _, im := range b.code.ImportsOf(file) {
+		listed := false
+		want := name
+		if orig, ok := im.As[name]; ok {
+			want = orig
+		}
+		for _, n := range im.Names {
+			if n == name || n == want {
+				listed = true
+			}
+		}
+		tail := im.Path
+		if i := strings.LastIndexAny(tail, "./:\\"); i >= 0 && i < len(tail)-1 {
+			tail = tail[i+1:]
+		}
+		switch {
+		case listed:
+			sep := "."
+			if strings.Contains(im.Path, "/") {
+				sep = "/"
+			}
+			if fs := b.moduleFiles(file, strings.TrimRight(im.Path, "./")+sep+want); len(fs) > 0 {
+				add(fs)
+				continue
+			}
+			add(b.moduleFiles(file, im.Path))
+		case tail == name:
+			add(b.moduleFiles(file, im.Path))
+		}
+	}
+	return out
+}
+
+func fileIn(files []string, f string) bool {
+	for _, x := range files {
+		if x == f {
+			return true
+		}
+	}
+	return false
+}
+
+// declsFor finds the function declarations a call may name. A qualified call
+// looks in the files its qualifier imports; a bare name prefers the file, then
+// the directory (a package), then what the file imports, then the only
+// declaration of that name.
+func (b *routeBuilder) declsFor(rf *routeFile, callee []string) []funcDecl {
+	if len(callee) == 0 {
+		return nil
+	}
+	name := callee[len(callee)-1]
+	all := b.funcDecls[name]
+	if len(all) == 0 {
+		return nil
+	}
+	pick := func(keep func(funcDecl) bool) []funcDecl {
+		var out []funcDecl
+		for _, d := range all {
+			if keep(d) {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	if len(callee) >= 2 {
+		if fs := b.importedFiles(rf, callee[len(callee)-2]); len(fs) > 0 {
+			if out := pick(func(d funcDecl) bool { return fileIn(fs, d.file) }); len(out) > 0 {
+				return out
+			}
+		}
+	}
+	if out := pick(func(d funcDecl) bool { return d.file == rf.path }); len(out) == 1 {
+		return out
+	}
+	if out := pick(func(d funcDecl) bool { return path.Dir(d.file) == path.Dir(rf.path) }); len(out) == 1 {
+		return out
+	}
+	if fs := b.importedFiles(rf, name); len(fs) > 0 {
+		if out := pick(func(d funcDecl) bool { return fileIn(fs, d.file) }); len(out) == 1 {
+			return out
+		}
+	}
+	if len(all) == 1 {
+		return all
+	}
+	return nil
+}
+
+var qualRefRe = regexp.MustCompile(`^(?:new\s+)?([A-Za-z_$][\w$]*)\s*(?:\.|::)\s*([A-Za-z_$][\w$]*)\s*(?:\(\s*\))?$`)
+
+// qualifiedTarget reads `q.name`, `q.name()`: a member of an imported module.
+func (b *routeBuilder) qualifiedTarget(r routeRef) (int, bool) {
+	m := qualRefRe.FindStringSubmatch(strings.TrimSpace(r.text))
+	if m == nil {
+		return 0, false
+	}
+	rf := b.files[r.file]
+	if rf == nil {
+		return 0, false
+	}
+	fs := b.importedFiles(rf, m[1])
+	if len(fs) == 0 {
+		return 0, false
+	}
+	for _, d := range b.funcDecls[m[2]] {
+		if fileIn(fs, d.file) {
+			if f2 := b.files[d.file]; f2 != nil {
+				return b.funcNode(f2, d.scope), true
+			}
+		}
+	}
+	for _, f := range fs {
+		if n, ok := b.exportNodeNamed(f, m[2]); ok {
+			return n, true
+		}
+	}
+	for _, tn := range b.typeNodes[m[2]] {
+		if b.m.Nodes[tn].File != "" && fileIn(fs, b.m.Nodes[tn].File) {
+			return tn, true
+		}
+	}
+	return 0, false
+}
+
+// exportNodeNamed is the router a module exposes under a name: a variable or a function of that name.
+func (b *routeBuilder) exportNodeNamed(file, name string) (int, bool) {
+	rf := b.files[file]
+	if rf == nil {
+		return 0, false
+	}
+	for _, v := range b.varsOf[file] {
+		if b.m.Nodes[v].Name == name {
+			return v, true
+		}
+	}
+	if n, ok := b.funcBound(rf, name); ok {
+		return n, true
+	}
+	return 0, false
+}
+
+// routerArgs lists the scopes of the variables a call passes (a router handed to a function).
+func (b *routeBuilder) routerArgs(rf *routeFile, c lexis.Call) []int {
+	var out []int
+	// an extension method is called on the router it extends: `api.MapOrders()`
+	if len(c.Callee) >= 2 {
+		if ds, ok := rf.findDecl(c.Scope, c.Callee[len(c.Callee)-2]); ok && len(c.Callee) == 2 {
+			out = append(out, b.varNode(rf, ds, c.Callee[0]))
+		}
+	}
+	for _, a := range c.Args {
+		t := strings.TrimSpace(a.Text)
+		if !identRe.MatchString(t) {
+			continue
+		}
+		if ds, ok := rf.findDecl(c.Scope, t); ok {
+			out = append(out, b.varNode(rf, ds, t))
+		}
+	}
+	return out
+}
+
+var identRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
+
+// wrapperMount reads an argument that wraps a handler under a prefix:
+// `StripPrefix("/v3", inner)`: the prefix and the text of the handler.
+func (b *routeBuilder) wrapperMount(rf *routeFile, a lexis.Arg) (*graph.RoutePath, string, bool) {
+	for _, c := range rf.f.Calls {
+		if c.Decl || c.Off != a.Off || c.End != a.End && c.End > a.End || !b.lx.RouteWord("mount_wrappers", c.Name()) || len(c.Args) < 2 {
+			continue
+		}
+		p := b.pathOfArg(rf, c.Args[0])
+		if p == nil {
+			return nil, "", false
+		}
+		return p, strings.TrimSpace(c.Args[len(c.Args)-1].Text), true
+	}
+	return nil, "", false
+}
+
+// moduleVarNode is the scope of a router a module declares at its top level.
+func (b *routeBuilder) moduleVarNode(file, name string) int {
+	key := file + "#var#0#" + name
+	if id, ok := b.nodes[key]; ok {
+		return id
+	}
+	id := b.node(key, graph.RouteNode{File: file, Kind: "var", Name: name})
+	b.varsOf[file] = append(b.varsOf[file], id)
+	return id
+}
+
+// importedVar follows a name the file imports to the module that declares it (through re-exports).
+func (b *routeBuilder) importedVar(file, name string, depth int) (int, bool) {
+	if b.code == nil || depth > 3 {
+		return 0, false
+	}
+	orig := name
+	for _, im := range b.code.ImportsOf(file) {
+		if o, ok := im.As[name]; ok {
+			orig = o
+		}
+	}
+	for _, f := range b.importedFilesOf(file, name) {
+		for _, d := range b.code.DefsNamed(orig) {
+			if d.File == f && !d.Local && d.Recv == "" {
+				return b.moduleVarNode(f, orig), true
+			}
+		}
+	}
+	for _, f := range b.importedFilesOf(file, name) {
+		if n, ok := b.importedVar(f, orig, depth+1); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// recvVar is the scope a receiver name stands for: a variable of the file, or a router imported from another module.
+func (b *routeBuilder) recvVar(rf *routeFile, scope int, name string) (int, bool) {
+	if ds, ok := rf.findDecl(scope, name); ok {
+		return b.varNode(rf, ds, name), true
+	}
+	for _, p := range rf.f.Scopes[scope].Params {
+		if p == name {
+			return 0, false
+		}
+	}
+	return b.importedVar(rf.path, name, 0)
+}

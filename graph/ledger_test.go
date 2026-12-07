@@ -90,23 +90,28 @@ func TestLedger_PrecisionDispositions(t *testing.T) {
 		}
 		wantLedger(t, g, CodeKept, OutcomeKept, "src/Real.ts")
 	})
-	t.Run("a route collector's drop", func(t *testing.T) {
+	t.Run("a claim no site backs", func(t *testing.T) {
 		const f = "src/Router.ts"
 		writeTree(t, map[string]string{f: "app.get('/real', h)\n"})
-		cfg := &ConfigHosts{}
-		cfg.AddRouteDrop(RouteDrop{File: f, Method: "GET", Paths: []string{"/ghost"}, Reason: "a client path"})
+		cfg := &ConfigHosts{RouteModel: &RouteModel{
+			Nodes: []RouteNode{{File: f, Kind: "var", Name: "app"}},
+			Sites: []RouteSite{{File: f, Line: 1, Text: "app.get('/real', h)", Node: 0, Verbs: []string{"GET"}, Local: &RoutePath{Text: "/real"}}},
+		}}
 		g, _, _ := resolveFiles(t, cfg, srcFacts{f, []Fact{ep("GET", "/ghost"), ep("GET", "/real")}})
-		wantLedger(t, g, CodeRouteDrop, OutcomeDropped, f)
+		wantLedger(t, g, CodeRouteNoSite, OutcomeDropped, f)
 		wantLedger(t, g, CodeKept, OutcomeKept, f)
 	})
 	t.Run("a prefix joined to the path", func(t *testing.T) {
 		const f = "src/main/java/Ctl.java"
 		writeTree(t, map[string]string{f: "@RestController\npublic class Ctl {\n  @GetMapping(\"/orders\")\n  public void list() {}\n}\n"})
-		cfg := &ConfigHosts{}
+		cfg := &ConfigHosts{RouteModel: &RouteModel{
+			Nodes: []RouteNode{{File: f, Kind: "type", Name: "Ctl"}},
+			Sites: []RouteSite{{File: f, Line: 3, Text: "@GetMapping(\"/orders\")", Node: 0, Verbs: []string{"GET"}, Local: &RoutePath{Text: "/orders"}}},
+		}}
 		cfg.AddRoutePrefix(RoutePrefix{Layer: RouteLayerContext, Dir: "src", Prefix: "/api",
 			Sites: []PrefixSite{{File: "src/main/resources/application.properties", Line: 1, Text: "server.servlet.context-path=/api"}}})
 		g, _, _ := resolveFiles(t, cfg, srcFacts{f, []Fact{ep("GET", "/orders")}})
-		r := wantLedger(t, g, CodePrefixApplied, OutcomeRewritten, f)
+		r := wantLedger(t, g, CodeRouteComposed, OutcomeRewritten, f)
 		if !strings.Contains(r.Detail, "/api") {
 			t.Errorf("detail: %q", r.Detail)
 		}

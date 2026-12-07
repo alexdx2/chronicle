@@ -36,6 +36,9 @@ type RouteNode struct {
 	// router created with a prefix); Site is the line that writes it.
 	Own     *RoutePath
 	OwnSite PrefixSite
+	// Sub: the scope is a sub-router (made by a constructor that only builds a part of an
+	// application): it serves its routes only where something mounts it.
+	Sub bool
 }
 
 // RouteSite is a place that registers a route.
@@ -62,6 +65,8 @@ type RouteSite struct {
 	// Serve is the line that serves the route when it is not the site's own
 	// (an override of a generated interface method).
 	Serve *PrefixSite
+	// Bare: the route is served outside the unit-wide prefixes.
+	Bare bool
 	// Annot names the annotation that registered the site (only_annots rows of
 	// the unit prefixes), "" for a call.
 	Annot string
@@ -124,6 +129,8 @@ type RootChain struct {
 	Sites []PrefixSite
 	// Reached: a mount or a prefix of the scope's own took part.
 	Reached bool
+	// Mounted: the scope was reached through a mount (not a root, not only its own prefix).
+	Mounted bool
 }
 
 const maxRouteDepth = 12
@@ -159,7 +166,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			}
 		}
 		for _, b := range bases {
-			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true}
+			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: true}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
 			if !mt.Replace && ownOK {
 				ch.Own = ownSegs

@@ -575,3 +575,20 @@ func (c *routeCtx) collectNginxUpstreams(f routeScanFile) {
 		}
 	}
 }
+
+// matchBrace is the offset of the brace that closes the one opened at open (len(src) when none does).
+func matchBrace(src string, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(src)
+}

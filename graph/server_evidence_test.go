@@ -170,8 +170,8 @@ func TestBadPrefixValue(t *testing.T) {
 		t.Fatalf("each refusal has a note, got %d: %+v", len(c.RouteNotes), c.RouteNotes)
 	}
 	c.AddRoutePrefix(RoutePrefix{Framework: "node", Layer: RouteLayerMount, Files: []string{"src/a.ts"}, Prefix: "/api"})
-	if got := c.ApplyRoutePrefix("src/a.ts", "/me").Path; got != "/api/me" {
-		t.Fatalf("literal prefix: %q", got)
+	if got, _ := c.choosePrefixes("src/a.ts"); len(got) != 1 || got[0].Prefix != "/api" {
+		t.Fatalf("literal prefix: %+v", got)
 	}
 }
 

@@ -7460,10 +7460,7 @@ func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fil
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	files = g.injectDeclaredCalls(files, idx, seen, domainKey)
 	files = g.matchCallSites(files, idx, seen, domainKey)
-	g.dropRouteEndpoints(files)
-	files = g.injectRouteEndpoints(files, idx, seen, domainKey)
 	files = g.applyRouteModel(files, idx, seen, domainKey)
-	g.applyRoutePrefixes(files)
 	if len(g.domainConfig.Uses) == 0 {
 		return files
 	}

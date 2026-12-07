@@ -63,7 +63,9 @@ type CodeImport struct {
 	File  string
 	Path  string
 	Names []string
-	Line  int
+	// As maps a local alias to the exported name.
+	As   map[string]string
+	Line int
 }
 
 // CodeIndex is the repository's code index.
@@ -326,7 +328,7 @@ func (x *CodeIndex) AddFile(f *lexis.File, types indexTypes) {
 		}
 	}
 	for _, im := range f.Imports {
-		x.Imports = append(x.Imports, CodeImport{File: f.Path, Path: im.Path, Names: im.Names, Line: im.Line})
+		x.Imports = append(x.Imports, CodeImport{File: f.Path, Path: im.Path, Names: im.Names, As: im.As, Line: im.Line})
 	}
 	add := func(a lexis.Assign, class, expr string, line int, str int) {
 		d := CodeDef{File: f.Path, Class: class, Name: a.Name, Recv: a.Recv, Kind: a.Kind, Line: line, Scope: a.Scope,

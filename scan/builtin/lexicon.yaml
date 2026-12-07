@@ -92,10 +92,12 @@ families_syntax:
   python:
     line: ["#"]
   ruby:
+    command_calls: true
     line: ["#"]
     block: [["=begin", "=end"]]
     interp: {'"': hash_brace, "`": hash_brace}
   elixir:
+    command_calls: true
     line: ["#"]
     interp: {'"': hash_brace}
   hash:
@@ -237,14 +239,14 @@ calls:
 routes:
   # File extensions the route engine reads. A family migrates by joining this list; the
   # per-framework collectors of the others keep their own files until their deletion.
-  engine_exts: [.java, .kt, .kts, .scala, .groovy, .ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
+  engine_exts: [.java, .kt, .kts, .scala, .groovy, .ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts, .go, .rs, .py, .rb, .ex, .exs, .php, .cs]
   # A word that is an HTTP verb, by verb. `ANY` words register every verb.
   verb_words:
-    GET: [get, Get, GET]
-    POST: [post, Post, POST]
-    PUT: [put, Put, PUT]
-    PATCH: [patch, Patch, PATCH]
-    DELETE: [delete, Delete, DELETE, del]
+    GET: [get, Get, GET, MapGet]
+    POST: [post, Post, POST, MapPost]
+    PUT: [put, Put, PUT, MapPut]
+    PATCH: [patch, Patch, PATCH, MapPatch]
+    DELETE: [delete, Delete, DELETE, del, MapDelete]
     HEAD: [head, Head, HEAD]
     OPTIONS: [options, Options, OPTIONS]
     ANY: [all, All, ALL, any, Any, ANY]
@@ -271,7 +273,100 @@ routes:
   route_head_calls: [route, Route]
   # A verb word as the callee name registers a route when its first argument is a path.
   # A call that mounts: a path or a prefix option, and the routers / lambdas it holds.
-  mount_callers: [use, mount, Mount, nest, include, include_router, register, register_blueprint, route, Route, Group, MapGroup, group, scope, namespace, router]
+  mount_callers: [use, mount, Mount, nest, include, include_router, register, register_blueprint, route, Route, Group, MapGroup, group, scope, namespace, router, Handle, merge, member, collection]
+  # A registrar whose first argument is "VERB /path": mux.HandleFunc("GET /x", h).
+  verb_path_calls: [Handle, HandleFunc]
+  # A call that carries the prefix and the handler: StripPrefix("/v3", inner).
+  mount_wrappers: [StripPrefix]
+  # A registrar with a path and a handler and no verb of its own.
+  verbless_calls: [path, re_path, url, add_url_rule, add_route]
+  # A call whose handler argument is another module's route table: path("api/", include("app.urls")).
+  include_calls: [include]
+  # A mount whose own prefix replaces the one the mounted router was created with.
+  replace_mounts: [register_blueprint]
+  # Words that name a path as a symbol (`namespace :api`, `post :close`).
+  symbol_path_exts: [.rb]
+  # A chained call that gives the prefix of the group it heads: Route::prefix('v1')->group(...).
+  prefix_head_calls: [prefix]
+  # Constructors of a part of an application: what such an object registers is served only where it is mounted.
+  sub_router_ctors: [Router, APIRouter, Blueprint]
+  # A call that names a route file of the repository: group(base_path('routes/api.php')).
+  file_calls: [base_path]
+  # A call that registers the conventional routes of a named resource.
+  resources:
+    - calls: [resources]
+      exts: [.rb, .ex, .exs]
+      default: [index, new, create, show, edit, update, destroy]
+      actions:
+        index: [{verb: GET, path: ""}]
+        new: [{verb: GET, path: /new}]
+        create: [{verb: POST, path: ""}]
+        show: [{verb: GET, path: "/{id}"}]
+        edit: [{verb: GET, path: "/{id}/edit"}]
+        update: [{verb: PATCH, path: "/{id}"}, {verb: PUT, path: "/{id}"}]
+        destroy: [{verb: DELETE, path: "/{id}"}]
+    - calls: [apiResource, apiResources]
+      exts: [.php]
+      default: [index, store, show, update, destroy]
+      actions:
+        index: [{verb: GET, path: ""}]
+        store: [{verb: POST, path: ""}]
+        show: [{verb: GET, path: "/{id}"}]
+        update: [{verb: PUT, path: "/{id}"}, {verb: PATCH, path: "/{id}"}]
+        destroy: [{verb: DELETE, path: "/{id}"}]
+    - calls: [resource]
+      exts: [.php]
+      default: [index, create, store, show, edit, update, destroy]
+      actions:
+        index: [{verb: GET, path: ""}]
+        create: [{verb: GET, path: /create}]
+        store: [{verb: POST, path: ""}]
+        show: [{verb: GET, path: "/{id}"}]
+        edit: [{verb: GET, path: "/{id}/edit"}]
+        update: [{verb: PUT, path: "/{id}"}, {verb: PATCH, path: "/{id}"}]
+        destroy: [{verb: DELETE, path: "/{id}"}]
+  # Blocks inside a resource that scope their routes: the prefix each adds.
+  resource_blocks: {member: "{id}", collection: ""}
+  # Narrowing the actions: a keyword argument (`only: [:index]`) or a chained call (`->only([...])`).
+  resource_filters: {only: only, except: except}
+  # A call whose keyword arguments name route files, each with the prefix it is served under.
+  route_files:
+    - {call: withRouting, prefixes: {api: api, web: ""}, prefix_keys: {api: apiPrefix}, route_key: health, route_verb: GET}
+  # Placeholders of a route path that the code names elsewhere.
+  path_tokens:
+    - {token: "[controller]", from: type, strip: [Controller], lower: true}
+    - {token: "[action]", from: method, lower: true}
+    - {token: "{version:apiVersion}", from: annot, annot: ApiVersion, trim_suffix: ".0", prefix: ""}
+  # A type registered on a router under a prefix serves its conventional methods (a resource).
+  viewsets:
+    registers: [register]
+    actions:
+      list: {verb: GET}
+      create: {verb: POST}
+      retrieve: {verb: GET, detail: true}
+      update: {verb: PUT, detail: true}
+      partial_update: {verb: PATCH, detail: true}
+      destroy: {verb: DELETE, detail: true}
+    bases:
+      ModelViewSet: [list, create, retrieve, update, partial_update, destroy]
+      ReadOnlyModelViewSet: [list, retrieve]
+      ListModelMixin: [list]
+      CreateModelMixin: [create]
+      RetrieveModelMixin: [retrieve]
+      UpdateModelMixin: [update, partial_update]
+      DestroyModelMixin: [destroy]
+    detail_param: pk
+    lookup_keys: [lookup_field, lookup_url_kwarg]
+    action_decorator: action
+    root_routers: [DefaultRouter]
+    root_off: include_root_view
+  # Extensions whose route paths may be written without the leading slash, and the
+  # receivers of the registrars that do so.
+  slashless_exts: [.py, .rb, .php, .ex, .exs]
+  route_receivers: [Route, router, Router]
+  # The module path a manifest states: an import path under it names a directory below the manifest's.
+  module_manifests:
+    - {file: go.mod, pattern: '(?m)^module\s+(\S+)'}
   # A call that wraps a path predicate: nest(path("/api"), ...).
   path_wrappers: [path, pathPrefix, Path]
   # Keys of an options object or keyword arguments that hold a scope's prefix.
@@ -289,7 +384,8 @@ routes:
   # Segment spellings of a filesystem route: [id] -> {id}, [...rest] -> {rest}, (group) -> nothing.
   path_param_syntax: {open: "[", close: "]", rest: "...", group_open: "(", group_close: ")"}
   # A route the program registers without naming it (health endpoints of a bootstrap call).
-  implicit_routes: []
+  implicit_routes:
+    - {call: forRoot, receiver: GraphQLModule, key: path, default: /graphql, method: POST, bare: true}
   graphql_endpoint: {default_path: /graphql, method: POST}
   # Prefixes written outside the route files.
   unit_prefix:
@@ -310,6 +406,7 @@ routes:
     # A call whose first argument is a prefix of every route of its application (dir of the file),
     # with an options object that may exclude paths.
     calls:
+      - {name: UsePathBase, layer: context, framework: aspnet-pathbase, exts: [.cs]}
       - {name: setGlobalPrefix, layer: context, framework: nestjs, exclude_key: exclude, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
     # A call that turns on URI versioning and an annotation key that pins a type's version.
     versioning: {call: enableVersioning, type_key: type, type_values: [URI], prefix_key: prefix, default_key: defaultVersion, type_annot_key: version, method_annot: Version, framework: nestjs-version, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}

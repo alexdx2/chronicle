@@ -79,19 +79,12 @@ type ConfigHosts struct {
 	AppNames []AppName
 	// RoutePrefixes are the route prefixes declared outside the file that
 	// holds the routes (context paths, global prefixes, mounted routers), each
-	// with the line that declares it; RouteRewrites and RouteProps resolve
+	// with the line that declares it; RouteProps resolve
 	// tokens of an in-file path; RouteNotes say what was left alone and why
 	// (see route_prefixes.go).
 	RoutePrefixes []RoutePrefix
-	RouteRewrites []RouteRewrite
 	RouteProps    []RouteProp
 	RouteNotes    []RouteNote
-	// RouteEndpoints are endpoints composed from several declarations (a
-	// sub-resource locator, a DRF router registration, an interface mapping)
-	// and RouteDrops the model endpoint facts those declarations show to be no
-	// route (see route_endpoints.go).
-	RouteEndpoints []RouteEndpoint
-	RouteDrops     []RouteDrop
 	// RouteModel is the route engine's model: sites, scopes and mounts (routes_model.go).
 	RouteModel *RouteModel
 	// StringConsts are the string constants whose value looks like a channel

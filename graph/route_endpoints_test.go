@@ -24,44 +24,51 @@ func TestResolver_ComposedRouteEndpoint(t *testing.T) {
 		RoutePrefix{Framework: "jaxrs-war", Layer: RouteLayerContext, Files: []string{"res/Documents.java"}, Prefix: "/claims", Sites: []PrefixSite{{File: "res/jboss-web.xml", Line: 2, Text: "<context-root>/claims</context-root>"}}},
 		RoutePrefix{Framework: "jaxrs", Layer: RouteLayerApp, Files: []string{"res/Documents.java"}, Prefix: "/api", Sites: []PrefixSite{{File: "res/App.java", Line: 4, Text: `@ApplicationPath("/api")`}}},
 	)
-	cfg.AddRouteEndpoint(RouteEndpoint{File: "res/Documents.java", Line: 3, Method: "GET", Path: "/claims/{claimId}/documents", Text: "@GET",
-		Sites: []PrefixSite{{File: "res/Claims.java", Line: 9, Text: `@Path("{claimId}/documents")`}}})
-	cfg.AddRouteEndpoint(RouteEndpoint{File: "res/Documents.java", Line: 8, Method: "POST", Path: "/claims/{claimId}/documents", Text: "@POST"})
+	cfg.RouteModel = &RouteModel{
+		Nodes:  []RouteNode{{File: "res/Documents.java", Kind: "type", Name: "Documents"}, {File: "res/Claims.java", Kind: "type", Name: "Claims", Own: rp("claims")}},
+		Mounts: []RouteMount{{From: 1, To: 0, Prefix: rp("{claimId}/documents"), Site: PrefixSite{File: "res/Claims.java", Line: 9, Text: `@Path("{claimId}/documents")`}}},
+		Sites: []RouteSite{
+			{File: "res/Documents.java", Line: 3, Text: "@GET", Node: 0, Verbs: []string{"GET"}, NeedsMount: true},
+			{File: "res/Documents.java", Line: 8, Text: "@POST", Node: 0, Verbs: []string{"POST"}, NeedsMount: true},
+		},
+	}
 	_, s, _ := resolveFiles(t, cfg, srcFacts{"res/Documents.java", []Fact{}})
 	wantOnly(t, "endpoints", endpointKeys(t, s),
 		"contract:endpoint:demo:get:/claims/api/claims/:claimid/documents",
 		"contract:endpoint:demo:post:/claims/api/claims/:claimid/documents")
 }
 
-// The model's fact for a router mount, a locator or an interface-implementing
-// controller is dropped; its other facts stay, and so do the facts of other files.
-func TestResolver_DroppedModelEndpoints(t *testing.T) {
-	cfg := &ConfigHosts{}
-	cfg.AddRouteDrop(RouteDrop{File: "srv/router.go", Method: "ANY", Paths: []string{"/geo", "/api/geo"}})
-	cfg.AddRouteDrop(RouteDrop{File: "srv/router.go", LineFrom: 24, LineTo: 25})
-	cfg.AddRouteDrop(RouteDrop{File: "ctl/Policies.java", All: true})
+// A model endpoint no registration site backs is dropped; its other facts stay, the
+// non-HTTP ones too.
+func TestResolver_ClaimsWithNoSiteAreDropped(t *testing.T) {
+	cfg := &ConfigHosts{RouteModel: &RouteModel{
+		Nodes: []RouteNode{{File: "srv/router.go", Kind: "var", Name: "r"}},
+		Sites: []RouteSite{
+			{File: "srv/router.go", Line: 22, Text: `r.Get("/healthz", h)`, Node: 0, Verbs: []string{"GET"}, Local: rp("/healthz")},
+			{File: "srv/router.go", Line: 31, Text: `r.Get("/geo", h)`, Node: 0, Verbs: []string{"GET"}, Local: rp("/geo")},
+		},
+	}}
 	_, s, _ := resolveFiles(t, cfg,
 		srcFacts{"srv/router.go", []Fact{
-			{Kind: "endpoint", Method: "ANY", Target: "/api/geo", FromType: "service", Line: 24},
+			{Kind: "endpoint", Method: "ANY", Target: "/api/geo", FromType: "service", Line: 24}, // a Mount call
 			{Kind: "endpoint", Method: "ANY", Target: "/geo", FromType: "service", Line: 30},
 			{Kind: "endpoint", Method: "GET", Target: "/healthz", FromType: "service", Line: 22},
 			{Kind: "endpoint", Method: "GET", Target: "/geo", FromType: "service", Line: 31}, // a real GET /geo is not a mount
 		}},
 		srcFacts{"ctl/Policies.java", []Fact{{Kind: "endpoint", Method: "GET", Target: "/insurance/policy/{id}", FromType: "controller"}}},
-		srcFacts{"other/A.go", []Fact{{Kind: "endpoint", Method: "ANY", Target: "/api/geo", FromType: "service"}}},
 	)
 	wantOnly(t, "endpoints", endpointKeys(t, s),
-		"contract:endpoint:demo:any:/api/geo", // other/A.go: another file is not touched
 		"contract:endpoint:demo:get:/geo",
 		"contract:endpoint:demo:get:/healthz")
 }
 
-// A composed endpoint is a fact of its declaring line: the evidence asserts the
+// A route the engine adds is a fact of its declaring line: the evidence asserts the
 // text of that line, and each site that composes the path is a second row.
 func TestResolver_ComposedRouteEvidence(t *testing.T) {
-	cfg := &ConfigHosts{}
-	cfg.AddRouteEndpoint(RouteEndpoint{File: "crm/urls.py", Line: 6, Method: "GET", Path: "/customers", Text: `router.register("customers", CustomerViewSet)`,
-		Sites: []PrefixSite{{File: "crm/views.py", Line: 12, Text: "@action(detail=True)"}}})
+	cfg := &ConfigHosts{RouteModel: &RouteModel{
+		Nodes: []RouteNode{{File: "crm/urls.py", Kind: "var", Name: "router", Own: rp("customers"), OwnSite: PrefixSite{File: "crm/views.py", Line: 12, Text: "@action(detail=True)"}}},
+		Sites: []RouteSite{{File: "crm/urls.py", Line: 6, Text: `router.register("customers", CustomerViewSet)`, Node: 0, Verbs: []string{"GET"}, Local: rp("")}},
+	}}
 	_, s, _ := resolveFiles(t, cfg, srcFacts{"crm/urls.py", []Fact{}})
 	edges, _ := s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
 	if len(edges) != 1 {
@@ -79,18 +86,5 @@ func TestResolver_ComposedRouteEvidence(t *testing.T) {
 	}
 	if !own || !site {
 		t.Errorf("evidence rows: own=%v site=%v in %+v", own, site, evs)
-	}
-}
-
-func TestApplyRoutePrefixExact(t *testing.T) {
-	tbl := prefixTable(
-		RoutePrefix{Layer: RouteLayerContext, Dir: ".", Prefix: "/claims", Sites: []PrefixSite{site}},
-		RoutePrefix{Layer: RouteLayerApp, Dir: ".", Prefix: "/api", Sites: []PrefixSite{site}},
-	)
-	if got := tbl.ApplyRoutePrefixExact("A.java", "/claims/{id}/documents").Path; got != "/claims/api/claims/{id}/documents" {
-		t.Errorf("exact = %q", got)
-	}
-	if got := tbl.ApplyRoutePrefix("A.java", "/claims/{id}/documents").Path; got != "/claims/api/{id}/documents" {
-		t.Errorf("idempotent join = %q", got)
 	}
 }

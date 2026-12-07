@@ -68,18 +68,6 @@ func resolvePropValue(v string) (string, bool) {
 	return "", false
 }
 
-func isIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i, r := range s {
-		if !(r == '_' || r == '$' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
-			return false
-		}
-	}
-	return true
-}
-
 // constPath resolves a constant name to a path value when the repository
 // defines exactly one constant of that name (the last segment of a qualified
 // name) and its value is a path.

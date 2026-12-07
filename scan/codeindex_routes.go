@@ -42,12 +42,16 @@ type routeBuilder struct {
 	impls     map[string][]implInfo
 	defaults  map[string]string
 	varsOf    map[string][]int
+	resources map[int]func() // type node -> its conventional-method sites, made when a register call names the type
+	varFunc   map[int]int    // router variable -> the function that declares it
 	pending   []routeRef
 	plain     []plainCall
 	methods   []pendingMethod
 	noted     map[string]bool
 	notes     func(framework, file, reason string)
 
+	code      *graph.CodeIndex
+	modRoots  map[string]string // directory of a module manifest -> the module path it states
 	appPaths  []unitValue
 	globals   []unitGlobal
 	versions  []unitVersion
@@ -86,13 +90,22 @@ type routeRef struct {
 	file string
 	from int
 	name string
-	site graph.PrefixSite
+	text string // the argument as written: `users.router`, `geo.Routes()`
+	// register: the call registers a resource on a router
+	register bool
+	// replace: the mount's prefix option replaces the prefix the router was created with
+	replace bool
+	site    graph.PrefixSite
 }
 
 type plainCall struct {
-	file, name string
-	from       int
-	site       graph.PrefixSite
+	file   string
+	callee []string
+	name   string
+	from   int
+	// argFrom: the routers the call passes (variables that are scopes); the call mounts the function under them.
+	argFrom []int
+	site    graph.PrefixSite
 }
 
 type pendingMethod struct {
@@ -240,6 +253,12 @@ func objectKey(text string, keys []string) (val string, expr bool, ok bool) {
 // pathOfArg reads an argument as a path: a literal, a path wrapper around a
 // literal, or an expression.
 func (b *routeBuilder) pathOfArg(rf *routeFile, a lexis.Arg) *graph.RoutePath {
+	if sym, ok := b.symbolPath(rf, a); ok {
+		return &graph.RoutePath{Text: sym, File: rf.path, Line: a.Line}
+	}
+	if key, ok := rocketPath(a); ok {
+		return &graph.RoutePath{Text: key, File: rf.path, Line: a.Line}
+	}
 	if v, interp, ok := rf.strOf(a); ok {
 		if interp {
 			return &graph.RoutePath{Text: strings.TrimSpace(a.Text), Expr: true, File: rf.path, Line: a.Line}
@@ -373,12 +392,14 @@ func collectRouteModel(t *graph.ConfigHosts, root string, files []string, modFil
 	lx := lexicon.Default()
 	b := &routeBuilder{lx: lx, m: &graph.RouteModel{}, nodes: map[string]int{}, files: map[string]*routeFile{},
 		typeNodes: map[string][]int{}, funcNodes: map[string][]int{}, funcDecls: map[string][]funcDecl{}, impls: map[string][]implInfo{},
-		defaults: map[string]string{}, varsOf: map[string][]int{}, noted: map[string]bool{},
+		defaults: map[string]string{}, varsOf: map[string][]int{}, noted: map[string]bool{}, code: t.Code,
+		modRoots: map[string]string{}, varFunc: map[int]int{}, resources: map[int]func(){},
 		notes: func(fw, file, reason string) { t.NoteRoute(fw, file, reason) }}
 	fileSet := map[string]bool{}
 	for _, p := range files {
 		fileSet[p] = true
 	}
+	b.readManifests(root, files)
 	var engine []string
 	for _, p := range files {
 		if lx.EngineFile(p) && isRouteScanned(p) {
@@ -434,7 +455,21 @@ func (b *routeBuilder) varNode(rf *routeFile, declScope int, name string) int {
 	}
 	id := b.node(key, graph.RouteNode{File: rf.path, Kind: "var", Name: name})
 	b.varsOf[rf.path] = append(b.varsOf[rf.path], id)
+	if fs := rf.enclosing(declScope, lexis.ScopeFunc); fs >= 0 {
+		b.varFunc[id] = b.funcNode(rf, fs)
+	}
 	return id
+}
+
+// incoming lists the mounts that reach a scope.
+func (b *routeBuilder) incoming(n int) []int {
+	var out []int
+	for i, mt := range b.m.Mounts {
+		if mt.To == n {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func (b *routeBuilder) fileNode(rf *routeFile) int {
@@ -449,6 +484,14 @@ func (rf *routeFile) findDecl(scope int, name string) (int, bool) {
 				return s, true
 			}
 		}
+		// a parameter of the function shadows what an outer scope declares
+		if sc := rf.f.Scopes[s]; sc.Kind == lexis.ScopeFunc {
+			for _, p := range sc.Params {
+				if p == name {
+					return 0, false
+				}
+			}
+		}
 	}
 	return 0, false
 }
@@ -457,8 +500,8 @@ func (rf *routeFile) findDecl(scope int, name string) (int, bool) {
 // file declares it, else the region it stands in, else the function around it.
 func (b *routeBuilder) ctx(rf *routeFile, c lexis.Call) int {
 	if len(c.Callee) >= 2 {
-		if ds, ok := rf.findDecl(c.Scope, c.Callee[0]); ok {
-			return b.varNode(rf, ds, c.Callee[0])
+		if n, ok := b.recvVar(rf, c.Scope, c.Callee[0]); ok {
+			return n
 		}
 	}
 	if r := rf.regionAt(c); r >= 0 {
@@ -528,6 +571,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 		for _, a := range annotsOf[s.ID] {
 			if lx.RouteWord("path_annots", a.Name) {
 				if p := b.annotPath(rf, a); p != nil && b.m.Nodes[id].Own == nil {
+					b.expandTokens(rf, p, s, annotsOf[s.ID], "")
 					b.m.Nodes[id].Own = p
 					b.m.Nodes[id].OwnSite = rf.site(a.Line)
 				}
@@ -539,6 +583,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 			}
 			b.ctrlVersion(rf, a, s)
 		}
+		b.resourceSites(rf, s, id, annotsOf)
 		if !s.Interface {
 			for _, sup := range supertypes(f, s) {
 				im := implInfo{file: rf.path, methods: map[string]graph.PrefixSite{}}
@@ -564,7 +609,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	b.assigns(rf)
 	var order []int
 	for i, c := range f.Calls {
-		if !c.Decl && lx.RouteWord("mount_callers", c.Name()) {
+		if !c.Decl && (lx.RouteWord("mount_callers", c.Name()) || b.resourceRow(rf.path, c.Name()) != nil || b.isRouteFileCall(c.Name())) {
 			order = append(order, i)
 		}
 	}
@@ -573,6 +618,14 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	mountAt := map[int]int{}
 	for _, ci := range order {
 		c := f.Calls[ci]
+		if n, ok := b.resourceCall(rf, c); ok {
+			mountAt[ci] = n
+			continue
+		}
+		if b.isRouteFileCall(c.Name()) {
+			b.routeFileCall(rf, c)
+			continue
+		}
 		if n, ok := b.mountCall(rf, c); ok {
 			mountAt[ci] = n
 		}
@@ -611,17 +664,26 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 		b.methodSite(rf, lexis.Scope{ID: -1, Parent: c.Scope, Kind: lexis.ScopeFunc, Name: c.Name(), Line: c.Line, EndLine: c.EndLine}, as, typeOf)
 	}
 	b.blockSites(rf)
+	b.decoratorSites(rf)
 	// 5. call sites and plain calls
 	hasRoutes := len(rf.regions) > 0
 	var plain []lexis.Call
+	annotAt := map[int]bool{}
+	for _, a := range f.Annots {
+		annotAt[a.Off] = true
+	}
 	for i, c := range f.Calls {
 		if c.Decl || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] {
+			continue
+		}
+		// an attribute `[Get("/x")]` is listed as a call too; it is read as an annotation
+		if annotAt[c.Off] && len(c.Callee) == 1 {
 			continue
 		}
 		if _, isMount := mountAt[i]; isMount && !b.alsoSite(c) {
 			continue
 		}
-		if b.callSite(rf, c) {
+		if b.implicitRoute(rf, c) || b.callSite(rf, c) {
 			hasRoutes = true
 			continue
 		}
@@ -632,7 +694,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 			if lx.IsControlKeyword(c.Name()) || len(c.Name()) < 3 {
 				continue
 			}
-			b.plain = append(b.plain, plainCall{file: rf.path, name: c.Name(), from: b.ctx(rf, c), site: rf.site(c.Line)})
+			b.plain = append(b.plain, plainCall{file: rf.path, callee: c.Callee, name: c.Name(), from: b.ctx(rf, c), argFrom: b.routerArgs(rf, c), site: rf.site(c.Line)})
 		}
 	}
 }
@@ -659,6 +721,12 @@ func (b *routeBuilder) assigns(rf *routeFile) {
 			continue
 		}
 		end := a.ExprOff + len(a.Expr)
+		b.rootRoute(rf, a)
+		for _, c := range f.Calls {
+			if !c.Decl && c.Off >= a.ExprOff && c.Off < end && lx.RouteWord("sub_router_ctors", c.Name()) && a.Scope >= 0 {
+				b.m.Nodes[b.varNode(rf, a.Scope, a.Name)].Sub = true
+			}
+		}
 		for _, c := range f.Calls {
 			if c.Decl || c.Off < a.ExprOff || c.Off >= end {
 				continue
@@ -680,9 +748,12 @@ func (b *routeBuilder) assigns(rf *routeFile) {
 						break
 					}
 				}
-				if ds, ok := rf.findDecl(a.Scope, c.Callee[0]); ok {
-					b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: b.varNode(rf, ds, c.Callee[0]), To: b.varNode(rf, a.Scope, a.Name), Prefix: p, Site: rf.site(c.Line)})
+				// the receiver is a variable of the file, else a parameter: the function that receives it
+				from := b.funcCtx(rf, a.Scope)
+				if n, ok := b.recvVar(rf, a.Scope, c.Callee[0]); ok {
+					from = n
 				}
+				b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: from, To: b.varNode(rf, a.Scope, a.Name), Prefix: p, Site: rf.site(c.Line)})
 			default:
 				for _, arg := range c.Args {
 					if p := b.prefixOption(rf, arg); p != nil {
@@ -702,7 +773,10 @@ func (b *routeBuilder) prefixOption(rf *routeFile, arg lexis.Arg) *graph.RoutePa
 	if arg.Name != "" {
 		for _, k := range keys {
 			if k == arg.Name {
-				return b.pathOfText(rf, arg, arg.Text)
+				t := strings.TrimSpace(arg.Text)
+				t = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(t, arg.Name), ""))
+				t = strings.TrimSpace(strings.TrimLeft(t, "=:"))
+				return b.pathOfText(rf, arg, t)
 			}
 		}
 		return nil
@@ -724,10 +798,17 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 	if b.lx.RouteWord("verb_arg_calls", c.Name()) && b.verbArgSite(rf, c) {
 		return 0, false
 	}
+	if b.lx.RouteWord("verb_path_calls", c.Name()) {
+		if _, _, ok := b.verbPath(rf, c); ok {
+			return 0, false
+		}
+	}
 	var prefix *graph.RoutePath
+	viaOption := false
 	for _, arg := range c.Args {
-		if p := b.pathOfArg(rf, arg); p != nil && (strings.HasPrefix(p.Text, "/") || p.Text == "" && !p.Expr) {
+		if p := b.pathOfArg(rf, arg); p != nil && (strings.HasPrefix(p.Text, "/") || p.Text == "" && !p.Expr || b.slashlessMount(rf, c, p)) {
 			prefix = p
+			viaOption = arg.Name != "" && b.lx.RouteWord("scope_prefix_args", arg.Name)
 			break
 		}
 	}
@@ -735,8 +816,17 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 		for _, arg := range c.Args {
 			if p := b.prefixOption(rf, arg); p != nil {
 				prefix = p
+				viaOption = arg.Name != ""
 				break
 			}
+		}
+	}
+	if prefix == nil {
+		prefix = b.chainHeadPrefix(rf, c)
+	}
+	if prefix == nil && len(c.Args) == 0 {
+		if t, ok := b.lx.Routes.ResourceBlocks[c.Name()]; ok {
+			prefix = &graph.RoutePath{Text: t, File: rf.path, Line: c.Line}
 		}
 	}
 	if prefix == nil && len(c.Args) > 1 {
@@ -746,6 +836,13 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 			prefix = &graph.RoutePath{Text: first, Expr: true, Guess: true, File: rf.path, Line: c.Args[0].Line}
 		}
 	}
+	wrapped := map[int]string{}
+	for ai, arg := range c.Args {
+		if wp, inner, ok := b.wrapperMount(rf, arg); ok {
+			prefix = wp
+			wrapped[ai] = inner
+		}
+	}
 	blk := b.blockScope(rf, c)
 	if prefix == nil && blk < 0 && len(c.Callee) < 2 {
 		return 0, false
@@ -753,6 +850,7 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 	from := b.mountFrom(rf, c)
 	node := b.node(rf.path+"#region#"+itoaR(c.Off), graph.RouteNode{File: rf.path, Kind: "region", Name: c.Name()})
 	b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: from, To: node, Prefix: prefix, Site: rf.site(c.Line)})
+	b.fileMounts(rf, c, node)
 	start := c.End
 	if len(c.Args) > 0 {
 		start = c.Args[0].Off
@@ -767,8 +865,14 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 		if ai == 0 && prefix != nil && prefix.Guess {
 			continue
 		}
-		if name := refName(arg.Text); name != "" {
-			b.pending = append(b.pending, routeRef{file: rf.path, from: node, name: name, site: rf.site(c.Line)})
+		text := arg.Text
+		if inner, ok := wrapped[ai]; ok {
+			text = inner
+		} else if len(wrapped) > 0 {
+			continue
+		}
+		if name := refName(text); name != "" {
+			b.pending = append(b.pending, routeRef{file: rf.path, from: node, name: name, text: text, site: rf.site(c.Line), replace: viaOption && b.lx.RouteWord("replace_mounts", c.Name()), register: b.lx.RouteWord("viewset_registers", c.Name())})
 		}
 	}
 	return node, true
@@ -799,14 +903,18 @@ func (b *routeBuilder) blockScope(rf *routeFile, c lexis.Call) int {
 		if s.Kind == lexis.ScopeFunc && s.Name == c.Name() && s.Line == c.Line {
 			return s.ID
 		}
+		// `scope "/x" do ... end`: the block opens on the call's last line
+		if s.Kind == lexis.ScopeBlock && (rf.f.Family == "ruby" || rf.f.Family == "elixir") && s.Line == c.EndLine {
+			return s.ID
+		}
 	}
 	return -1
 }
 
 func (b *routeBuilder) mountFrom(rf *routeFile, c lexis.Call) int {
 	if len(c.Callee) >= 2 {
-		if ds, ok := rf.findDecl(c.Scope, c.Callee[0]); ok {
-			return b.varNode(rf, ds, c.Callee[0])
+		if n, ok := b.recvVar(rf, c.Scope, c.Callee[0]); ok {
+			return n
 		}
 	}
 	if r := rf.regionAt(c); r >= 0 {
@@ -817,6 +925,9 @@ func (b *routeBuilder) mountFrom(rf *routeFile, c lexis.Call) int {
 
 // verbArgSite reads route('POST', '/x', h): the verb word and the path stand in the arguments.
 func (b *routeBuilder) verbArgSite(rf *routeFile, c lexis.Call) bool {
+	if vs, _, ok := b.registrarSite(rf, c); ok && len(vs) > 0 {
+		return true
+	}
 	var verb string
 	var p *graph.RoutePath
 	for _, arg := range c.Args {
@@ -892,13 +1003,26 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 			}
 		}
 	}
+	if b.includeMount(rf, c) {
+		return true
+	}
+	if lx.RouteWord("verb_path_calls", name) {
+		if v, p, ok := b.verbPath(rf, c); ok {
+			b.addSite(rf, c, []string{v}, p, c.Line)
+			return true
+		}
+	}
+	if vs, p, ok := b.registrarSite(rf, c); ok {
+		b.addSite(rf, c, vs, p, c.Line)
+		return true
+	}
 	verb := lx.RouteVerb(name)
 	if verb == "" {
 		return false
 	}
 	// a verb call with a path of its own
 	for _, arg := range c.Args[:min(len(c.Args), 1)] {
-		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) {
+		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) || b.slashless(rf, c, p) || b.decoratedEmpty(rf, c, p) {
 			b.addSite(rf, c, []string{verb}, p, c.Line)
 			return true
 		}
@@ -994,6 +1118,9 @@ func (b *routeBuilder) methodSite(rf *routeFile, s lexis.Scope, annots []lexis.A
 		if a.Target == ts && lx.RouteWord("path_annots", a.Name) && annotName == "" && a.Name != "Controller" {
 			annotName = a.Name
 		}
+	}
+	if p != nil {
+		b.expandTokens(rf, p, tscope, nil, name)
 	}
 	line := s.Line
 	if pathAnnot != nil {
@@ -1119,7 +1246,11 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 	// references inside mounting calls
 	for _, r := range b.pending {
 		if to, ok := b.refTarget(r); ok && to != r.from {
-			m.Mounts = append(m.Mounts, graph.RouteMount{From: r.from, To: to, Site: r.site})
+			if mk := b.resources[to]; mk != nil && r.register {
+				mk()
+				delete(b.resources, to)
+			}
+			m.Mounts = append(m.Mounts, graph.RouteMount{From: r.from, To: to, Site: r.site, Replace: r.replace})
 		}
 	}
 	// calls of functions that register routes
@@ -1131,13 +1262,16 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		hasSites[mt.To] = hasSites[mt.To] || false
 	}
 	for _, pc := range b.plain {
-		decls := b.funcDecls[pc.name]
+		rf := b.files[pc.file]
+		if rf == nil {
+			continue
+		}
+		decls := b.declsFor(rf, pc.callee)
 		if len(decls) != 1 {
 			continue
 		}
 		d := decls[0]
-		rf := b.files[d.file]
-		if rf == nil {
+		if b.files[d.file] == nil {
 			continue
 		}
 		key := d.file + "#func#" + itoaR(d.scope)
@@ -1145,8 +1279,25 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		if !ok || to == pc.from || !(hasSites[to] || b.hasRegionIn(to)) {
 			continue
 		}
-		m.Mounts = append(m.Mounts, graph.RouteMount{From: pc.from, To: to, Site: pc.site})
+		froms := pc.argFrom
+		if len(froms) == 0 {
+			froms = []int{pc.from}
+		}
+		for _, from := range froms {
+			if from != to {
+				m.Mounts = append(m.Mounts, graph.RouteMount{From: from, To: to, Site: pc.site})
+			}
+		}
 	}
+	// a function that builds a router serves it: the routers declared inside are reached through the function
+	for _, vars := range b.varsOf {
+		for _, v := range vars {
+			if fn, ok := b.varFunc[v]; ok && b.nodeUsed(v) && len(b.incoming(v)) == 0 {
+				m.Mounts = append(m.Mounts, graph.RouteMount{From: fn, To: v, Site: graph.PrefixSite{}})
+			}
+		}
+	}
+	b.moduleRouters()
 	// a Client type is out: every site of a client scope
 	for i := range m.Sites {
 		if m.Nodes[m.Sites[i].Node].Kind == "type" && false {
@@ -1196,6 +1347,9 @@ func (b *routeBuilder) refTarget(r routeRef) (int, bool) {
 	if rf == nil {
 		return 0, false
 	}
+	if n, ok := b.qualifiedTarget(r); ok {
+		return n, true
+	}
 	// a variable of the file; one bound to a module is that module's router
 	for _, a := range rf.f.Assigns {
 		if a.Name == r.name && a.Recv == "" && (a.Kind == "decl" || a.Kind == "assign") {
@@ -1221,6 +1375,9 @@ func (b *routeBuilder) refTarget(r routeRef) (int, bool) {
 				return b.exportNode(tf, r.name)
 			}
 		}
+	}
+	if n, ok := b.importedVar(r.file, r.name, 0); ok {
+		return n, true
 	}
 	if tn := b.typeNodes[r.name]; len(tn) == 1 {
 		return tn[0], true

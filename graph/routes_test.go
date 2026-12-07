@@ -98,3 +98,23 @@ func TestRouteSegsCompareParameterSpellings(t *testing.T) {
 		t.Error("parameter spellings differ")
 	}
 }
+
+func TestRouteSubRouterNothingMountsServesNothing(t *testing.T) {
+	c := &ConfigHosts{RouteModel: &RouteModel{
+		Nodes: []RouteNode{
+			{File: "a.py", Kind: "var", Name: "app"},
+			{File: "u.py", Kind: "var", Name: "users", Own: rp("/users"), Sub: true},
+			{File: "l.py", Kind: "var", Name: "legacy", Sub: true},
+		},
+		Mounts: []RouteMount{{From: 0, To: 1, Prefix: rp("/api")}},
+		Sites: []RouteSite{
+			rsite("a.py", 0, "/health", "GET"),
+			rsite("u.py", 1, "/{id}", "GET"),
+			rsite("l.py", 2, "/profile", "GET"),
+		},
+	}}
+	got := strings.Join(composed(c), "\n")
+	if !strings.Contains(got, "GET /api/users/{id}") || !strings.Contains(got, "GET /health") || strings.Contains(got, "profile") {
+		t.Errorf("composed:\n%s", got)
+	}
+}

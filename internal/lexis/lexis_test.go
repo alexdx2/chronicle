@@ -323,3 +323,31 @@ func TestUnknownFamilyAndMasked(t *testing.T) {
 		t.Error("CommentLine wrong")
 	}
 }
+
+func TestCommandCallsOfRubyAndElixir(t *testing.T) {
+	rb := Scan("config/routes.rb", []byte("Rails.application.routes.draw do\n  get \"up\" => \"h#show\", as: :h\n  resources :repairs, only: [:index] do\n    member do\n      post :close\n    end\n  end\nend\n"), nil)
+	names := map[string]int{}
+	for _, c := range rb.Calls {
+		names[c.Name()] = len(c.Args)
+	}
+	if names["draw"] != 0 || names["get"] != 2 || names["resources"] != 2 || names["member"] != 0 || names["post"] != 1 {
+		t.Errorf("ruby command calls: %v", names)
+	}
+	ex := Scan("lib/router.ex", []byte("defmodule R do\n  scope \"/api\", Web do\n    get \"/x\", C, :index\n  end\nend\n"), nil)
+	names = map[string]int{}
+	for _, c := range ex.Calls {
+		names[c.Name()] = len(c.Args)
+	}
+	if names["scope"] != 2 || names["get"] != 3 {
+		t.Errorf("elixir command calls: %v", names)
+	}
+}
+
+func TestGoParameterNamesComeBeforeTheirTypes(t *testing.T) {
+	f := Scan("a.go", []byte("package a\nfunc Register(g *gin.RouterGroup, r chi.Router) {}\n"), nil)
+	for _, s := range f.Scopes {
+		if s.Name == "Register" && (len(s.Params) != 2 || s.Params[0] != "g" || s.Params[1] != "r") {
+			t.Errorf("params %v", s.Params)
+		}
+	}
+}

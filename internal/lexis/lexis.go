@@ -159,8 +159,10 @@ type Assign struct {
 type Import struct {
 	Path  string
 	Names []string
-	Line  int
-	Off   int
+	// As maps a local alias to the name the module exports (`from a import b as c`: c -> b).
+	As   map[string]string
+	Line int
+	Off  int
 }
 
 // File is the lexical model of one source file.
@@ -252,7 +254,9 @@ func Scan(path string, src []byte, lx *lexicon.Lexicon) *File { return scanFile(
 
 // ScanLex lexes one file without the structure pass: tokens, strings and the
 // comment mask only. It is what a caller that needs comment awareness pays for.
-func ScanLex(path string, src []byte, lx *lexicon.Lexicon) *File { return scanFile(path, src, lx, false) }
+func ScanLex(path string, src []byte, lx *lexicon.Lexicon) *File {
+	return scanFile(path, src, lx, false)
+}
 
 func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure bool) *File {
 	if lx == nil {

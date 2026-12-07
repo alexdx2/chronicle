@@ -53,11 +53,20 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 		if s.NeedsMount && !ch.Reached {
 			continue
 		}
+		// a sub-router nothing mounts serves nothing
+		if !s.FS && s.Node >= 0 && s.Node < len(m.Nodes) && m.Nodes[s.Node].Sub && !ch.Mounted {
+			continue
+		}
 		own := append(append([]string{}, ch.Own...), local...)
 		inFile := "/" + strings.Join(own, "/")
-		pre, post, sites, note := c.unitChain(s.File, inFile)
-		if note != "" {
-			comp.note(s.File, note)
+		var pre, post []string
+		var sites []PrefixSite
+		if !s.Bare {
+			var note string
+			pre, post, sites, note = c.unitChain(s.File, inFile)
+			if note != "" {
+				comp.note(s.File, note)
+			}
 		}
 		all := append(append(append(append([]string{}, pre...), ch.Mount...), post...), own...)
 		full := "/" + strings.Join(all, "/")
@@ -172,6 +181,7 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				continue
 			}
 			path := endpointFactPath(f)
+			sawUnmounted := false
 			best, bestD := -1, 1<<30
 			for _, si := range sidx {
 				s := m.Sites[si]
@@ -180,6 +190,9 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				}
 				cd := cand(si)
 				if len(cd.paths) == 0 {
+					if m.Nodes[s.Node].Sub {
+						sawUnmounted = true
+					}
 					continue
 				}
 				ls, _, ok := comp.resolve(s.Local, PrefixSite{})
@@ -207,6 +220,10 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				}
 			}
 			if best < 0 {
+				if sawUnmounted {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteUnmounted, "the only site that backs the endpoint lives in a sub-router nothing mounts")
+					continue
+				}
 				g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint")
 				continue
 			}
@@ -233,7 +250,9 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					if cd.paths[ci] != path || len(cd.sites[ci]) > 0 {
 						// what the file itself shows: the model's path when it is the site's own, else the site's
 						nf.InFilePath = path
-						if strings.Join(routeSegs(path), "/") != strings.Join(routeSegs(cd.in[ci]), "/") {
+						// the model's own spelling stands when it has the shape of the in-file path (a version token the
+						// file writes as a placeholder); else the path this pass composed from the file's own pieces
+						if ms, is := routeSegs(path), routeSegs(cd.in[ci]); strings.Join(ms, "/") != strings.Join(is, "/") && len(ms) != len(is) {
 							nf.InFilePath = cd.in[ci]
 						}
 						nf.Target = cd.paths[ci]
@@ -393,4 +412,60 @@ func (c *ConfigHosts) ComposedRoutes(load func(string) *lexis.File) []ComposedRo
 func rawText(t string) json.RawMessage {
 	b, _ := json.Marshal(map[string]string{"text": t})
 	return b
+}
+
+// endpointFactPath is the path an endpoint fact states: the route when it
+// starts with "/", else the route joined to the controller base path in From.
+//
+// "When the LLM emits the class name ("TomController") instead of the route
+// prefix ("tom"), normalizeControllerBase recovers the conventional NestJS
+// base path. When the route already starts with "/" it is absolute and the
+// base is not a meaningful prefix.
+func endpointFactPath(fact Fact) string {
+	route := fact.Target
+	if route == "" {
+		route = fact.To
+	}
+	if strings.HasPrefix(route, "/") {
+		return route
+	}
+	return joinRoutePath(normalizeControllerBase(fact.From), route)
+}
+
+// httpPrefixable says whether a context path or global prefix can apply to an
+// endpoint of this method. Only HTTP routes carry one: gRPC services, GraphQL
+// operations and WebSocket events are not served under a Nest global prefix or a
+// Spring context path. An empty method is a GET.
+func httpPrefixable(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "ALL", "ANY":
+		return true
+	}
+	return false
+}
+
+// routePrefixEvidence adds the second claim of an endpoint whose path got a
+// prefix from another file: the declaring line. Like the config row of a
+// channel it only vouches (store.ConfigValueRule): when the declaration is
+// gone the endpoint retires with it. Returns the number of rows written.
+func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID string, revisionID int64) int {
+	n := 0
+	seen := map[PrefixSite]bool{}
+	for _, s := range fact.PrefixSites {
+		if s.File == "" || s.Text == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		assertion, _ := json.Marshal(map[string]any{"substring": s.Text, "route_prefix": fact.Target, "in_file": fact.InFilePath})
+		_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
+			TargetKind: "edge", SourceKind: "file", FilePath: s.File,
+			LineStart: s.Line, LineEnd: s.Line,
+			ExtractorID: extractorID, ExtractorVersion: "1.0",
+			ASTRule:    store.ConfigValueRule,
+			Confidence: 0.9, RevisionID: revisionID,
+			AssertionKind: "text_contains", Assertion: string(assertion),
+		})
+		n++
+	}
+	return n
 }

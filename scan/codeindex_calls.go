@@ -181,6 +181,23 @@ func supertypes(f *lexis.File, s lexis.Scope) []string {
 	if j := strings.Index(rest, "{"); j >= 0 {
 		rest = rest[:j]
 	}
+	// a primary constructor (`class X(IApi api) : Base`) lists parameters, not supertypes
+	if f.Family != "python" {
+		if t := strings.TrimSpace(rest); strings.HasPrefix(t, "(") {
+			depth := 0
+			for k := 0; k < len(t); k++ {
+				if t[k] == '(' {
+					depth++
+				} else if t[k] == ')' {
+					depth--
+					if depth == 0 {
+						rest = t[k+1:]
+						break
+					}
+				}
+			}
+		}
+	}
 	var out []string
 	for _, w := range wordRe.FindAllString(rest, -1) {
 		if w != "extends" && w != "implements" && w != "where" && w != "class" {

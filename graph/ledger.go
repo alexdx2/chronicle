@@ -297,15 +297,6 @@ func (g *Graph) precisionResolve(file, outcome, code, what, why string) {
 	}
 }
 
-// routeEndpointRaw is the ledger form of a composed route no fact was made of.
-func routeEndpointRaw(e RouteEndpoint) json.RawMessage {
-	b, err := json.Marshal(map[string]any{"kind": "endpoint", "method": e.Method, "target": e.Path, "line": e.Line, "text": e.Text})
-	if err != nil {
-		return nil
-	}
-	return b
-}
-
 // configFactSet is the set of config-origin facts the files hold, by file and form.
 func configFactSet(files []fileFacts) map[string]bool {
 	set := map[string]bool{}

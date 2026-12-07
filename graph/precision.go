@@ -507,8 +507,10 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				continue
 			}
 			if verdict == ServerUnknown && !verdictSet {
+				// a file the route engine reads is judged by its registration sites (W7-EP-NO-SITE);
+				// the text rules here decide only for the files of families the engine does not read
 				// a file read only in part (the registration may lie past what was read) is unknown
-				if s, ok := readSrc(); ok && len(s) < maxConfigSourceRead {
+				if s, ok := readSrc(); ok && len(s) < maxConfigSourceRead && !g.engineFile(fp) {
 					verdict, verdictWhy = FileServerEvidence(fp, s)
 				}
 				verdictSet = true

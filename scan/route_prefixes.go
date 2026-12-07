@@ -1,7 +1,6 @@
 package scan
 
 import (
-	"bytes"
 	"log"
 	"path"
 	"sort"
@@ -12,23 +11,17 @@ import (
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
 )
 
-// Route prefixes, config pass. A model that reads one file cannot see a prefix
-// declared in another (a context path in application.yml, app.use('/api',
-// router) in main.ts, include_router in another module). This pass reads those
-// declarations deterministically and records each prefix with the file and line
-// that declares it in graph.ConfigHosts; the resolver joins it to the model's
-// endpoint facts (graph/route_prefixes*.go).
+// Route config pass. A model that reads one file cannot see a prefix declared in
+// another (a context path in application.yml, app.use('/api', router) in main.ts,
+// include_router in another module). The route engine (codeindex_routes*.go,
+// graph/routes*.go; lexicon routes; spec W7 B4) reads those declarations and the
+// registration sites of every family in routes.engine_exts: sites, scopes, mounts and
+// the unit-wide prefixes, each with the file and line that states it. What this file
+// keeps is the rest of the config pass: gateway route tables (nginx, Envoy, Traefik,
+// Kong, route_gateway.go), string constants, and the call that runs the engine.
 //
 // The pass is the repository's own parsers, not the independent reference in
 // truth/extract (scan/ and graph/ never import it: scan/independence_test.go).
-// The families in lexicon routes.engine_exts (JVM, Node) are read by the route
-// engine (codeindex_routes.go, codeindex_routes_unit.go; spec W7 B4); the
-// collectors that remain are small and per framework:
-//
-//	route_prefixes_py.go      FastAPI, Flask, Django
-//	route_prefixes_go.go      chi, gin, echo, http.StripPrefix
-//	route_prefixes_net.go     ASP.NET, Laravel
-//
 // A prefix that cannot be decided (two different values for one module, a
 // variable nothing defines) is never guessed: a note is recorded and the path
 // stays as the file shows it.
@@ -49,10 +42,6 @@ type routeCtx struct {
 	manifestOf func(string) string
 	modFiles   map[string][]string // module dir -> files
 
-	py       pyState
-	gos      goState
-	net      netState
-	drf      drfState
 	consts   []graph.StringConst
 	constIdx map[string][]graph.StringConst
 	// nginxUps are the upstream blocks of every nginx file: name -> first server
@@ -83,16 +72,11 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 			continue
 		}
 		f := routeScanFile{path: p, raw: string(raw), src: string(srccomment.Strip(p, raw))}
-		c.scanFile(f)
 		if c.scanGatewayFile(f) {
 			gateway = append(gateway, p)
 		}
 	}
 	collectRouteModel(c.t, root, files, c.modFiles, c.moduleDir)
-	c.resolvePy()
-	c.resolveGo()
-	c.resolveNet()
-	c.resolveDRF()
 	c.t.StringConsts = append(c.t.StringConsts, c.consts...)
 	c.resolveNginxUpstreams()
 	for _, n := range c.t.RouteNotes {
@@ -119,33 +103,10 @@ func isRouteScanned(p string) bool {
 	}
 	switch path.Ext(lower) {
 	case ".java", ".kt", ".kts", ".scala", ".groovy", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
-		".py", ".go", ".cs", ".php", ".properties", ".yml", ".yaml", ".xml", ".conf", ".template":
+		".py", ".go", ".cs", ".php", ".rs", ".rb", ".ex", ".exs", ".properties", ".yml", ".yaml", ".xml", ".conf", ".template":
 		return true
 	}
 	return base == "nginx.conf" || strings.HasPrefix(base, "kong")
-}
-
-// scanFile dispatches one file to the collectors that read it.
-func (c *routeCtx) scanFile(f routeScanFile) {
-	ext := strings.ToLower(path.Ext(f.path))
-	if lexicon.Default().EngineFile(f.path) {
-		return // the route engine reads these (codeindex_routes.go)
-	}
-	if path.Base(f.path) == "go.mod" {
-		c.scanGoMod(f)
-		return
-	}
-	switch ext {
-	case ".py":
-		c.scanPySource(f)
-		c.scanDRFSource(f)
-	case ".go":
-		c.scanGoSource(f)
-	case ".cs":
-		c.scanNetSource(f)
-	case ".php":
-		c.scanPHPSource(f)
-	}
 }
 
 // moduleDir is the directory of the build module that owns file: the nearest
@@ -160,31 +121,6 @@ func (c *routeCtx) moduleDir(file string) string {
 		return "."
 	}
 	return "."
-}
-
-// moduleFiles lists the tracked source files of a module with one of exts.
-func (c *routeCtx) moduleFiles(module string, exts ...string) []string {
-	var out []string
-	for _, f := range c.modFiles[module] {
-		if hasAnyExt(f, exts) {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-func hasAnyExt(f string, exts []string) bool {
-	e := strings.ToLower(path.Ext(f))
-	for _, x := range exts {
-		if e == x {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *routeCtx) note(framework, file, reason string) {
-	c.t.NoteRoute(framework, file, reason)
 }
 
 // siteAt is the declaration site of the byte offset off in f: its line and the
@@ -246,15 +182,6 @@ func uniqueValue(vs []valued) (v valued, ok, ambiguous bool) {
 		}
 	}
 	return first, true, false
-}
-
-func containsAny(b []byte, subs ...string) bool {
-	for _, s := range subs {
-		if bytes.Contains(b, []byte(s)) {
-			return true
-		}
-	}
-	return false
 }
 
 // sortedMapKeys is a stable iteration order over a string-keyed map.
