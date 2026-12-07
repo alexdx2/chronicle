@@ -15,6 +15,8 @@ var (
 	nugetWebRe     = regexp.MustCompile(`(?i)Sdk="Microsoft\.NET\.Sdk\.(?:Web|Worker)|349C5851-65DF-11DA-9384-00065B846F21|<Reference\s+Include="System\.Web(?:\.Http)?[,"]`)
 	nugetExeRe     = regexp.MustCompile(`<OutputType>\s*(?:Exe|WinExe)\s*</OutputType>`)
 	nugetUnpackRe  = regexp.MustCompile(`<IsPackable>\s*false\s*</IsPackable>`)
+	nugetWorkerRe  = regexp.MustCompile(`(?i)Sdk="Microsoft\.NET\.Sdk\.Worker`)
+	nugetTestRe    = regexp.MustCompile(`(?i)<IsTestProject>\s*true\s*</IsTestProject>|Include="(?:Microsoft\.NET\.Test\.Sdk|xunit(?:\.core)?|NUnit|MSTest\.TestFramework)"`)
 )
 
 func (nuget) matches(p string) bool {
@@ -36,7 +38,7 @@ func (nuget) parse(_, rel string, body []byte) (Report, error) {
 	var packageID, assembly string
 	var idLine, asmLine int
 	var idText, asmText string
-	unpackable, isApp := false, false
+	unpackable, isApp, isWorker, isTest := false, false, false, false
 	for i, line := range strings.Split(string(body), "\n") {
 		n := i + 1
 		if m := nugetRefRe.FindStringSubmatch(line); m != nil {
@@ -74,6 +76,12 @@ func (nuget) parse(_, rel string, body []byte) (Report, error) {
 		if nugetWebRe.MatchString(line) || nugetExeRe.MatchString(line) {
 			isApp = true
 		}
+		if nugetWorkerRe.MatchString(line) {
+			isWorker = true
+		}
+		if nugetTestRe.MatchString(line) {
+			isTest = true
+		}
 		if nugetUnpackRe.MatchString(line) {
 			unpackable = true
 		}
@@ -89,7 +97,11 @@ func (nuget) parse(_, rel string, body []byte) (Report, error) {
 		name, line = strings.TrimSuffix(base(rel), pathExt(rel)), 1
 		text = strings.TrimSpace(strings.TrimPrefix(strings.SplitN(string(body), "\n", 2)[0], "\ufeff"))
 	}
-	r.Publishes = append(r.Publishes, Package{Name: Normalize("nuget", name), Ecosystem: "nuget", File: rel, Line: line, Text: text, App: isApp})
+	pkg := Package{Name: Normalize("nuget", name), Ecosystem: "nuget", File: rel, Line: line, Text: text, App: isApp, Test: isTest}
+	if isWorker {
+		pkg.Kind = "worker"
+	}
+	r.Publishes = append(r.Publishes, pkg)
 	return r, nil
 }
 
