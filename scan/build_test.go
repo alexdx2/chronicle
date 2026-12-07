@@ -661,11 +661,11 @@ func TestBuild_ProfileRecordsUnsupportedEndpoints(t *testing.T) {
 
 func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 	files := sixFiles()
-	files["src/f1.ts"] = "const name = 'apply'\n"
-	files["src/f2.ts"] = "const name = 'reject'\n"
+	files["src/f1.ts"] = "app.get('/unrelated-1', handler)\nconst name = 'apply'\n"
+	files["src/f2.ts"] = "app.get('/unrelated-2', handler)\nconst name = 'reject'\n"
 	files["src/f3.ts"] = "app.use('/api', router)\n"
 	files["src/f5.ts"] = "app.get('/list', handler)\n"
-	files["src/f6.ts"] = "const otherName = 'reject'\n"
+	files["src/f6.ts"] = "app.get('/unrelated-6', handler)\nconst otherName = 'reject'\n"
 	root, head := newCodeRepoT(t, files)
 	model := allAnswers(files, emptyAnswer)
 	model.answers["src/f1.ts"] = ctrlAnswer("/apply", "/list")

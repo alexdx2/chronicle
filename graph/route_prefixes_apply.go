@@ -69,6 +69,10 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 			if res.Path == inFile || res.Path == "" {
 				continue
 			}
+			if hasBadPathSegment(res.Path, isJVMFile(files[i].filePath)) && !hasBadPathSegment(inFile, isJVMFile(files[i].filePath)) {
+				log.Printf("route prefix: %s: the prefix would put a variable of the program in the path (%s); the path is left as the file shows it", files[i].filePath, res.Path)
+				continue
+			}
 			f.InFilePath = inFile
 			f.Target = res.Path
 			f.PrefixSites = append(f.PrefixSites, res.Sites...)

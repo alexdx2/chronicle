@@ -488,6 +488,7 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 			}
 			return src, srcOK
 		}
+		verdict, verdictWhy, verdictSet := ServerUnknown, "", false
 		kept := files[i].facts[:0]
 		for _, f := range files[i].facts {
 			if f.Kind != "endpoint" || f.Origin == configUseOrigin {
@@ -500,6 +501,10 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				continue
 			}
 			if isGRPCFact(f) {
+				if s, ok := readSrc(); ok && len(s) < maxConfigSourceRead && !GRPCServerEvidence(fp, s) {
+					g.precisionNote(fp, "endpoint "+label, "a gRPC endpoint comes from a gRPC server registration (Register*Server, @GrpcService, MapGrpcService, add_*Servicer_to_server, @GrpcMethod); this file has none")
+					continue
+				}
 				key, site, why := g.fixGRPC(fp, f)
 				if why != "" {
 					g.precisionNote(fp, "endpoint "+label, why)
@@ -517,7 +522,26 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				kept = append(kept, f)
 				continue
 			}
+			if verdict == ServerUnknown && !verdictSet {
+				// a file read only in part (the registration may lie past what was read) is unknown
+				if s, ok := readSrc(); ok && len(s) < maxConfigSourceRead {
+					verdict, verdictWhy = FileServerEvidence(fp, s)
+				}
+				verdictSet = true
+			}
+			if verdict == ServerNo {
+				g.precisionNote(fp, "endpoint "+label, "no server route evidence in the file ("+verdictWhy+"): a client, script or page router calls or names routes, it serves none")
+				continue
+			}
 			p := endpointFactPath(f)
+			if np, note, why := endpointPathHygiene(fp, p); why != "" {
+				g.precisionNote(fp, "endpoint "+label, why)
+				continue
+			} else if np != p {
+				g.precisionNote(fp, "endpoint "+label, note+": "+np)
+				*endpointPathField(&f) = np
+				p = np
+			}
 			if why := brokenPath(p); why != "" {
 				g.precisionNote(fp, "endpoint "+label, why)
 				continue

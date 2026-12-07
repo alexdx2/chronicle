@@ -89,6 +89,20 @@ type RouteNote struct {
 
 // AddRoutePrefix records a prefix; one with no value and no override is dropped.
 func (c *ConfigHosts) AddRoutePrefix(p RoutePrefix) {
+	// a prefix is a literal or a constant's value: an identifier, an env or
+	// settings read, a template expression or an empty parameter is none (W5)
+	for _, v := range []string{p.Prefix, p.Replace} {
+		if why := badPrefixValue(v); why != "" {
+			file := ""
+			if len(p.Files) > 0 {
+				file = p.Files[0]
+			} else if len(p.Sites) > 0 {
+				file = p.Sites[0].File
+			}
+			c.NoteRoute(p.Framework, file, "the prefix "+strings.TrimSpace(v)+" is not a literal ("+why+"); no prefix applied")
+			return
+		}
+	}
 	p.Prefix = NormalizePrefix(p.Prefix)
 	if p.Prefix == "" && p.Replace == "" {
 		return

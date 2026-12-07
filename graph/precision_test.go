@@ -67,7 +67,7 @@ func TestPrecision_TestFilesServeNoEndpoint(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.file, func(t *testing.T) {
 			real := "src/main/app/Real.ts"
-			writeTree(t, map[string]string{c.file: "x\n", real: "x\n"})
+			writeTree(t, map[string]string{c.file: "x\n", real: "app.get('/real', handler)\n"})
 			g, s, _ := resolveFiles(t, nil,
 				srcFacts{c.file, []Fact{ep(c.method, c.path)}},
 				srcFacts{real, []Fact{ep("GET", "/real")}})
@@ -92,7 +92,7 @@ func TestPrecision_ClientFilesServeNoEndpoint(t *testing.T) {
 	cfg.AddDeclaredCall(DeclaredCall{File: "src/Refund/IInvoicesApi.cs", Line: 6, Class: "IInvoicesApi", Style: "refit", Method: "GET", Path: "/billing/api/v1/invoices/{id}", Text: `[Get("/billing/api/v1/invoices/{id}")]`})
 	cfg.ClientSpecs = []ClientSpec{{File: "openapi/portal-trips.yaml", Generator: "typescript-fetch", By: "openapitools.json", Line: 7, Text: `"inputSpec": "#{cwd}/openapi/portal-trips.yaml"`}}
 	writeTree(t, map[string]string{
-		"src/main/java/est/TariffApi.java": "x\n", "src/Refund/IInvoicesApi.cs": "x\n", "openapi/portal-trips.yaml": "x\n", "src/app.ts": "x\n",
+		"src/main/java/est/TariffApi.java": "x\n", "src/Refund/IInvoicesApi.cs": "x\n", "openapi/portal-trips.yaml": "x\n", "src/app.ts": "router.get('/trips/:tripId/summary', handler)\n",
 	})
 	g, s, _ := resolveFiles(t, cfg,
 		srcFacts{"src/main/java/est/TariffApi.java", []Fact{ep("GET", "/tariff/api/rates/:zone"), ep("POST", "/tariff/api/rates")}},
@@ -249,7 +249,7 @@ func TestPrecision_GRPCKeys(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			file := "internal/server/telematics_server.go"
-			writeTree(t, map[string]string{file: "x\n"})
+			writeTree(t, map[string]string{file: "pb.RegisterTelematicsServiceServer(srv, impl)\n"})
 			cfg := &ConfigHosts{ProtoServices: c.proto}
 			g, s, _ := resolveFiles(t, cfg, srcFacts{file, []Fact{{Kind: "endpoint", From: "S", FromType: "controller", Method: "GRPC", Target: c.path, Line: 1}}})
 			got := endpointNames(t, s)
