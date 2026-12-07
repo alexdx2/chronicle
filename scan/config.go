@@ -193,6 +193,7 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 	collectDeclaredClients(t, root, sorted)
 	collectPrecision(t, root, sorted)
 	parsed = append(parsed, collectRoutePrefixes(t, root, sorted, manifestOf)...)
+	collectBindings(t, root, sorted)
 	applyScanConfig(t, root, sorted, sc, &parsed)
 	return t, parsed
 }

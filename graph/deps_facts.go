@@ -54,6 +54,9 @@ func (g *Graph) WriteDepsExtractionsOpts(domainKey string, revisionID int64, rep
 				Line: p.Line, Text: p.Text, Origin: depsOrigin, UnitKind: p.UnitKind(),
 			})
 		}
+		if p.ImageOnly {
+			continue // an image is no package: the unit is the service
+		}
 		byFile[p.File] = append(byFile[p.File], Fact{
 			Kind: "publishes_package", To: p.Name, Ecosystem: p.Ecosystem, FromType: "file",
 			Line: p.Line, Text: p.Text, Origin: depsOrigin,

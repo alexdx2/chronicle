@@ -1019,6 +1019,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	if err := g.reconcileFactNodes(domainKey, revisionID); err != nil {
 		return nil, err
 	}
+	if err := g.applyBindings(domainKey, revisionID, result); err != nil {
+		return nil, err
+	}
 
 	// Post-resolve: detect module nodes from graph structure and fix edge types.
 	// A module = node with ≥2 outbound import edges, 0 endpoints, 0 service actions.

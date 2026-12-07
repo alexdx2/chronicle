@@ -14,6 +14,7 @@ import (
 	"text/template"
 
 	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/manifest"
 )
 
@@ -72,11 +73,9 @@ func DomainKey(projectPath string) string {
 // bootstrapExclude are the only exclusions a bootstrap manifest carries.
 var bootstrapExclude = []string{"**/node_modules/**", "**/vendor/**", "**/dist/**", "**/generated/**"}
 
-// bootstrapSourceExts are the source extensions that earn an include glob.
-var bootstrapSourceExts = []string{
-	".cjs", ".cs", ".go", ".gql", ".graphql", ".java", ".js", ".jsx", ".kt",
-	".mjs", ".php", ".prisma", ".proto", ".py", ".rb", ".rs", ".ts", ".tsx",
-}
+// bootstrapSourceExts are the source extensions that earn an include glob: the
+// lexicon's seed_source_exts (alphabetical).
+var bootstrapSourceExts = lexicon.Default().SeedSourceExts
 
 // maxPackageJSON bounds how much of one package.json is read.
 const maxPackageJSON = 256 << 10

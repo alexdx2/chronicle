@@ -42,6 +42,9 @@ type Package struct {
 	// name ServiceName derives (a Go module of a workspace keeps its module
 	// path: short names collide across modules).
 	Service string `json:"service,omitempty"`
+	// ImageOnly marks a unit whose only manifest is a Dockerfile (imageunit.go): it is a service
+	// and publishes no package.
+	ImageOnly bool `json:"image_only,omitempty"`
 	// Test marks a test project (a .NET test csproj): never a unit.
 	Test bool `json:"test,omitempty"`
 }
@@ -220,6 +223,9 @@ type Options struct {
 	// repository root states no name, and the checkout folder differs from
 	// clone to clone: without a RepoName a root Gemfile names no service.
 	RepoName string
+	// AllFiles are all tracked files of the repository (not only the manifests): a directory
+	// whose only manifest is a Dockerfile is a unit (imageunit.go). Empty = no such units.
+	AllFiles []string
 }
 
 // rootGemfileName marks the package of a root Gemfile until the repository name
@@ -278,6 +284,7 @@ func ScanWithOptions(root string, files []string, opts Options) (Report, error) 
 	addInternalParents(&out)
 	applyWorkspaces(root, files, &out)
 	nameRootGemfile(&out, opts.RepoName)
+	addImageUnits(root, opts, &out)
 	nameGoServices(&out)
 	fillCentralNuGetVersions(out.Depends, out.central)
 	sort.Strings(out.Warnings)

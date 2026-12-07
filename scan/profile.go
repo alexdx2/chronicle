@@ -685,10 +685,13 @@ var demoDirs = map[string]bool{
 func droppedRootFiles(base []string, cfg *manifest.ScanConfig, inv *Inventory) []string {
 	var out []string
 	for _, f := range base {
-		if topDirOf(f) != "." || !isSourceFile(f) {
+		if !isSourceFile(f) {
 			continue
 		}
-		if (isStructureFile(f) || inv.HasRoutes(f)) && !graph.InScope(f, cfg) {
+		// A file that names the application's route files holds routes wherever it stands
+		// (Laravel's bootstrap/app.php); the other entry files only at the root.
+		atRoot := topDirOf(f) == "." && (isStructureFile(f) || inv.HasRoutes(f))
+		if (atRoot || inv.HasRouteConfig(f)) && !graph.InScope(f, cfg) {
 			out = append(out, f)
 		}
 	}

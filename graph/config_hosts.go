@@ -95,6 +95,9 @@ type ConfigHosts struct {
 	// call sites) the value resolver follows across files; nil when the scan
 	// did not build one.
 	Code *CodeIndex
+	// Bindings are the variables of deployed units that deploy documents bind to
+	// an address (bindings.go; spec W7 B5).
+	Bindings []EnvBinding
 	// DeclaredCalls are the route-annotated methods of declarative HTTP
 	// clients (OpenFeign, @HttpExchange, Retrofit, Refit): each is a call.
 	DeclaredCalls []DeclaredCall

@@ -198,3 +198,27 @@ func TestRouteRows(t *testing.T) {
 		t.Error("verb_words")
 	}
 }
+
+func TestDeployRows(t *testing.T) {
+	lx := Default()
+	for _, w := range []string{"env", "environment", "extraEnv"} {
+		if !lx.DeployWord("env_keys", w) {
+			t.Errorf("env_keys should hold %s", w)
+		}
+	}
+	if lx.DeployWord("env_keys", "envelope") || !lx.DeployWord("address_schemes", "grpc") || lx.DeployWord("address_schemes", "postgres") {
+		t.Error("deploy_env_forms rows")
+	}
+	if !lx.AddressVar("TELEMATICS_ADDR") || !lx.AddressVar("claimsUrl") || lx.AddressVar("LOG_LEVEL") {
+		t.Error("address_var_suffixes")
+	}
+	if lx.InternalHostSuffix("a.ns.svc.cluster.local") != ".svc.cluster.local" || lx.InternalHostSuffix("api.stripe.com") != "" {
+		t.Error("internal_suffixes")
+	}
+	if !lx.TemplateKey("x-defaults") || lx.TemplateKey("services") || !lx.DeployUnitWord("workload_kinds", "Deployment") {
+		t.Error("deploy_unit_keys rows")
+	}
+	if len(lx.SeedSourceExts) == 0 {
+		t.Error("seed_source_exts")
+	}
+}

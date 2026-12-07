@@ -117,6 +117,12 @@ edge_types:
   CALLS_SERVICE:
     from_layers: [code, service]
     to_layers: [service]
+  # A deploy document binds an environment variable of a deployed unit to an address
+  # (Helm values, compose, kustomize, Terraform; spec W7 B5). Metadata: var, value,
+  # environment, bindings. Not a call: it stays out of impact until a federation confirms it.
+  BINDS_ADDRESS:
+    from_layers: [service]
+    to_layers: [service]
   PUBLISHES_TOPIC:
     from_layers: [code, service]
     to_layers: [contract]
@@ -311,6 +317,7 @@ traversal_policy:
     - PART_OF_FLOW
     - BUILDS_ARTIFACT
     - DEPLOYS_RESOURCE
+    - BINDS_ADDRESS
     # Analytical (not dependency) edges: must not inflate impact blast radius.
     - CHANGES_WITH
     - SIMILAR_TO

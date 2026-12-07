@@ -601,6 +601,7 @@ func (p *px) term() Value {
 	var cur *Value
 	var chain []string
 	method := ""
+	accessor := "" // the one-name call the value comes from: cfg() in cfg().issuer
 	t := p.f.Toks[p.i]
 	startOff := t.Off
 	switch {
@@ -658,6 +659,12 @@ loop:
 					end = p.end - 1
 				}
 				v = p.call(nil, chain, args, p.src[startOff:p.f.Toks[end].End])
+				if len(chain) == 1 && len(args) == 0 {
+					accessor = chain[0]
+				}
+			}
+			if cur != nil {
+				accessor = ""
 			}
 			cur, chain, method = &v, nil, ""
 			p.i = cl + 1
@@ -678,6 +685,14 @@ loop:
 		}
 	}
 	if cur != nil {
+		if method != "" && accessor != "" && !cur.Known() {
+			// cfg().issuer: the member of what a parameter function returns
+			if _, fn, idx := p.r.nameDefs(p.c, accessor); fn != nil {
+				if v, ok := p.r.paramAccessorMember(p.c, *fn, idx, accessor, method); ok {
+					return v
+				}
+			}
+		}
 		return *cur
 	}
 	return p.r.lookupChain(p.c, chain)
@@ -791,7 +806,7 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 			r.quiet++
 			rv := r.lookupChain(p.c, callee[:len(callee)-1])
 			r.quiet--
-			if rv.Bound() {
+			if rv.Bound() || len(rv.Parts) == 1 && rv.Parts[0].Kind == PartParam {
 				if lx.ValueWord("replace_methods", name) {
 					return p.replaceCall(rv, args)
 				}

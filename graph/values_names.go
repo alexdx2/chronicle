@@ -229,6 +229,10 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 			if v, ok := r.configValue(c, strings.Join(names[1:], ".")); ok {
 				return v
 			}
+			// this.options.baseUrl: a member of a constructor parameter kept as a field
+			if v, ok := r.thisParamMember(c, names[1:]); ok {
+				return v
+			}
 		}
 		return unknownValue()
 	}
@@ -245,7 +249,7 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 	if _, fn, _ := r.nameDefs(c, names[0]); fn != nil {
 		// a member of a parameter (opts.baseUrl): the caller supplies it, no
 		// config key is "the" value of it
-		return paramValue(strings.Join(names, "."))
+		return r.paramMember(c, *fn, pidxOf(r, c, names[0]), names)
 	}
 	if v, ok := r.configValue(c, strings.Join(names, ".")); ok {
 		return v

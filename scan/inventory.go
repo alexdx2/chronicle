@@ -10,9 +10,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
 
 // InvFile is one tracked file of the repository.
@@ -38,6 +40,9 @@ type Inventory struct {
 	maxBytes int64
 	skipped  map[string]bool
 	routes   map[string]bool // source files whose text registers HTTP routes
+	// routeConfig are source files, at any depth, whose text calls a function the lexicon says
+	// names the route files of an application (routes.route_files: withRouting(api: ..)).
+	routeConfig map[string]bool
 }
 
 // isBinaryHead reports whether the leading bytes of a file mark it binary
@@ -64,11 +69,12 @@ func BuildInventory(root string, maxBytes int64) (*Inventory, error) {
 		maxBytes = defaultMaxFileBytes
 	}
 	inv := &Inventory{
-		ByExt:    map[string]int{},
-		TopDirs:  map[string]int{},
-		maxBytes: maxBytes,
-		skipped:  map[string]bool{},
-		routes:   map[string]bool{},
+		ByExt:       map[string]int{},
+		TopDirs:     map[string]int{},
+		maxBytes:    maxBytes,
+		skipped:     map[string]bool{},
+		routes:      map[string]bool{},
+		routeConfig: map[string]bool{},
 
 		SkipReasons: map[string]string{},
 	}
@@ -119,8 +125,13 @@ func BuildInventory(root string, maxBytes int64) (*Inventory, error) {
 			inv.Skipped = append(inv.Skipped, p)
 			inv.skipped[p] = true
 		} else if isSourceFile(p) {
-			if b, rerr := readHeadN(filepath.Join(root, filepath.FromSlash(p)), maxRouteScanBytes); rerr == nil && routeRegistration.Match(b) {
-				inv.routes[p] = true
+			if b, rerr := readHeadN(filepath.Join(root, filepath.FromSlash(p)), maxRouteScanBytes); rerr == nil {
+				if routeRegistration.Match(b) {
+					inv.routes[p] = true
+				}
+				if re := routeFileCallRe(); re != nil && re.Match(b) {
+					inv.routeConfig[p] = true
+				}
 			}
 		}
 	}
@@ -242,4 +253,31 @@ const maxRouteScanBytes = 64 * 1024
 // HasRoutes reports whether the file's text registers HTTP routes.
 func (inv *Inventory) HasRoutes(p string) bool {
 	return inv != nil && inv.routes[p]
+}
+
+var (
+	routeFileCallOnce sync.Once
+	routeFileCall     *regexp.Regexp
+)
+
+// routeFileCallRe matches a call of a function the lexicon names as the one that tells an
+// application where its route files are (routes.route_files). Nil when the lexicon has none.
+func routeFileCallRe() *regexp.Regexp {
+	routeFileCallOnce.Do(func() {
+		var names []string
+		for _, r := range lexicon.Default().Routes.RouteFiles {
+			if r.Call != "" {
+				names = append(names, regexp.QuoteMeta(r.Call))
+			}
+		}
+		if len(names) > 0 {
+			routeFileCall = regexp.MustCompile(`\b(?:` + strings.Join(names, "|") + `)\s*\(`)
+		}
+	})
+	return routeFileCall
+}
+
+// HasRouteConfig reports whether the file calls a route-file registrar of the lexicon.
+func (inv *Inventory) HasRouteConfig(p string) bool {
+	return inv != nil && inv.routeConfig[p]
 }

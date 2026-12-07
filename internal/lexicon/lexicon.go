@@ -148,6 +148,9 @@ type Lexicon struct {
 	Values          Values            `yaml:"values"`
 	Calls           Calls             `yaml:"calls"`
 	Routes          Routes            `yaml:"routes"`
+	DeployEnvForms  DeployEnvForms    `yaml:"deploy_env_forms"`
+	DeployUnitKeys  DeployUnitKeys    `yaml:"deploy_unit_keys"`
+	SeedSourceExts  []string          `yaml:"seed_source_exts"`
 
 	verbOf                              map[string]string
 	callSet                             map[string]map[string]bool
@@ -237,6 +240,7 @@ func Parse(b []byte) (*Lexicon, error) {
 		"base_ctors": set(c.BaseSetters.Constructors), "base_clients": set(c.BaseSetters.Clients),
 		"non_client": set(c.NonClientReceivers),
 	}
+	lx.initDeploy()
 	r := &lx.Routes
 	r.sets = map[string]map[string]bool{
 		"engine_exts": set(r.EngineExts), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),

@@ -111,3 +111,10 @@ const (
 	CodeRouteComposed  = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
 	CodeRouteVerbless  = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
 )
+
+// Deploy bindings (bindings.go; spec W7 B5).
+const (
+	CodeBindAdd      = "W7-BIND-ADD"       // a deploy binding became a BINDS_ADDRESS edge (one row per binding)
+	CodeBindNoTarget = "W7-BIND-NO-TARGET" // a binding whose address names no unit or host: no edge
+	CodeBindSelf     = "W7-BIND-SELF"      // a binding of a unit to itself: no edge
+)

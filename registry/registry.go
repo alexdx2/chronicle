@@ -286,6 +286,7 @@ var edgeIntentLabels = map[string]string{
 	"IMPORTS":          "module import",
 	"CALLS_SERVICE":    "HTTP client call to service",
 	"CALLS_ENDPOINT":   "HTTP client call to endpoint",
+	"BINDS_ADDRESS":    "deploy document binds a unit's variable to an address",
 	"READS_FIELD":      "code reads a specific data field",
 	"WRITES_FIELD":     "code writes a specific data field",
 	"REFERENCES_MODEL": "FK / @relation",

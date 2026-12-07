@@ -427,3 +427,63 @@ routes:
     container_imports: [ws.rs]
     # A web archive's context root: an explicit document key, else the build's final name.
     context_root: {file: jboss-web.xml, element: context-root, build_file: pom.xml, packaging: war, final_name: finalName, root_names: [ROOT]}
+
+# Deploy bindings (scan/codeindex_bindings.go, graph/bindings.go; spec W7 B5). The spellings of
+# the places a deploy document binds an environment variable of a unit to an address. A row here
+# is a spelling of a mechanism, never a tool: Helm values, compose, kustomize, Kubernetes
+# manifests, ECS task definitions and Terraform all state the same two things, who (the unit)
+# and what (variable = value), and these lists say how each document spells them.
+deploy_env_forms:
+  # A key whose value lists the environment of the unit that owns the mapping: a list of
+  # {name, value} entries, a list of "NAME=value" strings or a map of NAME to value.
+  env_keys: [env, environment, envVars, env_vars, extraEnv, extra_env, extraEnvVars]
+  entry_name_keys: [name, Name]
+  entry_value_keys: [value, Value]
+  # A key whose value lists "NAME=value" literals (a generated config map).
+  literal_keys: [literals]
+  # A key whose value names the files that hold more entries (read as dotenv, relative to the document).
+  env_file_keys: [env_file, envs, env_files]
+  # A container key that names the generated config map its environment comes from.
+  config_refs: [configMapRef, configMapKeyRef]
+  # A top-level key with one of these prefixes is a template, not a unit.
+  template_key_prefixes: ["x-"]
+  # A deploy document is no document of these directories (CI, template sources, dependencies).
+  skip_dirs: [".github", ".gitlab", ".circleci", "templates", "node_modules", "vendor", "testdata", "test", "tests"]
+  # A value is an address when it has one of these schemes, or is host:port under a variable
+  # whose name ends in one of the suffixes (lower case).
+  address_schemes: [http, https, grpc, grpcs, ws, wss]
+  address_var_suffixes: [url, uri, addr, address, host, endpoint, server, base]
+  loopback_hosts: [localhost, 127.0.0.1, 0.0.0.0, "::1"]
+  # A host that ends in one of these names a unit of the cluster by its first label.
+  internal_suffixes: [.svc.cluster.local, .cluster.local, .svc, .internal, .local]
+  # The environment a document states is the directory below one of env_dirs, else the one word of
+  # its file name that is not an ignored word; env_words renames a word (compose merges `override` over the base).
+  env_dirs: [overlays, envs, environments, env, stages]
+  env_ignore_words: [values, docker, compose, kustomization, helm, chart, value, config, terraform, main, default]
+  env_words: {override: local}
+  # Variable files of a Terraform stack: the file name without the extension is the environment.
+  var_files: [.tfvars]
+  # Terraform: the block whose jsonencode(...) holds the containers, the keys of a container.
+  container_blocks: [container_definitions]
+  container_env_keys: [environment]
+  container_image_keys: [image]
+  # A resource reference in an interpolation is read from the resource's own attribute.
+  resource_name_attrs: [name, id]
+
+# Where a unit's name is written, in order: the first row that reads wins. `image` rows name the
+# artifact that runs (its basename without registry and tag); `names` rows name the deployment.
+deploy_unit_keys:
+  image: [image, image.repository]
+  # No image: the unit is what the directory a build names holds (compose `build: ../sync`, `build: {context: .}`).
+  build: [build]
+  names: [app.name, fullnameOverride, name]
+  # Kubernetes workload kinds: the document's metadata.name names the unit when the container does not.
+  workload_kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod, ReplicaSet]
+  doc_name: metadata.name
+  # The file that names the chart a directory holds (its name is the unit of a values file with none).
+  chart_files: [Chart.yaml, Chart.yml]
+
+# Source extensions that earn an include glob in a seed manifest (scan/bootstrap.go): the
+# languages of the families the route engine reads (routes.engine_exts) plus the schema
+# languages. A repository in a family the list lacks gets no source in scope at all.
+seed_source_exts: [.cjs, .cs, .cts, .ex, .exs, .go, .gql, .graphql, .groovy, .java, .js, .jsx, .kt, .mjs, .mts, .php, .prisma, .proto, .py, .rb, .rs, .scala, .ts, .tsx]

@@ -558,7 +558,7 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	}
 	v := res.Resolve(fs.file, urlExpr, c.Line)
 	res.holdParams.on = false
-	site.URL = v
+	site.URL = g.fillParamMembers(res, fs, c, v)
 	return g.finishSite(fs, site, c, verb != "", urlExpr)
 }
 
