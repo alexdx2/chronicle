@@ -3,6 +3,7 @@ package deps
 import (
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -24,16 +25,26 @@ func addImageUnits(root string, opts Options, r *Report) {
 	for _, f := range opts.AllFiles {
 		tracked[filepath.ToSlash(f)] = true
 	}
+	// a repository that has package units has its images beside them: those Dockerfiles
+	// deploy or support the packages (a grafana image under docker/), they are no units.
+	// Decided once, before any image unit exists: the images of a repository without
+	// packages are all units.
+	if hasPackageUnit(r) {
+		return
+	}
+	files := make([]string, 0, len(opts.AllFiles))
 	for _, f := range opts.AllFiles {
-		f = filepath.ToSlash(f)
+		files = append(files, filepath.ToSlash(f))
+	}
+	sort.Strings(files)
+	unitOf := map[string]bool{} // directories that already have an image unit (Dockerfile and Dockerfile.dev: one unit)
+	for _, f := range files {
 		b := strings.ToLower(path.Base(f))
 		if b != "dockerfile" && !strings.HasPrefix(b, "dockerfile.") && !strings.HasSuffix(b, ".dockerfile") {
 			continue
 		}
 		dir := path.Dir(f)
-		// a repository that has package units has its images beside them: those Dockerfiles
-		// deploy or support the packages (a grafana image under docker/), they are no units
-		if hasPackageUnder(r, ".") {
+		if unitOf[dir] {
 			continue
 		}
 		body, err := osReadFile(joinRoot(root, f))
@@ -51,15 +62,15 @@ func addImageUnits(root string, opts Options, r *Report) {
 		if name == "" || name == "." {
 			continue
 		}
+		unitOf[dir] = true
 		r.Publishes = append(r.Publishes, Package{Name: name, Ecosystem: ImageEcosystem, File: f, Line: line, Text: text, App: true, ImageOnly: true})
 	}
 }
 
-// hasPackageUnder: some package manifest of the report sits in dir or below it.
-func hasPackageUnder(r *Report, dir string) bool {
+// hasPackageUnit: the report holds a package manifest unit (an image-only unit is no package).
+func hasPackageUnit(r *Report) bool {
 	for _, p := range r.Publishes {
-		pd := path.Dir(filepath.ToSlash(p.File))
-		if dir == "." || pd == dir || strings.HasPrefix(pd, dir+"/") {
+		if !p.ImageOnly {
 			return true
 		}
 	}

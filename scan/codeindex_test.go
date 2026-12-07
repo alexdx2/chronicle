@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/alexdx2/chronicle-core/graph"
 )
 
 // The code index feeds the constants the route and channel passes follow, in
@@ -26,7 +28,7 @@ func TestCodeIndex_ConstantsPerFamily(t *testing.T) {
 		os.WriteFile(fp, []byte(s), 0o644)
 		list = append(list, p)
 	}
-	idx := buildCodeIndex(root, list)
+	idx := buildCodeIndex(newSourceStore(root, &graph.ConfigHosts{}), list)
 	got := map[string]string{}
 	for _, k := range constsFromIndex(idx) {
 		got[k.Class+"."+k.Name] = k.Value

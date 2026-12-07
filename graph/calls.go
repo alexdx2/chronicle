@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
@@ -476,7 +477,6 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	// the address: a keyed argument, a key of an options object, else the first plain argument
 	var urlExpr, methodExpr string
 	var plain []int
-	urlIdx := -1
 	for i, a := range c.Args {
 		if a.Name != "" {
 			switch {
@@ -519,15 +519,14 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 		for _, i := range plain {
 			v := res.Resolve(fs.file, unwrapURL(c.Args[i].Text), c.Line)
 			if cn := v.Canonical(); strings.Contains(cn, "/") || strings.Contains(cn, "://") || len(v.Parts) > 0 && (v.Parts[0].Kind == PartEnv || v.Parts[0].Kind == PartKey || v.Parts[0].Kind == PartEntry) {
-				urlIdx, urlExpr = i, c.Args[i].Text
+				urlExpr = c.Args[i].Text
 				break
 			}
 		}
 		if urlExpr == "" && len(plain) > 0 {
-			urlIdx, urlExpr = plain[0], c.Args[plain[0]].Text
+			urlExpr = c.Args[plain[0]].Text
 		}
 	}
-	_ = urlIdx
 	if methodExpr != "" && site.Method == "" || verb == "" && methodExpr != "" {
 		if m := methodOfText(methodExpr); m != "" {
 			site.Method = m
@@ -629,13 +628,17 @@ func (g *Graph) nonClientReceiver(recv []string) bool {
 	if lx.CallWord("non_client", last) || lx.CallWord("non_client", strings.Join(recv, ".")) {
 		return true
 	}
-	l := strings.ToLower(last)
-	for _, w := range []string{"map", "dict", "cache", "headers", "params", "store", "registry"} {
-		if strings.HasSuffix(l, w) && !strings.Contains(l, "client") {
-			return true
+	toks := nameTokens(last)
+	if len(toks) == 0 {
+		return false
+	}
+	for _, t := range toks {
+		if t == "client" {
+			return false
 		}
 	}
-	return false
+	// the last word of the name (userMap, sessionCache) names a collection
+	return lx.CallWord("non_client_lower", toks[len(toks)-1])
 }
 
 // finishSite decides whether a call is a sink: its address must read as an
@@ -657,6 +660,9 @@ func (g *Graph) finishSite(fs *fileSites, site *CallSite, c lexis.Call, verbCall
 	}
 	hasSlash := strings.Contains(canon, "/")
 	paramOnly := !v.Bound() && g.paramsOfFunc(site, v)
+	if g.registersRoute(fs, c, verbCall, v, baseOK) {
+		return nil
+	}
 	clientish := !verbCall || baseOK || g.clientReceiver(c) || site.Kind == "chain"
 	ok := false
 	switch {
@@ -717,19 +723,133 @@ func (g *Graph) paramsOfFunc(site *CallSite, v Value) bool {
 	return n > 0
 }
 
-// clientReceiver says the receiver of a call is named like an HTTP client.
+// clientReceiver says the receiver of a call is named like an HTTP client: a
+// word of the lexicon's client_words is a whole word of the receiver's name
+// (client, httpClient, rest_template, okHttp), not a part of another word.
 func (g *Graph) clientReceiver(c lexis.Call) bool {
 	if len(c.Callee) < 2 {
 		return c.Chained
 	}
-	l := strings.ToLower(strings.Join(c.Callee[:len(c.Callee)-1], "."))
-	for _, w := range g.lex().Calls.ClientWords {
-		if strings.Contains(l, w) {
-			return true
+	words := g.lex().Calls.ClientWords
+	for _, tok := range nameTokens(strings.Join(c.Callee[:len(c.Callee)-1], ".")) {
+		for _, w := range words {
+			if tok == w || len(w) >= 4 && strings.HasSuffix(tok, w) {
+				return true
+			}
 		}
 	}
 	return false
 }
+
+// nameTokens splits an identifier path into lower-case words at dots, underscores,
+// dashes and camel-case humps (apiRouter -> api, router; HTTPClient -> http, client).
+func nameTokens(s string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	rs := []rune(s)
+	for i, r := range rs {
+		switch {
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			flush()
+		case unicode.IsUpper(r) && len(cur) > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1]) || i+1 < len(rs) && unicode.IsLower(rs[i+1]) && unicode.IsUpper(rs[i-1])):
+			flush()
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+	}
+	flush()
+	return out
+}
+
+// registersRoute says a verb call is the registration of a handler, not a
+// request: it is written as an annotation, or its address is a path (no scheme,
+// no host, no environment) and a later argument is a function value (a lambda,
+// a function literal, or a reference to a function the repository declares), or
+// its receiver is a variable the code index shows built by a router/app
+// constructor of the lexicon. A client with a known base is never a router.
+func (g *Graph) registersRoute(fs *fileSites, c lexis.Call, verbCall bool, v Value, baseOK bool) bool {
+	if !verbCall || baseOK || len(v.Parts) == 0 {
+		return false
+	}
+	if f := fs.f; f != nil && strings.HasPrefix(f.LineText(c.Line), "@") {
+		return true // a decorator or annotation line
+	}
+	canon := v.Canonical()
+	if v.Parts[0].Kind != PartLit || strings.Contains(canon, "://") {
+		return false
+	}
+	idx := g.resolver().Index
+	for i, a := range c.Args {
+		if i == 0 {
+			continue
+		}
+		if isFuncValue(a.Text) {
+			return true
+		}
+		if ref := lastIdent(a.Text); ref != "" && len(idx.FuncsNamed(ref)) > 0 {
+			return true
+		}
+	}
+	if len(c.Callee) >= 2 && g.routerVariable(fs.file, c.Callee[0]) {
+		return strings.HasPrefix(canon, "/") || !hasScheme(canon)
+	}
+	return false
+}
+
+func hasScheme(s string) bool { return strings.Contains(s, "://") }
+
+var funcLiteralRe = regexp.MustCompile(`^\s*(?:async\s+)?(?:function\b|func\s*\(|def\s|lambda\b|fn\s*\(|\|[^|]*\|)`)
+
+// isFuncValue says an argument's text is a function value: an arrow or block
+// lambda, or a function literal.
+func isFuncValue(e string) bool { return isLambda(e) || funcLiteralRe.MatchString(e) }
+
+// lastIdent returns the identifier an argument is made of when it is a plain
+// (dotted, `::`, `this.`) name, "" otherwise.
+func lastIdent(e string) string {
+	e = strings.TrimSpace(e)
+	if e == "" || !plainRefRe.MatchString(e) {
+		return ""
+	}
+	if i := strings.LastIndexAny(e, ".:"); i >= 0 {
+		e = e[i+1:]
+	}
+	return e
+}
+
+var plainRefRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)*$`)
+
+// routerVariable says name is, in file, assigned the result of a constructor or
+// derivation the lexicon lists as making routing objects (routes.router_ctors,
+// sub_router_ctors, derive_calls, own_prefix_calls).
+func (g *Graph) routerVariable(file, name string) bool {
+	idx := g.resolver().Index
+	lx := g.lex()
+	for _, d := range idx.DefsNamed(name) {
+		if d.File != file {
+			continue
+		}
+		for _, m := range calleeNameRe.FindAllStringSubmatch(d.Expr, -1) {
+			n := m[1]
+			if i := strings.LastIndexAny(n, ".:"); i >= 0 {
+				n = n[i+1:]
+			}
+			if lx.RouteWord("router_ctors", n) || lx.RouteWord("sub_router_ctors", n) || lx.RouteWord("derive_calls", n) || lx.RouteWord("own_prefix_calls", n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var calleeNameRe = regexp.MustCompile(`([A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)*)\s*\(`)
 
 // noteSummary records a sink whose address is made of the enclosing function's
 // parameters only (a pass-through wrapper), or that sits in generated code.

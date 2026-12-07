@@ -4,6 +4,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -20,14 +21,7 @@ type defRef struct {
 }
 
 func lineText(f *lexis.File, line int) string {
-	if f == nil || line < 1 {
-		return ""
-	}
-	ls := strings.Split(string(f.Src), "\n")
-	if line > len(ls) {
-		return ""
-	}
-	return strings.TrimSpace(ls[line-1])
+	return f.LineText(line)
 }
 
 // ancestors lists the scope and its parents, innermost first.
@@ -423,9 +417,9 @@ func (r *Resolver) callMemberDefs(c vctx, names []string, owner, member string) 
 	return defs
 }
 
-// ctorNames are the names a constructor is declared under; a call site names
-// the class.
-var ctorNames = map[string]bool{"constructor": true, "__init__": true, "initialize": true, "init": true, "__construct": true, "new": true}
+// isCtorName says a function name is one a constructor is declared under (lexicon values.constructor_names);
+// a call site names the class.
+func isCtorName(n string) bool { return lexicon.Default().ValueWord("constructor_names", n) }
 
 // paramValue follows a parameter to the call sites of its function. The sites
 // that resolve must agree; with none, the parameter stays a parameter.
@@ -439,7 +433,7 @@ func (r *Resolver) paramValue(c vctx, fn lexis.Scope, idx int, name string) Valu
 	}
 	callee := fn.Name
 	if f := c.f; f != nil {
-		if ts := typeScopeOf(f, fn.ID); ts >= 0 && (ctorNames[fn.Name] || f.Scopes[ts].Name == fn.Name) {
+		if ts := typeScopeOf(f, fn.ID); ts >= 0 && (isCtorName(fn.Name) || f.Scopes[ts].Name == fn.Name) {
 			callee = f.Scopes[ts].Name
 		}
 	}

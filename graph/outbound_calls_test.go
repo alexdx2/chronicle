@@ -253,15 +253,11 @@ func TestOutbound_RelativePathThroughConfiguredClient(t *testing.T) {
 				t.Fatalf("unresolved: %+v", res.Unresolved)
 			}
 			rows := edgeRows(t, s, "CALLS_SERVICE")
-			for _, r := range g.Ledger().Rows() {
-				t.Logf("LEDGER %s %s %s %s:%d %s | %s", r.Stage, r.Outcome, r.Code, r.File, r.Line, r.Kind, r.Detail)
-			}
 			want := "service:external_system:demo:" + c.host
 			ev, ok := rows[want]
 			if !ok {
 				t.Fatalf("no active CALLS_SERVICE to %s: %v", want, activeEdgesOf(t, s, "CALLS_SERVICE"))
 			}
-			_ = g
 			var codeLine int
 			for _, e := range ev {
 				if e.FilePath == c.file {

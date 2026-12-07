@@ -2,6 +2,7 @@ package lexicon
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/truth/extract"
@@ -220,5 +221,67 @@ func TestDeployRows(t *testing.T) {
 	}
 	if len(lx.SeedSourceExts) == 0 {
 		t.Error("seed_source_exts")
+	}
+}
+
+// Imports: a bare specifier of a package ecosystem is no repository path, an alias prefix is.
+func TestImportRules(t *testing.T) {
+	lx := Default()
+	r, g1, ok := lx.ImportRuleOf("src/a.ts")
+	if !ok || r.Bare != "rooted" || len(r.AliasPrefixes) == 0 {
+		t.Fatalf("ts rule: %+v", r)
+	}
+	_, g2, _ := lx.ImportRuleOf("src/b.tsx")
+	_, g3, _ := lx.ImportRuleOf("a.py")
+	if g1 != g2 || g1 == g3 {
+		t.Errorf("groups: ts %d tsx %d py %d", g1, g2, g3)
+	}
+	if _, _, ok := lx.ImportRuleOf("a.unknown"); ok {
+		t.Error("an unknown extension has no import rule")
+	}
+	if _, err := Parse([]byte("families:\n  ext: {.a: x}\nfamilies_syntax: {x: {}}\nimports:\n  rules:\n    - {exts: [.a], bare: nonsense}\n")); err == nil {
+		t.Error("a bad bare mode must be refused")
+	}
+}
+
+// Source limits: a bundle and an oversize file are refused, ordinary code is not.
+func TestSourceSkip(t *testing.T) {
+	lx := Default()
+	if c, _ := lx.SourceSkip([]byte("const a = 1\nconst b = 2\n")); c != "" {
+		t.Errorf("ordinary source skipped: %s", c)
+	}
+	if c, _ := lx.SourceSkip([]byte(strings.Repeat("a(1);", 4000))); c != SkipMinified {
+		t.Errorf("one 20000 byte line: %q", c)
+	}
+	dense := strings.Repeat(strings.Repeat("x", 500)+"\n", 40)
+	if c, _ := lx.SourceSkip([]byte(dense)); c != SkipMinified {
+		t.Errorf("dense text: %q", c)
+	}
+	if c, _ := lx.SourceSkip([]byte(strings.Repeat("a = 1\n", 60000))); c != SkipOversize {
+		t.Errorf("oversize: %q", c)
+	}
+}
+
+// Config documents and skipped directories are rows too.
+func TestConfigDocsAndSkipDirs(t *testing.T) {
+	lx := Default()
+	cd := lx.Routes.UnitPrefix.ConfigDocs
+	if row, prof, ok := cd.ConfigDocOf("application-prod.yml"); !ok || !prof || row.Format != "keys" {
+		t.Errorf("application-prod.yml: %+v %v %v", row, prof, ok)
+	}
+	if row, prof, ok := cd.ConfigDocOf("application.conf"); !ok || prof || row.Format != "assign_lines" {
+		t.Errorf("application.conf: %+v %v %v", row, prof, ok)
+	}
+	if _, _, ok := cd.ConfigDocOf("pom.xml"); ok {
+		t.Error("pom.xml is no config document")
+	}
+	if !lx.InSkippedDir("web/node_modules/a/b.js") || !lx.InSkippedDir("svc/obj/Debug/x.cs") {
+		t.Error("vendored and build output directories are skipped")
+	}
+	if lx.InSkippedDir("tools/bin/cli.js") || lx.InSkippedDir("bin/run.rb") {
+		t.Error("a bin/ directory is source outside .NET")
+	}
+	if !lx.OperationMethod("Query") || lx.OperationMethod("GET") {
+		t.Error("operation methods")
 	}
 }

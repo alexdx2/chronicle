@@ -69,12 +69,13 @@ func (g *Graph) buildSummarySites() {
 			if fs.generated {
 				continue
 			}
+			capped := g.noteCappedCallers(sm.fn)
 			// the callers of a pass-through wrapper are the calls when they are code outside
 			// the wrapper's own file (each file reaches its own service); callers inside the
 			// file are one helper's uses, and the sink is the call
 			var made []*CallSite
-			for f, ds := range g.derived {
-				made = append(made, ds[before[f]:]...)
+			for _, f := range sortedStringKeys(g.derived) {
+				made = append(made, g.derived[f][before[f]:]...)
 			}
 			outside := false
 			for _, d := range made {
@@ -86,6 +87,9 @@ func (g *Graph) buildSummarySites() {
 				for f := range g.derived {
 					g.derived[f] = g.derived[f][:before[f]]
 				}
+				sm.site.collapsed = true
+			} else if capped {
+				// the callers the index kept are not all of them: the wrapper's own sink stays a call too
 				sm.site.collapsed = true
 			}
 		}
@@ -132,6 +136,27 @@ func (g *Graph) propagate(fs *fileSites, sm sinkSummary, fn string, depth int, s
 			g.derived[cc.File] = append(g.derived[cc.File], site)
 		}
 	}
+}
+
+// noteCappedCallers writes one ledger row for every caller of fn that the
+// code index kept out (CodeIndex.MaxCallersPerName) and says there were any.
+func (g *Graph) noteCappedCallers(fn string) bool {
+	idx := g.resolver().Index
+	rest := idx.CappedCalls[fn]
+	if len(rest) == 0 {
+		return false
+	}
+	if g.cappedNoted == nil {
+		g.cappedNoted = map[string]bool{}
+	}
+	if !g.cappedNoted[fn] {
+		g.cappedNoted[fn] = true
+		for _, cc := range rest {
+			g.note(Disposition{File: cc.File, Line: cc.Line, Kind: "call_site", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeDropped, Code: CodeSummaryCapped,
+				Detail: fmt.Sprintf("caller of %s beyond the %d callers the index keeps: not followed", fn, MaxCallersPerName)})
+		}
+	}
+	return true
 }
 
 // reaches says the name fn written in caller means the function of file: the
@@ -327,7 +352,7 @@ func (g *Graph) injectDeclaredCalls(files []fileFacts, idx map[string]int, seen 
 		if d.Base != "" {
 			target = joinCallBase(d.Base, d.Path)
 		} else if !strings.HasPrefix(target, "/") {
-			target = "/" + target // Retrofit writes "booking/x": a route, not a host
+			target = "/" + target // a declared path with no base is a route ("booking/x"), not a host
 		}
 		files[i].facts = append(files[i].facts, Fact{
 			Kind: "http_call", From: d.Class, FromType: "provider", Method: d.Method, Target: target,
@@ -336,4 +361,50 @@ func (g *Graph) injectDeclaredCalls(files []fileFacts, idx map[string]int, seen 
 		})
 	}
 	return files
+}
+
+// injectDeclaredModels writes the models files declare by shape (a CREATE TABLE) as model facts of
+// those files. A file the scan has no coverage row for is not a source of facts.
+func (g *Graph) injectDeclaredModels(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
+	c := g.domainConfig
+	if c == nil || len(c.DeclaredModels) == 0 {
+		return files
+	}
+	var scanned map[string]bool
+	for _, d := range c.DeclaredModels {
+		i, ok := idx[d.File]
+		if !ok {
+			if scanned == nil {
+				scanned = g.coveredFiles(domainKey)
+			}
+			if !scanned[d.File] {
+				g.note(Disposition{File: d.File, Line: d.Line, Kind: "model", Origin: OriginConfig, Stage: StageInject,
+					Outcome: OutcomeDropped, Code: CodeAddFileNotScanned, Detail: "the scan has no coverage row for the file: " + d.Text})
+				continue
+			}
+			files = append(files, fileFacts{filePath: d.File})
+			i = len(files) - 1
+			idx[d.File] = i
+		}
+		key := fmt.Sprintf("%s\x00model\x00%s", d.File, strings.ToLower(d.Name))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		files[i].facts = append(files[i].facts, Fact{
+			Kind: "model", To: d.Name, Origin: configUseOrigin, Line: d.Line, EvidenceText: d.Text, Confidence: 1.0,
+			Note: "declared by a schema statement",
+		})
+	}
+	return files
+}
+
+// sortedStringKeys is a stable iteration order over a string-keyed map.
+func sortedStringKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

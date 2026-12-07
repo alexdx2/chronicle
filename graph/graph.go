@@ -119,14 +119,18 @@ type Graph struct {
 	rc *resolveCtx
 	// srcCache holds the source files hostFromConfigSymbol read during one
 	// ResolveExtractions, by repo-relative path.
-	srcCache map[string]string
+	srcCache     map[string]string
+	cappedNoted  map[string]bool // wrapper names whose capped callers are in the ledger
+	skippedNoted bool            // the skipped-source rows of the domain are in the ledger
 	// liveCache holds the lexical model (comments, strings) of the files the
 	// call anchor read, for one resolve.
 	liveCache map[string]*lexis.File
 	// codeCache and valRes serve the value resolver (values.go): the full
 	// lexical model of the files it follows, and the resolver of the domain.
-	codeCache map[string]*lexis.File
-	valRes    *Resolver
+	codeCache      map[string]*lexis.File
+	codeCacheOrder []string
+	codeCacheBytes int
+	valRes         *Resolver
 	// siteCache holds the request sinks of each file read this resolve (calls.go).
 	siteCache   map[string]*fileSites
 	siteDone    bool

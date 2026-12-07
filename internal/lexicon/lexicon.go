@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -26,6 +27,8 @@ type Syntax struct {
 	Interp         map[string]string `yaml:"interp"`      // quote -> interpolation form
 	// CommandCalls: a call may be written without parentheses (`get "/x", to: y`, `scope "/api" do`).
 	CommandCalls bool `yaml:"command_calls"`
+	// BlockCalls: a call may be only a trailing block, `name { }` or `"text".name { }` (Kotlin, Groovy, Scala DSLs).
+	BlockCalls bool `yaml:"block_calls"`
 }
 
 // Families maps files to a family name.
@@ -74,6 +77,8 @@ type Values struct {
 	FormatCalls        []string `yaml:"format_calls"`
 	EnvRoots           []string `yaml:"env_roots"`
 	EnvCalls           []string `yaml:"env_calls"`
+	// ConstructorNames are the names a constructor is declared under; a call names its class.
+	ConstructorNames []string `yaml:"constructor_names"`
 }
 
 // SinkRow is one row of calls.request_sinks.
@@ -106,10 +111,14 @@ type DeclAnnot struct {
 	Langs     []string `yaml:"langs"`
 	MethodArg string   `yaml:"method_arg"`
 	PathArgs  []string `yaml:"path_args"`
+	// NamedPathOnly: the path is read only from PathArgs, never from a positional argument.
+	NamedPathOnly bool `yaml:"named_path_only"`
 }
 
 // ClientDecl are the declarative-client spellings.
 type ClientDecl struct {
+	// Exts are the extensions of the files declarative clients are read in (empty: every code file).
+	Exts        []string    `yaml:"exts"`
 	Annots      []DeclAnnot `yaml:"annots"`
 	Markers     []string    `yaml:"markers"`
 	PrefixAnnot []string    `yaml:"prefix_annots"`
@@ -135,27 +144,194 @@ type Calls struct {
 	ClientDecl         ClientDecl          `yaml:"client_decl"`
 }
 
+// ImportRule says how the import specifiers of the files with these
+// extensions name repository files. Bare: "repo_path" (a specifier is a path
+// from some source root of the repository: dotted packages, Go paths) or
+// "rooted" (a specifier is a repository path only after an alias prefix or
+// when its first element is a directory of the repository; anything else is a
+// package of an ecosystem). TailFallback lets a dotted specifier match by its
+// last two elements when no path or directory matched.
+type ImportRule struct {
+	Exts          []string `yaml:"exts"`
+	Bare          string   `yaml:"bare"`
+	AliasPrefixes []string `yaml:"alias_prefixes"`
+	TailFallback  bool     `yaml:"tail_fallback"`
+}
+
+// SourceLimits bound what the scan reads as source. A file over MaxBytes, or a
+// file that is a bundle (a line longer than MaxLineBytes, or at least
+// DenseMinBytes of text with an average line longer than DenseAvgLine), is not
+// lexed; the scan records why in the ledger.
+type SourceLimits struct {
+	MaxBytes      int `yaml:"max_bytes"`
+	MaxLineBytes  int `yaml:"max_line_bytes"`
+	DenseMinBytes int `yaml:"dense_min_bytes"`
+	DenseAvgLine  int `yaml:"dense_avg_line"`
+}
+
+// Skip codes of SourceSkip.
+const (
+	SkipOversize = "oversize"
+	SkipMinified = "minified"
+)
+
+// SourceSkip says why a source file must not be lexed: "" when it may be.
+// The detail is a sentence for the ledger.
+func (lx *Lexicon) SourceSkip(src []byte) (code, detail string) {
+	l := lx.SourceLimits
+	if l.MaxBytes > 0 && len(src) > l.MaxBytes {
+		return SkipOversize, fmt.Sprintf("%d bytes, over the %d byte limit", len(src), l.MaxBytes)
+	}
+	longest, lines, cur := 0, 1, 0
+	for _, c := range src {
+		if c == '\n' {
+			if cur > longest {
+				longest = cur
+			}
+			cur = 0
+			lines++
+			continue
+		}
+		cur++
+	}
+	if cur > longest {
+		longest = cur
+	}
+	if l.MaxLineBytes > 0 && longest > l.MaxLineBytes {
+		return SkipMinified, fmt.Sprintf("a line of %d bytes (limit %d): a bundled or generated file", longest, l.MaxLineBytes)
+	}
+	if l.DenseMinBytes > 0 && l.DenseAvgLine > 0 && len(src) >= l.DenseMinBytes && len(src)/lines > l.DenseAvgLine {
+		return SkipMinified, fmt.Sprintf("%d bytes in %d lines (average over %d): a bundled or generated file", len(src), lines, l.DenseAvgLine)
+	}
+	return "", ""
+}
+
+// DeclRow is a declaration the scan reads by shape: in files of Exts, every match of Pattern
+// (a regular expression whose first group is the declared name) declares one thing.
+type DeclRow struct {
+	Exts    []string `yaml:"exts"`
+	Pattern string   `yaml:"pattern"`
+
+	re *regexp.Regexp
+}
+
+// Declarations are the things a file declares by a statement of its own language, read without a model.
+type Declarations struct {
+	// Models: a schema statement that defines a stored model (a table).
+	Models []DeclRow `yaml:"models"`
+}
+
+// DeclaredIn returns the compiled rows of a list that read files with the extension of file.
+func (d *Declarations) modelRows(file string) []*regexp.Regexp {
+	ext := strings.ToLower(path.Ext(file))
+	var out []*regexp.Regexp
+	for i := range d.Models {
+		for _, e := range d.Models[i].Exts {
+			if e == ext {
+				out = append(out, d.Models[i].re)
+			}
+		}
+	}
+	return out
+}
+
+// ModelDecls lists the models a file's text declares: name and 1-based line of each match.
+func (lx *Lexicon) ModelDecls(file string, src []byte) []DeclMatch {
+	var out []DeclMatch
+	for _, re := range lx.Declarations.modelRows(file) {
+		for _, m := range re.FindAllSubmatchIndex(src, -1) {
+			if len(m) < 4 || m[2] < 0 {
+				continue
+			}
+			line := 1 + strings.Count(string(src[:m[2]]), "\n")
+			out = append(out, DeclMatch{Name: string(src[m[2]:m[3]]), Line: line})
+		}
+	}
+	return out
+}
+
+// DeclMatch is one declaration found by a DeclRow.
+type DeclMatch struct {
+	Name string
+	Line int
+}
+
+// SkipDirRow lists directories whose files are built output or vendored code;
+// Exts limits the row to files of those extensions (empty: every file).
+type SkipDirRow struct {
+	Dirs []string `yaml:"dirs"`
+	Exts []string `yaml:"exts"`
+}
+
+// InSkippedDir says p lies under a directory the lexicon marks as output or vendored.
+func (lx *Lexicon) InSkippedDir(p string) bool {
+	lower := "/" + strings.ToLower(p)
+	ext := path.Ext(lower)
+	for _, r := range lx.SkipDirs {
+		if len(r.Exts) > 0 {
+			hit := false
+			for _, e := range r.Exts {
+				if e == ext {
+					hit = true
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		for _, d := range r.Dirs {
+			if strings.Contains(lower, "/"+strings.TrimPrefix(d, "/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Imports is the import-resolution section.
+type Imports struct {
+	Rules []ImportRule `yaml:"rules"`
+}
+
 // Lexicon is the parsed data file.
 type Lexicon struct {
+	Imports         Imports           `yaml:"imports"`
+	SourceLimits    SourceLimits      `yaml:"source_limits"`
+	SkipDirs        []SkipDirRow      `yaml:"skip_dirs"`
+	Declarations    Declarations      `yaml:"declarations"`
 	Families        Families          `yaml:"families"`
 	FamiliesSyntax  map[string]Syntax `yaml:"families_syntax"`
 	DeclKeywords    DeclKeywords      `yaml:"decl_keywords"`
 	ControlKeywords []string          `yaml:"control_keywords"`
-	AssignModifiers []string          `yaml:"assign_modifiers"`
-	ImportCalls     []string          `yaml:"import_calls"`
-	TestPaths       TestPaths         `yaml:"test_paths"`
-	Generated       GeneratedMarkers  `yaml:"generated_markers"`
-	Values          Values            `yaml:"values"`
-	Calls           Calls             `yaml:"calls"`
-	Routes          Routes            `yaml:"routes"`
-	DeployEnvForms  DeployEnvForms    `yaml:"deploy_env_forms"`
-	DeployUnitKeys  DeployUnitKeys    `yaml:"deploy_unit_keys"`
-	SeedSourceExts  []string          `yaml:"seed_source_exts"`
+	// BlockNonCalls are words that open a block without being a call of it (`else {`, `try {`).
+	BlockNonCalls   []string         `yaml:"block_non_calls"`
+	AssignModifiers []string         `yaml:"assign_modifiers"`
+	ImportCalls     []string         `yaml:"import_calls"`
+	TestPaths       TestPaths        `yaml:"test_paths"`
+	Generated       GeneratedMarkers `yaml:"generated_markers"`
+	Values          Values           `yaml:"values"`
+	Calls           Calls            `yaml:"calls"`
+	Routes          Routes           `yaml:"routes"`
+	DeployEnvForms  DeployEnvForms   `yaml:"deploy_env_forms"`
+	DeployUnitKeys  DeployUnitKeys   `yaml:"deploy_unit_keys"`
+	SeedSourceExts  []string         `yaml:"seed_source_exts"`
 
 	verbOf                              map[string]string
 	callSet                             map[string]map[string]bool
 	funcKw, typeKw, ctlKw, modKw, impKw map[string]bool
+	blockNon                            map[string]bool
 	valSets                             map[string]map[string]bool
+	importRule                          map[string]int
+}
+
+// ImportRuleOf returns the import rule that governs a file, its index (a
+// group id: files of one rule import each other's kind) and whether there is one.
+func (lx *Lexicon) ImportRuleOf(file string) (ImportRule, int, bool) {
+	i, ok := lx.importRule[strings.ToLower(path.Ext(file))]
+	if !ok {
+		return ImportRule{}, -1, false
+	}
+	return lx.Imports.Rules[i], i, true
 }
 
 // Error carries a code so a broken lexicon is reported with a stable name.
@@ -220,11 +396,12 @@ func Parse(b []byte) (*Lexicon, error) {
 	}
 	lx.funcKw, lx.typeKw, lx.ctlKw = set(lx.DeclKeywords.Func), set(lx.DeclKeywords.Type), set(lx.ControlKeywords)
 	lx.modKw, lx.impKw = set(lx.AssignModifiers), set(lx.ImportCalls)
+	lx.blockNon = set(lx.BlockNonCalls)
 	v := lx.Values
 	lx.valSets = map[string]map[string]bool{
 		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
 		"replace_methods": set(v.ReplaceMethods), "path_appenders": set(v.PathAppenders), "format_calls": set(v.FormatCalls),
-		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls),
+		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls), "constructor_names": set(v.ConstructorNames),
 	}
 	lx.verbOf = map[string]string{}
 	for v, names := range lx.Calls.Verbs {
@@ -238,7 +415,41 @@ func Parse(b []byte) (*Lexicon, error) {
 		"link_calls": set(c.LinkSinks.Calls), "link_assigns": set(c.LinkSinks.Assigns),
 		"base_keys": set(c.BaseSetters.Keys), "ctor_keys": set(c.BaseSetters.CtorKeys), "base_calls": set(c.BaseSetters.Calls),
 		"base_ctors": set(c.BaseSetters.Constructors), "base_clients": set(c.BaseSetters.Clients),
-		"non_client": set(c.NonClientReceivers),
+		"non_client": set(c.NonClientReceivers), "non_client_lower": lowerSet(c.NonClientReceivers),
+	}
+	for i := range lx.Declarations.Models {
+		r := &lx.Declarations.Models[i]
+		var err error
+		if r.re, err = regexp.Compile(r.Pattern); err != nil {
+			return nil, &Error{CodeSyntax, fmt.Sprintf("declarations.models[%d].pattern: %v", i, err)}
+		}
+	}
+	cd := &lx.Routes.UnitPrefix.ConfigDocs
+	for i := range cd.Files {
+		r := &cd.Files[i]
+		var err error
+		if r.nameRe, err = regexp.Compile(r.Name); err != nil || r.Name == "" {
+			return nil, &Error{CodeSyntax, fmt.Sprintf("unit_prefix.config_docs.files[%d].name %q: %v", i, r.Name, err)}
+		}
+		if r.Profile != "" {
+			if r.profileRe, err = regexp.Compile(r.Profile); err != nil {
+				return nil, &Error{CodeSyntax, fmt.Sprintf("unit_prefix.config_docs.files[%d].profile: %v", i, err)}
+			}
+		}
+		if r.Format != "keys" && r.Format != "assign_lines" {
+			return nil, &Error{CodeSyntax, fmt.Sprintf("unit_prefix.config_docs.files[%d].format %q must be keys or assign_lines", i, r.Format)}
+		}
+	}
+	lx.importRule = map[string]int{}
+	for i, r := range lx.Imports.Rules {
+		switch r.Bare {
+		case "repo_path", "rooted":
+		default:
+			return nil, &Error{CodeSyntax, fmt.Sprintf("imports.rules[%d]: bare %q must be repo_path or rooted", i, r.Bare)}
+		}
+		for _, e := range r.Exts {
+			lx.importRule[e] = i
+		}
 	}
 	lx.initDeploy()
 	r := &lx.Routes
@@ -249,8 +460,8 @@ func Parse(b []byte) (*Lexicon, error) {
 		"scope_prefix_args": set(r.ScopePrefixArgs), "derive_calls": set(r.DeriveCalls), "own_prefix_calls": set(r.OwnPrefixCalls),
 		"verb_path_calls": set(r.VerbPathCalls), "mount_wrappers": set(r.MountWrappers), "verbless_calls": set(r.VerblessCalls),
 		"slashless_exts": set(r.SlashlessExts), "route_receivers": set(r.RouteReceivers), "include_calls": set(r.IncludeCalls), "replace_mounts": set(r.ReplaceMounts),
-		"symbol_path_exts": set(r.SymbolPathExts), "prefix_head_calls": set(r.PrefixHeadCalls), "sub_router_ctors": set(r.SubRouterCtors), "file_calls": set(r.FileCalls),
-		"viewset_registers": set(r.Viewsets.Registers), "root_routers": set(r.Viewsets.RootRouters),
+		"symbol_path_exts": set(r.SymbolPathExts), "prefix_head_calls": set(r.PrefixHeadCalls), "sub_router_ctors": set(r.SubRouterCtors), "router_ctors": set(r.RouterCtors), "type_marker_annots": set(r.TypeMarkerAnnots), "file_calls": set(r.FileCalls),
+		"viewset_registers": set(r.ResourceTypes.Registers), "root_routers": set(r.ResourceTypes.RootRouters),
 	}
 	r.verbWord, r.verbMeth = map[string]string{}, map[string]string{}
 	for v, ws := range r.VerbWords {
@@ -286,6 +497,14 @@ func (lx *Lexicon) SinkOf(name string) []SinkRow {
 		}
 	}
 	return out
+}
+
+func lowerSet(xs []string) map[string]bool {
+	m := make(map[string]bool, len(xs))
+	for _, x := range xs {
+		m[strings.ToLower(x)] = true
+	}
+	return m
 }
 
 func set(xs []string) map[string]bool {
@@ -336,6 +555,9 @@ func (lx *Lexicon) Syntax(family string) (Syntax, bool) {
 func (lx *Lexicon) IsFuncKeyword(s string) bool    { return lx.funcKw[s] }
 func (lx *Lexicon) IsTypeKeyword(s string) bool    { return lx.typeKw[s] }
 func (lx *Lexicon) IsControlKeyword(s string) bool { return lx.ctlKw[s] }
+
+// IsBlockNonCall says a word before `{` opens a block that is not a call.
+func (lx *Lexicon) IsBlockNonCall(s string) bool { return lx.blockNon[s] }
 
 // IsAssignModifier says a word may precede a declared name; IsImportCall says
 // a word imports the module that follows it.
@@ -488,8 +710,8 @@ type UnitCall struct {
 	Exts       []string `yaml:"exts"`
 }
 
-// Versioning describes a URI version segment.
-type Versioning struct {
+// VersionSegment describes a URI version segment.
+type VersionSegment struct {
 	Call         string   `yaml:"call"`
 	TypeKey      string   `yaml:"type_key"`
 	TypeValues   []string `yaml:"type_values"`
@@ -499,6 +721,8 @@ type Versioning struct {
 	MethodAnnot  string   `yaml:"method_annot"`
 	Framework    string   `yaml:"framework"`
 	Exts         []string `yaml:"exts"`
+	// Neutral are the version tokens that state "no version segment" (a controller that serves every version).
+	Neutral []string `yaml:"neutral"`
 }
 
 // UnitFile is a key of a config file that prefixes the routes beside it.
@@ -511,37 +735,93 @@ type UnitFile struct {
 	Exts       []string `yaml:"exts"`
 }
 
-// ServletTable describes a servlet descriptor.
-type ServletTable struct {
+// DescriptorMounts describes a servlet descriptor.
+type DescriptorMounts struct {
 	File             string   `yaml:"file"`
 	Servlet          string   `yaml:"servlet"`
 	Mapping          string   `yaml:"mapping"`
 	Name             string   `yaml:"name"`
 	Class            string   `yaml:"class"`
 	Pattern          string   `yaml:"pattern"`
+	Exts             []string `yaml:"exts"`
 	Containers       []string `yaml:"containers"`
 	ContainerMarkers []string `yaml:"container_markers"`
 }
 
-// ContextRoot describes where a web archive's context root is written.
-type ContextRoot struct {
+// ArchiveRoot describes where a web archive's context root is written.
+type ArchiveRoot struct {
 	File      string   `yaml:"file"`
 	Element   string   `yaml:"element"`
 	BuildFile string   `yaml:"build_file"`
 	Packaging string   `yaml:"packaging"`
 	FinalName string   `yaml:"final_name"`
 	RootNames []string `yaml:"root_names"`
+	Framework string   `yaml:"framework"`
+}
+
+// RegisteredFuncRow is a registration annotation of a function and the type annotations that make it count.
+type RegisteredFuncRow struct {
+	Annots  []string `yaml:"annots"`
+	Holders []string `yaml:"holders"`
+}
+
+// ConfigDocRow says which files are application config documents and how their keys are read.
+// Name and Profile are regular expressions over the file's base name; Format is "keys"
+// (yaml and properties: dotted key paths) or "assign_lines" (a line `key = value` or `key: value`
+// for each of AssignKeys, in a format with no document model).
+type ConfigDocRow struct {
+	Name       string   `yaml:"name"`
+	Profile    string   `yaml:"profile"`
+	Format     string   `yaml:"format"`
+	AssignKeys []string `yaml:"assign_keys"`
+	Framework  string   `yaml:"framework"`
+
+	nameRe, profileRe *regexp.Regexp
+}
+
+// ConfigDocs is the concept "unit prefix sources: config documents": which files carry
+// keys a prefix is read from, which key marks a document as profile-specific, and which
+// build files say what a module depends on.
+type ConfigDocs struct {
+	Files []ConfigDocRow `yaml:"files"`
+	// ProfileKeys: a document with one of these keys is specific to a profile (a default is
+	// read from a document without one). ProfileKeyPrefix: a key `<prefix>name.rest` is the
+	// `rest` key of profile `name`.
+	ProfileKeys      []string `yaml:"profile_keys"`
+	ProfileKeyPrefix string   `yaml:"profile_key_prefix"`
+	// BuildFiles are the module build files whose text decides skip_if_build conditions.
+	BuildFiles []string `yaml:"build_files"`
+}
+
+// Framework names the first config document row's convention (the label of a note about its placeholders).
+func (c *ConfigDocs) Framework() string {
+	if len(c.Files) > 0 {
+		return c.Files[0].Framework
+	}
+	return "config"
+}
+
+// ConfigDocOf returns the row that reads a file (by base name), whether it is a profile
+// document, and whether any row matches.
+func (c *ConfigDocs) ConfigDocOf(base string) (row ConfigDocRow, profile, ok bool) {
+	for _, r := range c.Files {
+		if r.nameRe != nil && r.nameRe.MatchString(base) {
+			return r, r.profileRe != nil && r.profileRe.MatchString(base), true
+		}
+	}
+	return ConfigDocRow{}, false, false
 }
 
 // UnitPrefix is the routes.unit_prefix section.
 type UnitPrefix struct {
-	ConfigKeys   []ConfigKeyRow `yaml:"config_keys"`
-	Annots       []UnitAnnot    `yaml:"annots"`
-	Calls        []UnitCall     `yaml:"calls"`
-	Versioning   Versioning     `yaml:"versioning"`
-	Files        []UnitFile     `yaml:"files"`
-	ServletTable ServletTable   `yaml:"servlet_table"`
-	ContextRoot  ContextRoot    `yaml:"context_root"`
+	ConfigKeys       []ConfigKeyRow   `yaml:"config_keys"`
+	Annots           []UnitAnnot      `yaml:"annots"`
+	Calls            []UnitCall       `yaml:"calls"`
+	VersionSegment   VersionSegment   `yaml:"version_segment"`
+	Files            []UnitFile       `yaml:"files"`
+	DescriptorMounts DescriptorMounts `yaml:"descriptor_mounts"`
+	ArchiveRoot      ArchiveRoot      `yaml:"archive_root"`
+	ConfigDocs       ConfigDocs       `yaml:"config_docs"`
 	// ContainerImports: an application prefix applies to the files that import one of these module paths.
 	ContainerImports []string `yaml:"container_imports"`
 }
@@ -577,6 +857,9 @@ type ImplicitRoute struct {
 	Method   string `yaml:"method"`
 	// Bare: the route is served outside the unit-wide prefixes (a GraphQL endpoint under no global prefix).
 	Bare bool `yaml:"bare"`
+	// InRegion: with no path of its own, the call serves the path of the mounting call it stands in
+	// (`app.use("/gql", handler(...))`).
+	InRegion bool `yaml:"in_region"`
 }
 
 // PathToken is a placeholder of a path written in an annotation that stands for a name the code gives
@@ -629,18 +912,29 @@ type ViewsetAction struct {
 	Detail bool   `yaml:"detail"`
 }
 
-// Viewsets is the convention of a type that serves a resource through named methods and is
+// ViewsetActionArgs are the argument names of the decorator that adds a route to a resource type.
+type ViewsetActionArgs struct {
+	Detail     string   `yaml:"detail"`
+	Verbs      string   `yaml:"verbs"`
+	Path       string   `yaml:"path"`
+	DetailTrue []string `yaml:"detail_true"`
+}
+
+// ResourceTypes is the convention of a type that serves a resource through named methods and is
 // registered on a router under one prefix: the methods its base classes provide, the methods
 // it defines, the decorator that adds a route, the routers that add a root route.
-type Viewsets struct {
+type ResourceTypes struct {
 	Registers       []string                 `yaml:"registers"`
 	Actions         map[string]ViewsetAction `yaml:"actions"`
 	Bases           map[string][]string      `yaml:"bases"`
 	DetailParam     string                   `yaml:"detail_param"`
 	LookupKeys      []string                 `yaml:"lookup_keys"`
 	ActionDecorator string                   `yaml:"action_decorator"`
-	RootRouters     []string                 `yaml:"root_routers"`
-	RootOff         string                   `yaml:"root_off"`
+	// ActionArgs name the arguments of the decorator: whether the route is on one item,
+	// its verbs, its path segment; DetailTrue are the spellings of a true value.
+	ActionArgs  ViewsetActionArgs `yaml:"action_args"`
+	RootRouters []string          `yaml:"root_routers"`
+	RootOff     string            `yaml:"root_off"`
 }
 
 // ModuleManifest names the file that states the module path of the directory it stands in
@@ -653,43 +947,57 @@ type ModuleManifest struct {
 
 // Routes is the routes section.
 type Routes struct {
-	EngineExts       []string            `yaml:"engine_exts"`
-	VerbWords        map[string][]string `yaml:"verb_words"`
-	VerbAffixes      []string            `yaml:"verb_affixes"`
-	VerbMethods      map[string][]string `yaml:"verb_methods"`
-	PathAnnots       []string            `yaml:"path_annots"`
-	PathArgs         []string            `yaml:"path_args"`
-	VerbArgs         []string            `yaml:"verb_args"`
-	VerbArgCalls     []string            `yaml:"verb_arg_calls"`
-	RouteHeadCalls   []string            `yaml:"route_head_calls"`
-	MountCallers     []string            `yaml:"mount_callers"`
-	PathWrappers     []string            `yaml:"path_wrappers"`
-	ScopePrefixArgs  []string            `yaml:"scope_prefix_args"`
-	RouteObjectKeys  ObjectKeys          `yaml:"route_object_keys"`
-	DeriveCalls      []string            `yaml:"derive_calls"`
-	OwnPrefixCalls   []string            `yaml:"own_prefix_calls"`
-	VerbPathCalls    []string            `yaml:"verb_path_calls"`
-	MountWrappers    []string            `yaml:"mount_wrappers"`
-	VerblessCalls    []string            `yaml:"verbless_calls"`
-	SlashlessExts    []string            `yaml:"slashless_exts"`
-	RouteReceivers   []string            `yaml:"route_receivers"`
-	IncludeCalls     []string            `yaml:"include_calls"`
-	ReplaceMounts    []string            `yaml:"replace_mounts"`
-	Viewsets         Viewsets            `yaml:"viewsets"`
-	SymbolPathExts   []string            `yaml:"symbol_path_exts"`
-	PrefixHeadCalls  []string            `yaml:"prefix_head_calls"`
-	SubRouterCtors   []string            `yaml:"sub_router_ctors"`
-	FileCalls        []string            `yaml:"file_calls"`
-	Resources        []ResourceRow       `yaml:"resources"`
-	ResourceBlocks   map[string]string   `yaml:"resource_blocks"`
-	ResourceFilters  ResourceFilters     `yaml:"resource_filters"`
-	RouteFiles       []RouteFileRow      `yaml:"route_files"`
-	PathTokens       []PathToken         `yaml:"path_tokens"`
-	ModuleManifests  []ModuleManifest    `yaml:"module_manifests"`
-	FilesystemRoutes []FSRoute           `yaml:"filesystem_routes"`
-	PathParamSyntax  ParamSyntax         `yaml:"path_param_syntax"`
-	ImplicitRoutes   []ImplicitRoute     `yaml:"implicit_routes"`
-	GraphQLEndpoint  struct {
+	EngineExts      []string            `yaml:"engine_exts"`
+	VerbWords       map[string][]string `yaml:"verb_words"`
+	VerbAffixes     []string            `yaml:"verb_affixes"`
+	VerbMethods     map[string][]string `yaml:"verb_methods"`
+	PathAnnots      []string            `yaml:"path_annots"`
+	PathArgs        []string            `yaml:"path_args"`
+	VerbArgs        []string            `yaml:"verb_args"`
+	VerbArgCalls    []string            `yaml:"verb_arg_calls"`
+	RouteHeadCalls  []string            `yaml:"route_head_calls"`
+	MountCallers    []string            `yaml:"mount_callers"`
+	PathWrappers    []string            `yaml:"path_wrappers"`
+	ScopePrefixArgs []string            `yaml:"scope_prefix_args"`
+	RouteObjectKeys ObjectKeys          `yaml:"route_object_keys"`
+	DeriveCalls     []string            `yaml:"derive_calls"`
+	OwnPrefixCalls  []string            `yaml:"own_prefix_calls"`
+	VerbPathCalls   []string            `yaml:"verb_path_calls"`
+	MountWrappers   []string            `yaml:"mount_wrappers"`
+	VerblessCalls   []string            `yaml:"verbless_calls"`
+	SlashlessExts   []string            `yaml:"slashless_exts"`
+	RouteReceivers  []string            `yaml:"route_receivers"`
+	IncludeCalls    []string            `yaml:"include_calls"`
+	ReplaceMounts   []string            `yaml:"replace_mounts"`
+	ResourceTypes   ResourceTypes       `yaml:"resource_types"`
+	SymbolPathExts  []string            `yaml:"symbol_path_exts"`
+	PrefixHeadCalls []string            `yaml:"prefix_head_calls"`
+	SubRouterCtors  []string            `yaml:"sub_router_ctors"`
+	RouterCtors     []string            `yaml:"router_ctors"`
+	// TableAttrs name the attribute of a router object that is its route table (`include(router.urls)`).
+	TableAttrs []string `yaml:"table_attrs"`
+	// OperationMethods are "methods" that name an operation served through one endpoint, not a route.
+	OperationMethods []string `yaml:"operation_methods"`
+	// RegisteredFuncs: a function with one of Annots is read by the framework only inside a type
+	// with one of Holders.
+	RegisteredFuncs []RegisteredFuncRow `yaml:"registered_funcs"`
+	// TypeMarkerAnnots are path annotations that only mark a type as a route holder (they register no route of their own).
+	TypeMarkerAnnots []string `yaml:"type_marker_annots"`
+	// DefaultDecls are the spellings of a declaration a module exports as its default function.
+	DefaultDecls []string `yaml:"default_decls"`
+	// ClassBaseSuffixes are cut off a class name that stands where a route prefix is expected.
+	ClassBaseSuffixes []string          `yaml:"class_base_suffixes"`
+	FileCalls         []string          `yaml:"file_calls"`
+	Resources         []ResourceRow     `yaml:"resources"`
+	ResourceBlocks    map[string]string `yaml:"resource_blocks"`
+	ResourceFilters   ResourceFilters   `yaml:"resource_filters"`
+	RouteFiles        []RouteFileRow    `yaml:"route_files"`
+	PathTokens        []PathToken       `yaml:"path_tokens"`
+	ModuleManifests   []ModuleManifest  `yaml:"module_manifests"`
+	FilesystemRoutes  []FSRoute         `yaml:"filesystem_routes"`
+	PathParamSyntax   ParamSyntax       `yaml:"path_param_syntax"`
+	ImplicitRoutes    []ImplicitRoute   `yaml:"implicit_routes"`
+	GraphQLEndpoint   struct {
 		DefaultPath string `yaml:"default_path"`
 		Method      string `yaml:"method"`
 	} `yaml:"graphql_endpoint"`
@@ -704,6 +1012,17 @@ type Routes struct {
 // path_annots, path_args, verb_args, verb_arg_calls, route_head_calls, mount_callers,
 // path_wrappers, scope_prefix_args, derive_calls, own_prefix_calls.
 func (lx *Lexicon) RouteWord(list, name string) bool { return lx.Routes.sets[list][name] }
+
+// OperationMethod says a method word names an operation of a single endpoint (routes.operation_methods).
+func (lx *Lexicon) OperationMethod(m string) bool {
+	m = strings.ToUpper(strings.TrimSpace(m))
+	for _, o := range lx.Routes.OperationMethods {
+		if o == m {
+			return true
+		}
+	}
+	return false
+}
 
 // RouteVerb is the verb a word states as a callee or annotation name ("" for none, "ANY" for any).
 func (lx *Lexicon) RouteVerb(name string) string { return lx.Routes.verbWord[name] }

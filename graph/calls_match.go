@@ -808,5 +808,3 @@ func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx
 	}
 	return text, c, line
 }
-
-var _ = lexis.Ident

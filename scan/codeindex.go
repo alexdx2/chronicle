@@ -6,7 +6,6 @@ import (
 
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
-	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
 // The code index: one pass of internal/lexis over every source file of the
@@ -31,27 +30,22 @@ func isCodeIndexed(p string) bool {
 	if strings.HasSuffix(lower, ".d.ts") || strings.HasSuffix(lower, ".min.js") || path.Ext(lower) == ".h" {
 		return false
 	}
-	for _, skip := range []string{"node_modules/", "vendor/", "/target/", "/build/", "/dist/", "/.next/", "/venv/", "/.venv/", "/site-packages/", "/bin/", "/obj/"} {
-		if strings.Contains("/"+lower, skip) {
-			return false
-		}
-	}
-	return true
+	return !lx.InSkippedDir(p)
 }
 
-// buildCodeIndex reads the files (repo-relative, sorted) under root.
-func buildCodeIndex(root string, files []string) *graph.CodeIndex {
+// buildCodeIndex reads the files (repo-relative, sorted) through the store.
+func buildCodeIndex(ss *sourceStore, files []string) *graph.CodeIndex {
 	x := &graph.CodeIndex{}
 	types := graph.NewIndexTypes()
 	for _, p := range files {
 		if !isCodeIndexed(p) {
 			continue
 		}
-		raw, ok := readSmall(root, p)
+		f, _, ok := ss.lex(p)
 		if !ok {
 			continue
 		}
-		x.AddFile(lexis.Scan(p, raw, nil), types)
+		x.AddFile(f, types)
 	}
 	x.Finish(types)
 	return x

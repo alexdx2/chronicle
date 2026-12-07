@@ -79,3 +79,19 @@ func TestImageOnlyUnits(t *testing.T) {
 		t.Errorf("a nested image-only unit is named after its directory: %v", got)
 	}
 }
+
+// Every Dockerfile of a repository without packages is a unit, not only the first; a second
+// Dockerfile of one directory is the same unit.
+func TestImageOnlyUnitsEveryDockerfile(t *testing.T) {
+	got := imageUnitsOf(t, map[string]string{
+		"gateway/Dockerfile":     "FROM gw:1\nCOPY gateway.conf /etc/gw.conf\n",
+		"gateway/gateway.conf":   "x",
+		"gateway/Dockerfile.dev": "FROM gw:1\nCOPY gateway.conf /etc/gw.conf\n",
+		"proxy/Dockerfile":       "FROM px:1\nCOPY proxy.conf /etc/px.conf\n",
+		"proxy/proxy.conf":       "x",
+	})
+	want := []string{"gateway gateway/Dockerfile", "proxy proxy/Dockerfile"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("units = %v, want %v", got, want)
+	}
+}

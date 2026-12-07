@@ -4,9 +4,11 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -74,6 +76,8 @@ type CodeIndex struct {
 	Funcs   []CodeFunc
 	Imports []CodeImport
 	Calls   map[string][]CodeCall
+	// CappedCalls are the call sites of a name beyond MaxCallersPerName.
+	CappedCalls map[string][]CodeCall
 	// Files lists every indexed source file (repo-relative, slash separated).
 	Files []string
 
@@ -82,6 +86,15 @@ type CodeIndex struct {
 	funcsByName map[string][]int
 	importsOf   map[string][]int
 	fileSet     map[string]bool
+
+	impOnce    sync.Once
+	byTail     map[string][]string // path without an omittable extension, every "/"-suffix -> files
+	dirsByTail map[string][]string // directory, every "/"-suffix -> directories
+	stemByTail map[string][]string // path without its extension, every "/"-suffix -> files
+	filesByDir map[string][]string
+	dirNames   map[string]bool // every directory name of the repository
+	memoMu     sync.Mutex
+	importMemo map[string][]string
 }
 
 func (x *CodeIndex) build() {
@@ -149,22 +162,110 @@ func (x *CodeIndex) ImportsOf(file string) []CodeImport {
 var importExts = []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".php", ".go", ".kt", ".java", ".cs", ".rs",
 	"/index.ts", "/index.tsx", "/index.js", "/__init__.py", "/mod.rs"}
 
+// pathTails maps every "/"-suffix of key (the key itself included) to val.
+func pathTails(m map[string][]string, key, val string) {
+	m[key] = append(m[key], val)
+	for i := 0; i < len(key); i++ {
+		if key[i] == '/' && i+1 < len(key) {
+			m[key[i+1:]] = append(m[key[i+1:]], val)
+		}
+	}
+}
+
+// buildImportIndexes fills the lookup tables ResolveImport reads. They are
+// built once, on first use: a repository of N files costs O(N x depth), and a
+// lookup costs a map access, whatever the number of import sites.
+func (x *CodeIndex) buildImportIndexes() {
+	x.impOnce.Do(func() {
+		x.byTail = map[string][]string{}
+		x.dirsByTail = map[string][]string{}
+		x.stemByTail = map[string][]string{}
+		x.filesByDir = map[string][]string{}
+		x.dirNames = map[string]bool{}
+		for _, f := range x.Files {
+			for _, e := range importExts {
+				if strings.HasSuffix(f, e) {
+					pathTails(x.byTail, strings.TrimSuffix(f, e), f)
+				}
+			}
+			stem := strings.TrimSuffix(f, path.Ext(f))
+			pathTails(x.stemByTail, stem, f)
+			d := path.Dir(f)
+			if _, ok := x.filesByDir[d]; !ok {
+				pathTails(x.dirsByTail, d, d)
+				for _, seg := range strings.Split(d, "/") {
+					x.dirNames[seg] = true
+				}
+			}
+			x.filesByDir[d] = append(x.filesByDir[d], f)
+		}
+		x.importMemo = map[string][]string{}
+	})
+}
+
+// FilesInDir lists the indexed files that sit directly in dir.
+func (x *CodeIndex) FilesInDir(dir string) []string {
+	if x == nil {
+		return nil
+	}
+	x.buildImportIndexes()
+	return x.filesByDir[path.Clean(dir)]
+}
+
 // ResolveImport maps an import specifier written in file to the repository
 // files it names: a relative path (`./x`, `../x.js`, `.x`), a dotted module or
 // class (`a.b.C`, `a::b`), a package path whose tail is a repository
-// directory (a Go import). Empty when nothing in the repository matches.
+// directory (a Go import). Which bare specifiers are repository paths at all,
+// and which files may be named from `from`, is the lexicon's imports section:
+// a specifier never resolves to a file of another language group, and a bare
+// specifier of a package ecosystem (`axios`, `net/http`) stays outside the
+// repository. Empty when nothing in the repository matches. Answers are
+// memoised: a relative specifier depends on the directory of from, a bare one
+// on its language group only.
 func (x *CodeIndex) ResolveImport(from, spec string) []string {
 	if x == nil || spec == "" {
 		return nil
 	}
 	x.build()
+	x.buildImportIndexes()
 	spec = strings.TrimSpace(spec)
+	rule, group, hasRule := lexicon.Default().ImportRuleOf(from)
+	rel := strings.HasPrefix(spec, ".")
+	key := strconv.Itoa(group) + "|" + spec
+	if rel {
+		key = strconv.Itoa(group) + "|" + path.Dir(from) + "|" + spec
+	}
+	x.memoMu.Lock()
+	if v, ok := x.importMemo[key]; ok {
+		x.memoMu.Unlock()
+		return v
+	}
+	x.memoMu.Unlock()
+	out := x.resolveImport(from, spec, rule, group, hasRule)
+	x.memoMu.Lock()
+	x.importMemo[key] = out
+	x.memoMu.Unlock()
+	return out
+}
+
+func (x *CodeIndex) sameGroup(f string, group int, hasRule bool) bool {
+	if !hasRule {
+		return true
+	}
+	_, g, ok := lexicon.Default().ImportRuleOf(f)
+	return ok && g == group
+}
+
+func (x *CodeIndex) resolveImport(from, spec string, rule lexicon.ImportRule, group int, hasRule bool) []string {
 	var cands []string
+	rel := false
 	switch {
 	case strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../"):
+		rel = true
 		cands = append(cands, path.Join(path.Dir(from), spec))
 	case strings.HasPrefix(spec, ".") && !strings.Contains(spec, "/"):
 		// python relative: .x / ..x.y
+		rel = true
 		dots := len(spec) - len(strings.TrimLeft(spec, "."))
 		dir := path.Dir(from)
 		for i := 1; i < dots; i++ {
@@ -172,16 +273,32 @@ func (x *CodeIndex) ResolveImport(from, spec string) []string {
 		}
 		cands = append(cands, path.Join(dir, strings.ReplaceAll(strings.TrimLeft(spec, "."), ".", "/")))
 	default:
-		cands = append(cands, strings.ReplaceAll(strings.ReplaceAll(spec, "::", "/"), ".", "/"))
-		if strings.Contains(spec, "/") {
-			cands = append(cands, spec)
+		bare := spec
+		aliased := false
+		for _, p := range rule.AliasPrefixes {
+			if strings.HasPrefix(bare, p) {
+				bare, aliased = strings.TrimPrefix(bare, p), true
+				break
+			}
+		}
+		if hasRule && rule.Bare == "rooted" && !aliased {
+			first := bare
+			if i := strings.IndexAny(first, "/."); i >= 0 {
+				first = first[:i]
+			}
+			if !x.dirNames[first] {
+				return nil
+			}
+		}
+		cands = append(cands, strings.ReplaceAll(strings.ReplaceAll(bare, "::", "/"), ".", "/"))
+		if strings.Contains(bare, "/") {
+			cands = append(cands, bare)
 		}
 	}
-	rel := strings.HasPrefix(spec, ".")
 	var out []string
 	seen := map[string]bool{}
 	add := func(f string) {
-		if !seen[f] {
+		if !seen[f] && x.sameGroup(f, group, hasRule) {
 			seen[f] = true
 			out = append(out, f)
 		}
@@ -200,50 +317,28 @@ func (x *CodeIndex) ResolveImport(from, spec string) []string {
 				}
 			}
 		}
-		if len(out) > 0 && rel {
+		if rel {
 			continue
 		}
-		if !rel {
-			// the import names a module by a path from some source root: the
-			// repository file whose path ends with it
-			for _, f := range x.Files {
-				for _, e := range importExts {
-					if strings.HasSuffix(f, "/"+c+e) || f == c+e {
-						add(f)
-					}
+		// the import names a module by a path from some source root: the
+		// repository file whose path ends with it
+		for _, f := range x.byTail[c] {
+			add(f)
+		}
+		if len(out) == 0 {
+			// a package directory (Go): every file of the directory
+			for _, d := range x.dirsByTail[c] {
+				for _, f := range x.filesByDir[d] {
+					add(f)
 				}
 			}
-			if len(out) == 0 {
-				// a package directory (Go): every file of the directory
-				for _, f := range x.Files {
-					if d := path.Dir(f); d == c || strings.HasSuffix(d, "/"+c) {
-						add(f)
-					}
-				}
-			}
-			if len(out) == 0 {
-				// a class imported by its fully qualified name: a.b.C -> the file C.*
-				// under a/b/, found by the last two path elements
-				parts := strings.Split(c, "/")
-				if n := len(parts); n >= 1 {
-					var one []string
-					for _, f := range x.Files {
-						if strings.TrimSuffix(path.Base(f), path.Ext(f)) == parts[n-1] {
-							one = append(one, f)
-						}
-					}
-					if len(one) == 1 {
-						add(one[0])
-					}
-				}
-				if n := len(parts); n >= 2 && len(out) == 0 {
-					tail := strings.Join(parts[n-2:], "/")
-					for _, f := range x.Files {
-						stemF := strings.TrimSuffix(f, path.Ext(f))
-						if strings.HasSuffix(stemF, "/"+tail) {
-							add(f)
-						}
-					}
+		}
+		if len(out) == 0 && hasRule && rule.TailFallback {
+			// a class imported by its fully qualified name whose directories differ from
+			// its package: the last two path elements
+			if parts := strings.Split(c, "/"); len(parts) >= 2 {
+				for _, f := range x.stemByTail[strings.Join(parts[len(parts)-2:], "/")] {
+					add(f)
 				}
 			}
 		}
@@ -407,14 +502,21 @@ func (x *CodeIndex) AddFile(f *lexis.File, types indexTypes) {
 	}
 }
 
+// MaxCallersPerName bounds the call sites kept for one callee name, a safety
+// bound for memory on a repository where one name is called ten thousand
+// times. Callers over it are not lost silently: CappedCalls keeps each one so
+// the resolver writes a ledger row per caller and does not collapse the
+// wrapper's own sink.
+const MaxCallersPerName = 4096
+
 // Finish drops the call sites of names that no function or type of the
-// repository declares (nothing can follow a parameter into them) and caps the
-// rest.
+// repository declares (nothing can follow a parameter into them) and bounds
+// the rest at MaxCallersPerName.
 func (x *CodeIndex) Finish(types indexTypes) {
 	declared := map[string]bool{}
 	for _, f := range x.Funcs {
 		declared[f.Name] = true
-		if f.Class != "" && ctorNames[f.Name] {
+		if f.Class != "" && isCtorName(f.Name) {
 			declared[f.Class] = true
 		}
 	}
@@ -424,8 +526,12 @@ func (x *CodeIndex) Finish(types indexTypes) {
 	for n, cs := range x.Calls {
 		if !declared[n] {
 			delete(x.Calls, n)
-		} else if len(cs) > 24 {
-			x.Calls[n] = cs[:24]
+		} else if len(cs) > MaxCallersPerName {
+			if x.CappedCalls == nil {
+				x.CappedCalls = map[string][]CodeCall{}
+			}
+			x.CappedCalls[n] = cs[MaxCallersPerName:]
+			x.Calls[n] = cs[:MaxCallersPerName]
 		}
 	}
 	sort.Strings(x.Files)

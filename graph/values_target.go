@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -57,6 +58,12 @@ func hasTopLevelPlus(s string) bool {
 	return strings.Contains(s, " + ") || strings.Contains(s, "+\"") || strings.Contains(s, "+'")
 }
 
+// codeCacheBudget bounds the estimated bytes of lexical model codeFile keeps (codeCacheCostFactor per source byte).
+const (
+	codeCacheBudget     = 768 << 20
+	codeCacheCostFactor = 14
+)
+
 // codeFile is the lexical model of a repository file, read once per resolve.
 func (g *Graph) codeFile(filePath string) *lexis.File {
 	if f, ok := g.codeCache[filePath]; ok {
@@ -64,12 +71,28 @@ func (g *Graph) codeFile(filePath string) *lexis.File {
 	}
 	var f *lexis.File
 	if src, ok := g.readSourceForConfig(filePath); ok {
-		f = lexis.Scan(filePath, []byte(src), nil)
+		// a bundle or an oversize file is not lexed here either (the config pass wrote its ledger row)
+		if code, _ := lexicon.Default().SourceSkip([]byte(src)); code == "" {
+			f = lexis.Scan(filePath, []byte(src), nil)
+		}
 	}
 	if g.codeCache == nil {
 		g.codeCache = map[string]*lexis.File{}
 	}
 	g.codeCache[filePath] = f
+	if f != nil {
+		// the cache is bounded by an estimate of the memory the lexical models hold: the oldest go first
+		g.codeCacheOrder = append(g.codeCacheOrder, filePath)
+		g.codeCacheBytes += len(f.Src) * codeCacheCostFactor
+		for g.codeCacheBytes > codeCacheBudget && len(g.codeCacheOrder) > 1 {
+			old := g.codeCacheOrder[0]
+			g.codeCacheOrder = g.codeCacheOrder[1:]
+			if of := g.codeCache[old]; of != nil {
+				g.codeCacheBytes -= len(of.Src) * codeCacheCostFactor
+			}
+			delete(g.codeCache, old)
+		}
+	}
 	return f
 }
 

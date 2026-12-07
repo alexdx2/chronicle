@@ -74,6 +74,7 @@ families_syntax:
     block: [["/*", "*/"]]
     interp: {"`": dollar_brace}
   dollar:
+    block_calls: true
     line: ["//"]
     block: [["/*", "*/"]]
     interp: {'"': dollar_brace, "`": dollar_brace}
@@ -113,6 +114,46 @@ families_syntax:
 decl_keywords:
   func: [function, def, defp, defmacro, fun, func, fn, sub]
   type: [class, interface, object, struct, impl, module, record, enum, trait, protocol, defmodule]
+
+# What the scan reads as source. A file over max_bytes, or a bundle (a line longer
+# than max_line_bytes, or dense_min_bytes of text averaging more than dense_avg_line
+# per line), is not lexed; the ledger says so (W7-SKIP-OVERSIZE, W7-SKIP-MINIFIED).
+source_limits: {max_bytes: 262144, max_line_bytes: 12000, dense_min_bytes: 8192, dense_avg_line: 400}
+
+# Directories of built output and vendored code. A row with exts holds only for those
+# extensions (a bin/ directory is output for .NET, source for a Node or Ruby CLI).
+skip_dirs:
+  - dirs: [node_modules/, vendor/, target/, build/, dist/, .next/, venv/, .venv/, site-packages/]
+  - dirs: [bin/, obj/]
+    exts: [.cs, .csproj, .vb, .fs]
+
+# What a file declares by a statement of its own language. models: the first group is the name of a
+# stored model (a table) the file defines.
+declarations:
+  models:
+    - exts: [.sql]
+      pattern: '(?im)^\s*create\s+(?:or\s+replace\s+)?(?:global\s+|local\s+)?(?:unlogged\s+|temporary\s+|temp\s+)*table\s+(?:if\s+not\s+exists\s+)?(?:[\w"`\[\]]+\.)?["`\[]?([A-Za-z_]\w*)'
+
+# How an import specifier names repository files. A rule governs the files of
+# its extensions; a specifier resolves only to files of the same rule. bare:
+#   repo_path  a specifier is a path (or dotted name) from some source root of the repository
+#   rooted     a bare specifier is a package of an ecosystem unless it starts with an
+#              alias prefix or its first element is a directory of the repository
+# tail_fallback: a dotted specifier may match by its last two elements.
+imports:
+  rules:
+    - {exts: [.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs], bare: rooted, alias_prefixes: ["@/", "~/", "#/"]}
+    - {exts: [.py], bare: repo_path, tail_fallback: true}
+    - {exts: [.go], bare: repo_path}
+    - {exts: [.java, .kt, .kts, .scala, .groovy], bare: repo_path, tail_fallback: true}
+    - {exts: [.cs], bare: repo_path, tail_fallback: true}
+    - {exts: [.rs], bare: repo_path}
+    - {exts: [.php], bare: repo_path, tail_fallback: true}
+    - {exts: [.rb], bare: repo_path, tail_fallback: true}
+    - {exts: [.ex, .exs], bare: repo_path, tail_fallback: true}
+
+# Words that open a block with { but are not calls of it.
+block_non_calls: [else, try, finally, do, init, catch, constructor, companion, static, object, when]
 
 # Words that are followed by ( but are not calls.
 control_keywords: [if, for, foreach, while, switch, catch, return, when, match, elif, unless, until, with, using, lock, fixed, sizeof, typeof, in, not, and, or, await, yield, throw, case, assert, synchronized, defer, go, select]
@@ -161,6 +202,8 @@ values:
   # a member access on one of these roots reads the environment (root.NAME, root["NAME"]).
   env_roots: [process.env, import.meta.env, Bun.env, Deno.env, os.environ, ENV, env, $_ENV, $_SERVER, System.getenv]
   # callee suffixes that read the environment: key is the first argument, default the second.
+  # the names a constructor is declared under (a call of it names the class).
+  constructor_names: [constructor, __init__, initialize, init, __construct, new]
   env_calls: [os.environ.get, os.getenv, os.Getenv, System.getenv, Environment.GetEnvironmentVariable, ENV.fetch, getenv, env, Deno.env.get, env::var, std::env::var, LookupEnv, os.LookupEnv, env_var, environ.get]
 
 # Calls (graph/calls.go, graph/calls_summary.go, scan/codeindex_calls.go): what sends a
@@ -208,19 +251,20 @@ calls:
   # Words in a receiver name that make a verb call a request (client.get, httpClient.post, session.get).
   client_words: [client, http, rest, request, axios, fetch, api, session, conn, agent, faraday, guzzle, resty, got, ky, curl, template, webclient, requests, httpx, urllib]
   # A `.get(` on one of these receivers reads a collection, not a service.
-  non_client_receivers: [map, Map, dict, Dict, headers, Headers, params, cache, Cache, store, env, config, Config, searchParams, query, session, localStorage, sessionStorage, settings, options, opts, formData, FormData, cookies, props, state, context, ctx, registry, mapping, lookup, memo, byId, byName, cacheMap, os.environ, process.env, request.args, request.headers, req.headers, req.query, req.params]
+  non_client_receivers: [registry, map, Map, dict, Dict, headers, Headers, params, cache, Cache, store, env, config, Config, searchParams, query, session, localStorage, sessionStorage, settings, options, opts, formData, FormData, cookies, props, state, context, ctx, registry, mapping, lookup, memo, byId, byName, cacheMap, os.environ, process.env, request.args, request.headers, req.headers, req.query, req.params]
   # Declarative clients: an interface (no implementation in the repository) whose bodyless
   # methods carry these annotations. kind=client: the annotation alone says it is a client
   # method; kind=ambiguous: also a server annotation, a client only under a marker annotation
   # on the type. verb "{verb}" = the verb token of the name.
   client_decl:
+    exts: [.java, .kt, .cs, .scala, .groovy, .ts, .py]
     annots:
       - {pattern: "{verb}Exchange", kind: client}
       - {pattern: "{VERB}", kind: client}
       - {pattern: "{Verb}", kind: client, langs: [".cs"]}
       - {pattern: "{verb}Mapping", kind: ambiguous}
       - {pattern: HttpExchange, kind: client, method_arg: method, path_args: [url, value, path]}
-      - {pattern: HTTP, kind: client, method_arg: method, path_args: [path]}
+      - {pattern: HTTP, kind: client, method_arg: method, path_args: [path], named_path_only: true}
       - {pattern: RequestMapping, kind: ambiguous, method_arg: method, path_args: [value, path]}
     markers: [FeignClient]
     # type-level annotations whose path argument prefixes every method path
@@ -290,6 +334,21 @@ routes:
   prefix_head_calls: [prefix]
   # Constructors of a part of an application: what such an object registers is served only where it is mounted.
   sub_router_ctors: [Router, APIRouter, Blueprint]
+  # Path annotations that only mark a type as a holder of routes: they register none.
+  type_marker_annots: [Controller]
+  # Declarations by which a module exports its default function.
+  default_decls: ["export default function", "export default async function"]
+  # A class name that stands where a route prefix is expected loses these suffixes (TomController -> tom).
+  class_base_suffixes: [Controller, Gateway]
+  # Constructors of an application object that registers routes (what a call on a variable they built registers is a route, never a request).
+  # A function with one of these annotations serves only inside a type with one of the holder annotations.
+  registered_funcs:
+    - {annots: [Bean], holders: [Configuration, SpringBootApplication, Component, Service, Controller, RestController, Import]}
+  # "Methods" that name an operation served through one endpoint (the endpoint is the route; the operation is not).
+  operation_methods: [QUERY, MUTATION, SUBSCRIPTION]
+  # The attribute of a router object that holds its route table, handed to an including call.
+  table_attrs: [urls]
+  router_ctors: [express, Hono, FastAPI, Flask, Koa, Fastify, fastify, Default, NewRouter, NewServeMux, Elysia, Sanic, Quart, Starlette, Bottle]
   # A call that names a route file of the repository: group(base_path('routes/api.php')).
   file_calls: [base_path]
   # A call that registers the conventional routes of a named resource.
@@ -338,7 +397,7 @@ routes:
     - {token: "[action]", from: method, lower: true}
     - {token: "{version:apiVersion}", from: annot, annot: ApiVersion, trim_suffix: ".0", prefix: ""}
   # A type registered on a router under a prefix serves its conventional methods (a resource).
-  viewsets:
+  resource_types:
     registers: [register]
     actions:
       list: {verb: GET}
@@ -358,6 +417,7 @@ routes:
     detail_param: pk
     lookup_keys: [lookup_field, lookup_url_kwarg]
     action_decorator: action
+    action_args: {detail: detail, verbs: methods, path: url_path, detail_true: ["True", "true"]}
     root_routers: [DefaultRouter]
     root_off: include_root_view
   # Extensions whose route paths may be written without the leading slash, and the
@@ -386,9 +446,20 @@ routes:
   # A route the program registers without naming it (health endpoints of a bootstrap call).
   implicit_routes:
     - {call: forRoot, receiver: GraphQLModule, key: path, default: /graphql, method: POST, bare: true}
+    - {call: expressMiddleware, method: POST, in_region: true}
   graphql_endpoint: {default_path: /graphql, method: POST}
   # Prefixes written outside the route files.
   unit_prefix:
+    # Application config documents a prefix is read from. name/profile are regular expressions over the base
+    # name; format keys = yaml/properties key paths, assign_lines = `key = value` lines for assign_keys.
+    # A document with a profile_keys key is specific to a profile; build_files are the module build files.
+    config_docs:
+      files:
+        - {name: '^(?:application|bootstrap)(?:-[A-Za-z0-9_.\-]+)?\.(?:ya?ml|properties)$', profile: '^(?:application|bootstrap)-[A-Za-z0-9_.\-]+\.', format: keys, framework: spring}
+        - {name: '^application[A-Za-z0-9_.\-]*\.conf$', format: assign_lines, assign_keys: [rootPath], framework: ktor}
+      profile_keys: [spring.config.activate.on-profile, spring.profiles]
+      profile_key_prefix: "%"
+      build_files: [pom.xml, build.gradle, build.gradle.kts]
     # A key of an application config file (yaml, properties, conf) that is a prefix of every route of its module.
     # skip_if_build: the module's build file holds all of `has` and none of `lacks` (a starter set the
     # property is ignored under). only_annots: only routes registered by these annotations take it.
@@ -409,24 +480,25 @@ routes:
       - {name: UsePathBase, layer: context, framework: aspnet-pathbase, exts: [.cs]}
       - {name: setGlobalPrefix, layer: context, framework: nestjs, exclude_key: exclude, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
     # A call that turns on URI versioning and an annotation key that pins a type's version.
-    versioning: {call: enableVersioning, type_key: type, type_values: [URI], prefix_key: prefix, default_key: defaultVersion, type_annot_key: version, method_annot: Version, framework: nestjs-version, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
+    version_segment: {neutral: [VERSION_NEUTRAL], call: enableVersioning, type_key: type, type_values: [URI], prefix_key: prefix, default_key: defaultVersion, type_annot_key: version, method_annot: Version, framework: nestjs-version, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
     # A key of a config file that is a prefix of the filesystem routes beside it.
     files:
       - {file_prefix: next.config., key: basePath, layer: context, framework: nextjs, only: next-routes, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
     # A servlet table: a mapping of a servlet name to a url pattern, and the servlet's class. A class in
     # `containers` serves a resource framework: its pattern is the unit's application prefix.
-    servlet_table:
+    descriptor_mounts:
       file: web.xml
       servlet: servlet
       mapping: servlet-mapping
       name: servlet-name
       class: servlet-class
       pattern: url-pattern
+      exts: [.java, .kt, .scala, .groovy]
       containers: [org.glassfish.jersey.servlet.ServletContainer, org.jboss.resteasy.plugins.server.servlet.HttpServletDispatcher, org.jboss.resteasy.plugins.server.servlet.Filter30Dispatcher, org.apache.cxf.jaxrs.servlet.CXFNonSpringJaxrsServlet, com.sun.jersey.spi.container.servlet.ServletContainer, org.apache.wink.server.internal.servlet.RestServlet]
       container_markers: [javax.ws.rs.Application, jakarta.ws.rs.Application]
     container_imports: [ws.rs]
     # A web archive's context root: an explicit document key, else the build's final name.
-    context_root: {file: jboss-web.xml, element: context-root, build_file: pom.xml, packaging: war, final_name: finalName, root_names: [ROOT]}
+    archive_root: {file: jboss-web.xml, element: context-root, build_file: pom.xml, packaging: war, final_name: finalName, root_names: [ROOT], framework: jaxrs-war}
 
 # Deploy bindings (scan/codeindex_bindings.go, graph/bindings.go; spec W7 B5). The spellings of
 # the places a deploy document binds an environment variable of a unit to an address. A row here

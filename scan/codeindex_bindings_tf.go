@@ -392,7 +392,7 @@ func (st *tfStack) bind(c *bindCollector, f *tfFile, unit string, usite graph.Pr
 	site := siteAtOffset(f, val.off)
 	envs := []string{"base"}
 	if strings.HasPrefix(strings.TrimSpace(val.expr), "var.") {
-		for env := range st.tfvars {
+		for _, env := range sortedMapKeys(st.tfvars) {
 			if env != "base" {
 				if _, ok := st.tfvars[env][strings.TrimPrefix(strings.TrimSpace(val.expr), "var.")]; ok {
 					envs = append(envs, env)

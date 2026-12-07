@@ -54,11 +54,20 @@ func (b *routeBuilder) includeMount(rf *routeFile, c lexis.Call) bool {
 			continue
 		}
 		spec, interp, ok := rf.strOf(x.Args[0])
+		if !ok && !interp {
+			// `include(router.urls)`: the route table of a router variable of the file
+			if n, found := b.tableVar(rf, x); found {
+				prefix := b.includePrefix(rf, c)
+				b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: b.mountFrom(rf, c), To: n, Prefix: prefix, Site: rf.site(c.Line)})
+				return true
+			}
+			continue
+		}
 		if !ok || interp {
 			continue
 		}
 		var prefix *graph.RoutePath
-		if p := b.pathOfArg(rf, c.Args[0]); p != nil && !p.Expr && (p.Text != "" || true) {
+		if p := b.pathOfArg(rf, c.Args[0]); p != nil && !p.Expr {
 			prefix = p
 			if strings.ContainsAny(p.Text, "^$()[]\\") {
 				b.note(rf.path, "the include pattern "+p.Text+" is a regular expression; no prefix applied")
@@ -74,6 +83,33 @@ func (b *routeBuilder) includeMount(rf *routeFile, c lexis.Call) bool {
 		return true
 	}
 	return false
+}
+
+// tableVar reads the argument of an include call as the route table of a router variable: `name` or
+// `name.<table attribute>` (lexicon routes.table_attrs). The variable's scope is returned.
+func (b *routeBuilder) tableVar(rf *routeFile, x lexis.Call) (int, bool) {
+	t := strings.TrimSpace(x.Args[0].Text)
+	if i := strings.LastIndex(t, "."); i > 0 && hasKey(b.lx.Routes.TableAttrs, t[i+1:]) {
+		t = t[:i]
+	}
+	if !identRe.MatchString(t) {
+		return 0, false
+	}
+	return b.recvVar(rf, x.Scope, t)
+}
+
+// includePrefix is the path an including call states (`path("api/", include(..))`), nil when none or
+// a pattern the engine does not read as a path.
+func (b *routeBuilder) includePrefix(rf *routeFile, c lexis.Call) *graph.RoutePath {
+	p := b.pathOfArg(rf, c.Args[0])
+	if p == nil || p.Expr {
+		return nil
+	}
+	if strings.ContainsAny(p.Text, "^$()[]\\") {
+		b.note(rf.path, "the include pattern "+p.Text+" is a regular expression; no prefix applied")
+		return nil
+	}
+	return p
 }
 
 // moduleRouters makes a module reach the routers it declares that nothing else mounts: a mounted file serves them.
@@ -94,7 +130,7 @@ var rootOffRe = regexp.MustCompile(`=\s*False`)
 
 // rootRoute: a router created by a root_routers constructor serves a route of its own at its root.
 func (b *routeBuilder) rootRoute(rf *routeFile, a lexis.Assign) {
-	vs := b.lx.Routes.Viewsets
+	vs := b.lx.Routes.ResourceTypes
 	for _, c := range rf.f.Calls {
 		if c.Decl || c.Off < a.ExprOff || c.Off >= a.ExprOff+len(a.Expr) || !b.lx.RouteWord("root_routers", c.Name()) {
 			continue
@@ -118,7 +154,7 @@ func (b *routeBuilder) rootRoute(rf *routeFile, a lexis.Assign) {
 // resourceSites gives a type the routes of its conventional methods: the ones its bases provide, the
 // ones it defines, the ones its action decorator adds. They serve only where the type is mounted.
 func (b *routeBuilder) resourceSites(rf *routeFile, s lexis.Scope, node int, annotsOf map[int][]lexis.Annot) {
-	if len(b.lx.Routes.Viewsets.Actions) == 0 {
+	if len(b.lx.Routes.ResourceTypes.Actions) == 0 {
 		return
 	}
 	// only a type some call registers on a router is a resource: decided when the references are joined
@@ -126,7 +162,7 @@ func (b *routeBuilder) resourceSites(rf *routeFile, s lexis.Scope, node int, ann
 }
 
 func (b *routeBuilder) resourceSitesOf(rf *routeFile, s lexis.Scope, node int, annotsOf map[int][]lexis.Annot) {
-	vs := b.lx.Routes.Viewsets
+	vs := b.lx.Routes.ResourceTypes
 	if len(vs.Actions) == 0 {
 		return
 	}
@@ -162,7 +198,7 @@ func (b *routeBuilder) resourceSitesOf(rf *routeFile, s lexis.Scope, node int, a
 	if !bases && len(have) == 0 {
 		return
 	}
-	for name := range have {
+	for _, name := range sortedMapKeys(have) {
 		act := vs.Actions[name]
 		local := ""
 		if act.Detail {
@@ -187,18 +223,18 @@ func (b *routeBuilder) resourceSitesOf(rf *routeFile, s lexis.Scope, node int, a
 			urlPath := ms.Name
 			for _, arg := range a.Args {
 				switch arg.Name {
-				case "detail":
-					detail = strings.TrimSpace(arg.Text) == "True" || strings.HasSuffix(strings.TrimSpace(arg.Text), "=True")
-				case "methods":
+				case vs.ActionArgs.Detail:
+					detail = isTrueLiteral(arg.Text, vs.ActionArgs.DetailTrue)
+				case vs.ActionArgs.Verbs:
 					for _, w := range wordRe2.FindAllString(arg.Text, -1) {
 						if v := b.lx.RouteVerb(w); v != "" && v != "ANY" {
 							verbs = append(verbs, v)
 						}
 					}
-				case "url_path":
+				case vs.ActionArgs.Path:
 					if v, _, ok := rf.strOf(arg); ok {
 						urlPath = v
-					} else if m := quotedRe.FindStringSubmatch(strings.TrimSpace(strings.TrimPrefix(arg.Text, "url_path="))); m != nil {
+					} else if m := quotedRe.FindStringSubmatch(strings.TrimSpace(strings.TrimPrefix(arg.Text, vs.ActionArgs.Path+"="))); m != nil {
 						urlPath = m[2]
 					}
 				}
@@ -246,8 +282,8 @@ func (b *routeBuilder) callSiteExists(rf *routeFile, i int) bool {
 func declHeadWords(rf *routeFile, s lexis.Scope) []string {
 	var out []string
 	depth := 0
-	for ln := s.Line; ln <= s.EndLine && ln < s.Line+16 && ln <= len(rf.lines); ln++ {
-		line := rf.lines[ln-1]
+	for ln := s.Line; ln <= s.EndLine && ln < s.Line+16 && ln <= rf.f.Scopes[0].EndLine; ln++ {
+		line := rf.f.LineText(ln)
 		if ln == s.Line {
 			if i := strings.Index(line, s.Name); i >= 0 {
 				line = line[i+len(s.Name):]
@@ -263,4 +299,13 @@ func declHeadWords(rf *routeFile, s lexis.Scope) []string {
 		}
 	}
 	return out
+}
+
+// isTrueLiteral says an argument's text is one of the spellings of true (`True`, `detail=True`).
+func isTrueLiteral(text string, spellings []string) bool {
+	t := strings.TrimSpace(text)
+	if i := strings.LastIndex(t, "="); i >= 0 {
+		t = strings.TrimSpace(t[i+1:])
+	}
+	return hasKey(spellings, t)
 }

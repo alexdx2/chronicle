@@ -13,9 +13,6 @@ import (
 // collectors of the families that have not moved to it.
 
 var (
-	appConfigRe        = regexp.MustCompile(`^(?:application|bootstrap)(?:-[A-Za-z0-9_.\-]+)?\.(?:ya?ml|properties)$`)
-	profileRe          = regexp.MustCompile(`^(?:application|bootstrap)-[A-Za-z0-9_.\-]+\.`)
-	ktorRootPath       = regexp.MustCompile(`(?m)^\s*rootPath\s*[=:]\s*"?([^"\s#]*)"?`)
 	placeholderValueRe = regexp.MustCompile(`^\$\{[^:}]*:([^}]*)\}$`)
 )
 

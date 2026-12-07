@@ -126,6 +126,7 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 		}
 		if fi.Size() > maxConfigBytes {
 			tooBig++
+			t.NoteSkip(p, graph.CodeSkipOversize, fmt.Sprintf("%d bytes, over the %d byte limit", fi.Size(), maxConfigBytes))
 			continue
 		}
 		body, err := os.ReadFile(fp)
@@ -190,11 +191,19 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 	joinNamedClients(t, namedRegs, namedUses)
 	joinTypedClients(t, classDecls)
 	parseKeyLiteralUses(t, root, useFiles)
-	collectDeclaredClients(t, root, sorted)
+	ss := newSourceStore(root, t)
+	collectDeclaredClients(t, ss, sorted)
+	parsed = append(parsed, collectDeclaredModels(t, ss, sorted)...)
 	collectPrecision(t, root, sorted)
-	parsed = append(parsed, collectRoutePrefixes(t, root, sorted, manifestOf)...)
+	parsed = append(parsed, collectRoutePrefixes(t, ss, sorted, manifestOf)...)
 	collectBindings(t, root, sorted)
 	applyScanConfig(t, root, sorted, sc, &parsed)
+	sort.Slice(t.Skipped, func(i, j int) bool {
+		if t.Skipped[i].File != t.Skipped[j].File {
+			return t.Skipped[i].File < t.Skipped[j].File
+		}
+		return t.Skipped[i].Code < t.Skipped[j].Code
+	})
 	return t, parsed
 }
 

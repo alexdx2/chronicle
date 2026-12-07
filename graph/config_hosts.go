@@ -85,6 +85,12 @@ type ConfigHosts struct {
 	RoutePrefixes []RoutePrefix
 	RouteProps    []RouteProp
 	RouteNotes    []RouteNote
+	// Skipped are the source files the config pass did not read, each with the
+	// reason (lexicon source_limits); the resolver writes one ledger row per file.
+	Skipped []SkippedSource
+	// DeclaredModels are the stored models files declare by a statement of their own language (a
+	// CREATE TABLE of a migration): the resolver writes each as a model fact of its file.
+	DeclaredModels []DeclaredModel
 	// RouteModel is the route engine's model: sites, scopes and mounts (routes_model.go).
 	RouteModel *RouteModel
 	// StringConsts are the string constants whose value looks like a channel

@@ -311,8 +311,8 @@ func (b *routeBuilder) implicitRoute(rf *routeFile, c lexis.Call) bool {
 				p = v
 			}
 		}
-		if p == "" {
-			continue
+		if p == "" && !(row.InRegion && rf.regionAt(c) >= 0) {
+			continue // no path of its own: only a call inside a mounting call serves the mount's path
 		}
 		b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Node: b.ctx(rf, c), Verbs: []string{strings.ToUpper(row.Method)},
 			Local: &graph.RoutePath{Text: p, File: rf.path, Line: c.Line}, Registrar: "implicit", Bare: row.Bare})

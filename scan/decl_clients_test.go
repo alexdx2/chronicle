@@ -128,7 +128,7 @@ public interface IInvoicesApi
 		t.Run(c.name, func(t *testing.T) {
 			root, files := writeDecl(t, c.files)
 			tbl := &graph.ConfigHosts{}
-			collectDeclaredClients(tbl, root, files)
+			collectDeclaredClients(tbl, newSourceStore(root, tbl), files)
 			if len(tbl.DeclaredCalls) != len(c.want) {
 				t.Fatalf("calls = %+v, want %d", tbl.DeclaredCalls, len(c.want))
 			}
@@ -167,7 +167,7 @@ class TariffClientConfig {
 		"Literal.java": `class L { Api api() { return new Retrofit.Builder().baseUrl("http://geo-svc:7000").build().create(GeoApi.class); } }`,
 	})
 	tbl := &graph.ConfigHosts{}
-	collectDeclaredClients(tbl, root, files)
+	collectDeclaredClients(tbl, newSourceStore(root, tbl), files)
 	got := map[string]graph.ClientBinding{}
 	for _, b := range tbl.Clients {
 		got[b.Class] = b

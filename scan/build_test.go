@@ -636,15 +636,23 @@ func TestBuild_ProfileRecordsUnsupportedEndpoints(t *testing.T) {
 	if strings.Contains(string(res.Files.Profile), `"rejected_endpoints"`) {
 		t.Error("profile still claims endpoints were rejected")
 	}
-	exposed := map[string]bool{}
-	for _, e := range decodeT(t, res.Files).Edges {
-		if e.Active && e.Type == "EXPOSES_ENDPOINT" {
-			exposed[e.To] = true
+	exposed := map[string]string{} // endpoint -> verification of the scanner's citation
+	snap := decodeT(t, res.Files)
+	for _, e := range snap.Edges {
+		if !e.Active || e.Type != "EXPOSES_ENDPOINT" {
+			continue
+		}
+		for _, ev := range e.Evidence {
+			if ev.Extractor == "chronicle-scan" {
+				exposed[e.To] = ev.Verification
+			}
 		}
 	}
-	snapDomain := decodeT(t, res.Files).Header.Domains[0]
-	if len(exposed) != 1 || !exposed["contract:endpoint:"+snapDomain+":get:/orders"] {
-		t.Errorf("exposures = %v, want only GET /orders", exposed)
+	// per edge, as before: the registered endpoint carries a verified citation, the claim
+	// without a registration site is not in the graph at all (it used to be an unverified one)
+	ordersKey := "contract:endpoint:" + snap.Header.Domains[0] + ":get:/orders"
+	if len(exposed) != 1 || exposed[ordersKey] != "verified" {
+		t.Errorf("model exposures = %v, want only GET /orders, verified", exposed)
 	}
 }
 
@@ -669,7 +677,7 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 		}
 		return
 	}
-	build := func(sha string) *BuildResult {
+	build := func(sha string, wantSent int) *BuildResult {
 		t.Helper()
 		in := buildIn(root, sha, t.TempDir(), model)
 		in.Base = base
@@ -677,25 +685,38 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// the incremental build reads only what changed: the first build reads all six files, an
+		// unrelated change one file, the registration of the claimed endpoint one file
+		if res.Incremental != (base != nil) || res.ChangedFiles != wantSent {
+			t.Fatalf("incremental=%v, read %d files, want %d", res.Incremental, res.ChangedFiles, wantSent)
+		}
 		pf, err := ParseProfileFile(res.Files.Profile)
 		if err != nil {
 			t.Fatal(err)
 		}
+		// W7: a claim no registration site backs is dropped (W7-EP-NO-SITE), so no endpoint is
+		// "unsupported" any more: the count that used to be 2, 2, 1 is 0 by design, and the graph is
+		// asserted below instead (the claimed GET /apply is absent until the file registers it)
 		if pf.UnsupportedEndpoints != 0 {
 			t.Errorf("unsupported endpoints = %d, want 0", pf.UnsupportedEndpoints)
 		}
 		base = &Base{CodeSha: sha, Files: res.Files}
 		return res
 	}
-	res := build(head)
+	res := build(head, 6)
 	if f, u := has(res, ":get:/list"); !f || u {
 		t.Errorf("GET /list: found %v unsupported %v, want the one verified citation of f5", f, u)
 	}
 	if f, _ := has(res, ":get:/apply"); f {
 		t.Error("GET /apply is claimed by a file that registers none")
 	}
+	writeT(t, root, "src/f4.ts", "export const changed = 1\n")
+	res = build(commitAllT(t, root, "an unrelated change"), 1)
+	if f, _ := has(res, ":get:/apply"); f {
+		t.Error("GET /apply appeared after a change that registers nothing")
+	}
 	writeT(t, root, "src/f1.ts", "app.get('/apply', handler)\n")
-	res = build(commitAllT(t, root, "register existing endpoint"))
+	res = build(commitAllT(t, root, "register existing endpoint"), 1)
 	if f, u := has(res, ":get:/apply"); !f || u {
 		t.Errorf("GET /apply after the registration: found %v unsupported %v", f, u)
 	}

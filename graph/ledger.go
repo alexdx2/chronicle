@@ -336,3 +336,15 @@ func (g *Graph) noteAdded(files []fileFacts, before map[string]bool) {
 		}
 	}
 }
+
+// noteSkippedSources writes one row for every source file the config pass did
+// not read (oversize, bundled): a fact of such a file is not missing silently.
+func (g *Graph) noteSkippedSources() {
+	if g.skippedNoted || g.domainConfig == nil {
+		return
+	}
+	g.skippedNoted = true
+	for _, s := range g.domainConfig.Skipped {
+		g.note(Disposition{File: s.File, Kind: "source", Origin: OriginConfig, Stage: StageInject, Outcome: OutcomeDropped, Code: s.Code, Detail: s.Detail})
+	}
+}

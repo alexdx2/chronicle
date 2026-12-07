@@ -50,7 +50,7 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 		chains = []RootChain{{}}
 	}
 	for _, ch := range chains {
-		if s.NeedsMount && !ch.Reached {
+		if s.NeedsMount && !ch.Reached || ch.Dead {
 			continue
 		}
 		// a sub-router nothing mounts serves nothing
@@ -170,7 +170,9 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 
 	for i := range files {
 		fp := files[i].filePath
+		files[i].facts = g.dropOperationClaims(fp, files[i].facts)
 		if !g.engineFile(fp) {
+			files[i].facts = g.dropDocumentedRoutes(fp, files[i].facts, m, cand)
 			continue
 		}
 		sidx := m.SitesOf(fp)
@@ -346,6 +348,74 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 	return files
 }
 
+// dropOperationClaims removes the endpoint claims whose method names an operation of a single endpoint
+// (lexicon routes.operation_methods): the endpoint is the route, its operations are not routes. It
+// applies to every file, a schema document included.
+func (g *Graph) dropOperationClaims(fp string, facts []Fact) []Fact {
+	var out []Fact
+	dropped := false
+	for _, f := range facts {
+		if f.Kind == "endpoint" && f.Origin != configUseOrigin && g.lex().OperationMethod(f.Method) {
+			g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteOperation, "an operation of a single endpoint ("+f.Method+") is no route of its own")
+			dropped = true
+			continue
+		}
+		out = append(out, f)
+	}
+	if !dropped {
+		return facts
+	}
+	return out
+}
+
+// dropDocumentedRoutes drops the endpoint claims of a file that registers nothing (a spec, a
+// document) when the code serves the same route under a longer path: the document states the
+// path without the prefixes the code adds, and the served route is the endpoint.
+func (g *Graph) dropDocumentedRoutes(fp string, facts []Fact, m *RouteModel, cand func(int) routeCand) []Fact {
+	var served map[string][][]string // verb -> segments of every composed route
+	var out []Fact
+	dropped := false
+	for _, f := range facts {
+		if f.Kind != "endpoint" || f.Origin == configUseOrigin || !httpPrefixable(f.Method) {
+			out = append(out, f)
+			continue
+		}
+		if served == nil {
+			served = map[string][][]string{}
+			for si, s := range m.Sites {
+				if s.Client {
+					continue
+				}
+				for _, p := range cand(si).paths {
+					for _, v := range s.Verbs {
+						served[strings.ToUpper(v)] = append(served[strings.ToUpper(v)], routeSegs(p))
+					}
+				}
+			}
+		}
+		claim := routeSegs(endpointFactPath(f))
+		hit := false
+		if len(claim) > 0 {
+			for _, all := range served[strings.ToUpper(strings.TrimSpace(f.Method))] {
+				if len(claim) < len(all) && segsHaveSuffix(all, claim) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteDocumented, "the code serves this route under a longer path; the document states it without its prefixes")
+			dropped = true
+			continue
+		}
+		out = append(out, f)
+	}
+	if !dropped {
+		return facts
+	}
+	return out
+}
+
 func dedupSites(in []PrefixSite) []PrefixSite {
 	seen := map[PrefixSite]bool{}
 	var out []PrefixSite
@@ -370,8 +440,6 @@ func (g *Graph) siteFileClient(file string, line int) bool {
 	}
 	return fs.sinkLns[line]
 }
-
-var _ = validate.CanonicalRoutePath
 
 // ComposedRoute is one full route the model composes.
 type ComposedRoute struct {

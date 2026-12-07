@@ -110,6 +110,30 @@ func (c *ConfigHosts) AddRoutePrefix(p RoutePrefix) {
 	c.RoutePrefixes = append(c.RoutePrefixes, p)
 }
 
+// SkippedSource is a source file the scan did not read: Code is the ledger
+// code (CodeSkipOversize, CodeSkipMinified), Detail the sentence.
+type SkippedSource struct {
+	File, Code, Detail string
+}
+
+// NoteSkip records a skipped source file once.
+func (c *ConfigHosts) NoteSkip(file, code, detail string) {
+	for _, s := range c.Skipped {
+		if s.File == file && s.Code == code {
+			return
+		}
+	}
+	c.Skipped = append(c.Skipped, SkippedSource{File: file, Code: code, Detail: detail})
+}
+
+// DeclaredModel is a model a file declares by shape (lexicon declarations.models).
+type DeclaredModel struct {
+	File string
+	Line int
+	Name string
+	Text string
+}
+
 // NoteRoute records a limitation.
 func (c *ConfigHosts) NoteRoute(framework, file, reason string) {
 	c.RouteNotes = append(c.RouteNotes, RouteNote{Framework: framework, File: file, Reason: reason})

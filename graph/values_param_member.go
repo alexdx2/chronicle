@@ -29,7 +29,7 @@ type paramSite struct {
 func (r *Resolver) paramArgs(fn lexis.Scope, f *lexis.File, idx int) (string, []paramSite) {
 	callee := fn.Name
 	if f != nil {
-		if ts := typeScopeOf(f, fn.ID); ts >= 0 && (ctorNames[fn.Name] || f.Scopes[ts].Name == fn.Name) {
+		if ts := typeScopeOf(f, fn.ID); ts >= 0 && (isCtorName(fn.Name) || f.Scopes[ts].Name == fn.Name) {
 			callee = f.Scopes[ts].Name
 		}
 	}

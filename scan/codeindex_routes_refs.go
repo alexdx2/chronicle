@@ -43,21 +43,23 @@ func (b *routeBuilder) moduleFiles(from, spec string) []string {
 	if b.code == nil || spec == "" {
 		return nil
 	}
-	for dir, mod := range b.modRoots {
-		if spec == mod || strings.HasPrefix(spec, mod+"/") {
-			rel := strings.TrimPrefix(strings.TrimPrefix(spec, mod), "/")
-			if dir != "." {
-				rel = path.Join(dir, rel)
-			}
-			var out []string
-			for _, f := range b.code.Files {
-				if path.Dir(f) == path.Clean(rel) {
-					out = append(out, f)
-				}
-			}
-			if len(out) > 0 {
-				return out
-			}
+	// the manifest whose module path is the longest prefix of the specifier
+	// wins (nested modules: `example.com/a` and `example.com/a/b`); a tie is
+	// broken by directory so the choice never depends on map order
+	best, bestMod := "", ""
+	for _, dir := range sortedMapKeys(b.modRoots) {
+		mod := b.modRoots[dir]
+		if (spec == mod || strings.HasPrefix(spec, mod+"/")) && len(mod) > len(bestMod) {
+			best, bestMod = dir, mod
+		}
+	}
+	if bestMod != "" {
+		rel := strings.TrimPrefix(strings.TrimPrefix(spec, bestMod), "/")
+		if best != "." {
+			rel = path.Join(best, rel)
+		}
+		if out := b.code.FilesInDir(path.Clean(rel)); len(out) > 0 {
+			return out
 		}
 	}
 	return b.code.ResolveImport(from, spec)

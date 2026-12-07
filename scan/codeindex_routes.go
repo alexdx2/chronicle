@@ -76,7 +76,6 @@ type routeFile struct {
 	path    string
 	f       *lexis.File
 	raw     []byte
-	lines   []string
 	regions []routeRegion
 }
 
@@ -125,6 +124,7 @@ type unitValue struct {
 	module string
 	path   graph.RoutePath
 	site   graph.PrefixSite
+	row    lexicon.UnitAnnot
 }
 
 type unitGlobal struct {
@@ -176,10 +176,7 @@ func itoaR(n int) string {
 }
 
 func (rf *routeFile) lineText(n int) string {
-	if n < 1 || n > len(rf.lines) {
-		return ""
-	}
-	t := strings.TrimSpace(strings.TrimSuffix(rf.lines[n-1], "\r"))
+	t := rf.f.LineText(n)
 	if len(t) > 300 {
 		t = strings.TrimSpace(t[:300])
 	}
@@ -388,13 +385,14 @@ func uniqStrings(in []string) []string {
 // ---- building --------------------------------------------------------------
 
 // collectRouteModel reads the engine's files and fills t.RouteModel and the unit prefixes.
-func collectRouteModel(t *graph.ConfigHosts, root string, files []string, modFiles map[string][]string, moduleDir func(string) string) {
+func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, modFiles map[string][]string, moduleDir func(string) string) {
 	lx := lexicon.Default()
 	b := &routeBuilder{lx: lx, m: &graph.RouteModel{}, nodes: map[string]int{}, files: map[string]*routeFile{},
 		typeNodes: map[string][]int{}, funcNodes: map[string][]int{}, funcDecls: map[string][]funcDecl{}, impls: map[string][]implInfo{},
 		defaults: map[string]string{}, varsOf: map[string][]int{}, noted: map[string]bool{}, code: t.Code,
 		modRoots: map[string]string{}, varFunc: map[int]int{}, resources: map[int]func(){},
 		notes: func(fw, file, reason string) { t.NoteRoute(fw, file, reason) }}
+	root := ss.root
 	fileSet := map[string]bool{}
 	for _, p := range files {
 		fileSet[p] = true
@@ -407,18 +405,14 @@ func collectRouteModel(t *graph.ConfigHosts, root string, files []string, modFil
 		}
 	}
 	for _, p := range engine {
-		raw, ok := readSmall(root, p)
+		f, raw, ok := ss.lex(p)
 		if !ok {
 			continue
 		}
-		f := lexis.Scan(p, raw, lx)
-		if !f.Known() {
-			continue
-		}
-		rf := &routeFile{path: p, f: f, raw: raw, lines: strings.Split(string(raw), "\n")}
+		slim := *f // the store's model stays whole; the route model keeps what phase 2 needs
+		rf := &routeFile{path: p, f: &slim, raw: raw}
 		b.scanFile(rf, moduleDir(p))
 		b.fsRoutes(rf)
-		// keep only what phase 2 needs
 		rf.f.Toks = nil
 		b.files[p] = rf
 	}
@@ -445,7 +439,34 @@ func (b *routeBuilder) typeNode(rf *routeFile, s lexis.Scope) int {
 
 func (b *routeBuilder) funcNode(rf *routeFile, id int) int {
 	s := rf.f.Scopes[id]
-	return b.node(rf.path+"#func#"+itoaR(id), graph.RouteNode{File: rf.path, Kind: "func", Name: rf.funcName(s)})
+	return b.node(rf.path+"#func#"+itoaR(id), graph.RouteNode{File: rf.path, Kind: "func", Name: rf.funcName(s), Inert: b.unregistered(rf, id)})
+}
+
+// unregistered says the function carries a registering annotation (lexicon routes.registered_funcs)
+// but its type carries none of the holder annotations: the framework never reads it.
+func (b *routeBuilder) unregistered(rf *routeFile, id int) bool {
+	for _, row := range b.lx.Routes.RegisteredFuncs {
+		registers := false
+		for _, a := range rf.f.Annots {
+			if a.Target == id && hasKey(row.Annots, a.Name) {
+				registers = true
+			}
+		}
+		if !registers {
+			continue
+		}
+		ts := rf.enclosing(id, lexis.ScopeType)
+		if ts < 0 {
+			return false
+		}
+		for _, a := range rf.f.Annots {
+			if a.Target == ts && hasKey(row.Holders, a.Name) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (b *routeBuilder) varNode(rf *routeFile, declScope int, name string) int {
@@ -535,16 +556,7 @@ func (rf *routeFile) regionAt(c lexis.Call) int {
 	return best
 }
 
-func (rf *routeFile) lineEndOff(line int) int {
-	off := 0
-	for i := 0; i < line && i < len(rf.lines); i++ {
-		off += len(rf.lines[i]) + 1
-	}
-	if off > len(rf.raw) {
-		off = len(rf.raw)
-	}
-	return off
-}
+func (rf *routeFile) lineEndOff(line int) int { return rf.f.LineEnd(line) }
 
 func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	f := rf.f
@@ -576,9 +588,9 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 					b.m.Nodes[id].OwnSite = rf.site(a.Line)
 				}
 			}
-			if a.Name == "ApplicationPath" || b.unitAnnot(a.Name) {
+			if row, ok := b.unitAnnot(a.Name); ok {
 				if p := b.annotPath(rf, a); p != nil {
-					b.appPaths = append(b.appPaths, unitValue{module: module, path: *p, site: rf.site(a.Line)})
+					b.appPaths = append(b.appPaths, unitValue{module: module, path: *p, site: rf.site(a.Line), row: row})
 				}
 			}
 			b.ctrlVersion(rf, a, s)
@@ -659,7 +671,13 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 			}
 		}
 	}
-	for ci, as := range orphans {
+	orphanIDs := make([]int, 0, len(orphans))
+	for ci := range orphans {
+		orphanIDs = append(orphanIDs, ci)
+	}
+	sort.Ints(orphanIDs)
+	for _, ci := range orphanIDs {
+		as := orphans[ci]
 		c := f.Calls[ci]
 		b.methodSite(rf, lexis.Scope{ID: -1, Parent: c.Scope, Kind: lexis.ScopeFunc, Name: c.Name(), Line: c.Line, EndLine: c.EndLine}, as, typeOf)
 	}
@@ -699,13 +717,13 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	}
 }
 
-func (b *routeBuilder) unitAnnot(name string) bool {
+func (b *routeBuilder) unitAnnot(name string) (lexicon.UnitAnnot, bool) {
 	for _, a := range b.lx.Routes.UnitPrefix.Annots {
 		if a.Name == name {
-			return true
+			return a, true
 		}
 	}
-	return false
+	return lexicon.UnitAnnot{}, false
 }
 
 // alsoSite: a mounting call that also registers a route (route('POST', '/x', h)).
@@ -1115,7 +1133,7 @@ func (b *routeBuilder) methodSite(rf *routeFile, s lexis.Scope, annots []lexis.A
 		}
 	}
 	for _, a := range rf.f.Annots {
-		if a.Target == ts && lx.RouteWord("path_annots", a.Name) && annotName == "" && a.Name != "Controller" {
+		if a.Target == ts && lx.RouteWord("path_annots", a.Name) && annotName == "" && !lx.RouteWord("type_marker_annots", a.Name) {
 			annotName = a.Name
 		}
 	}
@@ -1159,7 +1177,7 @@ func (b *routeBuilder) methodSite(rf *routeFile, s lexis.Scope, annots []lexis.A
 	}
 	// a method of a mapped type: version annotations of methods
 	for _, a := range annots {
-		if a.Name == lx.Routes.UnitPrefix.Versioning.MethodAnnot && lx.Routes.UnitPrefix.Versioning.MethodAnnot != "" {
+		if a.Name == lx.Routes.UnitPrefix.VersionSegment.MethodAnnot && lx.Routes.UnitPrefix.VersionSegment.MethodAnnot != "" {
 			b.ctrlVers = append(b.ctrlVers, ctrlVersion{file: rf.path, hasMethod: true})
 		}
 	}
@@ -1195,7 +1213,7 @@ func returnType(rf *routeFile, s lexis.Scope) string {
 }
 
 func (b *routeBuilder) ctrlVersion(rf *routeFile, a lexis.Annot, s lexis.Scope) {
-	v := b.lx.Routes.UnitPrefix.Versioning
+	v := b.lx.Routes.UnitPrefix.VersionSegment
 	if v.TypeAnnotKey == "" || !b.lx.RouteWord("path_annots", a.Name) {
 		return
 	}
@@ -1234,9 +1252,7 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		}
 		if pm.locate {
 			if cands := b.typeNodes[pm.ret]; len(cands) == 1 && pm.ret != "" && pm.ret != pm.typeNm {
-				if pm.path != nil || true {
-					m.Mounts = append(m.Mounts, graph.RouteMount{From: pm.node, To: cands[0], Prefix: pm.path, Site: graph.PrefixSite{File: s.File, Line: s.Line, Text: s.Text}})
-				}
+				m.Mounts = append(m.Mounts, graph.RouteMount{From: pm.node, To: cands[0], Prefix: pm.path, Site: graph.PrefixSite{File: s.File, Line: s.Line, Text: s.Text}})
 				s.Client = true // a locator is no route of its own
 				s.Verbs = nil
 				s.Registrar = "locator"
@@ -1290,20 +1306,14 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		}
 	}
 	// a function that builds a router serves it: the routers declared inside are reached through the function
-	for _, vars := range b.varsOf {
-		for _, v := range vars {
+	for _, file := range sortedMapKeys(b.varsOf) {
+		for _, v := range b.varsOf[file] {
 			if fn, ok := b.varFunc[v]; ok && b.nodeUsed(v) && len(b.incoming(v)) == 0 {
 				m.Mounts = append(m.Mounts, graph.RouteMount{From: fn, To: v, Site: graph.PrefixSite{}})
 			}
 		}
 	}
 	b.moduleRouters()
-	// a Client type is out: every site of a client scope
-	for i := range m.Sites {
-		if m.Nodes[m.Sites[i].Node].Kind == "type" && false {
-			m.Sites[i].Client = true
-		}
-	}
 }
 
 func (b *routeBuilder) hasRegionIn(node int) bool {
@@ -1526,13 +1536,22 @@ func (b *routeBuilder) funcBound(rf *routeFile, name string) (int, bool) {
 
 // defaultFunc finds the function a file exports as its default when the importer's name is the file's own
 // choice: `export default async function (f) {}`.
+func hasPrefixAny(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *routeBuilder) defaultFunc(rf *routeFile, name string) (int, bool) {
 	for _, s := range rf.f.Scopes {
 		if s.Kind != lexis.ScopeFunc || s.Parent != 0 {
 			continue
 		}
 		lt := strings.TrimSpace(rf.lineText(s.Line))
-		if (strings.HasPrefix(lt, "export default function") || strings.HasPrefix(lt, "export default async function")) && (s.Name == "" || s.Name == name || rf.funcName(s) == name || b.defaults[rf.path] == "") {
+		if hasPrefixAny(lt, b.lx.Routes.DefaultDecls) && (s.Name == "" || s.Name == name || rf.funcName(s) == name || b.defaults[rf.path] == "") {
 			return b.funcNode(rf, s.ID), true
 		}
 	}

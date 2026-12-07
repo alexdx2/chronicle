@@ -182,7 +182,7 @@ func (g *Graph) followClientAt(fs *fileSites, name, fn string, line, depth int) 
 	if name == "" && fn == "" {
 		// fields of the enclosing type that carry a base: this.baseUrl = X
 		for _, a := range f.Assigns {
-			if (isRecv(a.Recv) || a.Kind == "member") && lx.CallWord("base_keys", a.Name) {
+			if (isRecv(a.Recv) || a.Kind == "member" || fieldOfTypeAt(f, a, line)) && lx.CallWord("base_keys", a.Name) {
 				v := g.baseValue(fs.file, f, baseHit{a.Expr, a.Line, a.Scope})
 				return v, baseSrc{fs.file, a.Line}, true
 			}
@@ -214,6 +214,16 @@ func (g *Graph) followClientAt(fs *fileSites, name, fn string, line, depth int) 
 		}
 	}
 	return Value{}, baseSrc{}, false
+}
+
+// fieldOfTypeAt says the assignment is a field declared directly in a type whose body holds the line
+// (`override baseURL = ...` in a class body), whatever the language spells before the name.
+func fieldOfTypeAt(f *lexis.File, a lexis.Assign, line int) bool {
+	if a.Scope < 0 || a.Scope >= len(f.Scopes) {
+		return false
+	}
+	s := f.Scopes[a.Scope]
+	return s.Kind == lexis.ScopeType && s.Line <= line && line <= s.EndLine
 }
 
 var identOnlyRe = regexp.MustCompile(`^[A-Za-z_$][\\w$]*$`)

@@ -3,7 +3,6 @@ package scan
 import (
 	"path"
 	"regexp"
-	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -182,7 +181,7 @@ func (b *routeBuilder) unitCalls(rf *routeFile) {
 			}
 			b.globals = append(b.globals, g)
 		}
-		if v := up.Versioning; v.Call != "" && c.Name() == v.Call && len(c.Args) > 0 && hasExtIn(rf.path, v.Exts) {
+		if v := up.VersionSegment; v.Call != "" && c.Name() == v.Call && len(c.Args) > 0 && hasExtIn(rf.path, v.Exts) {
 			opts := c.Args[0].Text
 			isURI := false
 			for _, tv := range v.TypeValues {
@@ -257,11 +256,12 @@ type roProp struct {
 
 // readProps reads the application config files of every module.
 func readRouteProps(root string, files []string, moduleDir func(string) string) []roProp {
+	cd := lexicon.Default().Routes.UnitPrefix.ConfigDocs
 	var props []roProp
 	for _, p := range files {
 		base := path.Base(p)
-		isConf := strings.HasSuffix(base, ".conf") && strings.HasPrefix(base, "application")
-		if !appConfigRe.MatchString(base) && !isConf {
+		row, fileProfile, ok := cd.ConfigDocOf(base)
+		if !ok {
 			continue
 		}
 		raw, ok := readSmall(root, p)
@@ -270,11 +270,10 @@ func readRouteProps(root string, files []string, moduleDir func(string) string) 
 		}
 		rawS := string(raw)
 		module := moduleDir(p)
-		fileProfile := profileRe.MatchString(base)
 		site := func(line int) graph.PrefixSite { return siteLine(routeScanFile{path: p, raw: rawS}, line) }
 		add := func(key, value string, line int, profile bool) {
 			value = strings.TrimSpace(strings.Trim(strings.TrimSpace(value), `"'`))
-			if strings.HasPrefix(key, "%") {
+			if pre := cd.ProfileKeyPrefix; pre != "" && strings.HasPrefix(key, pre) {
 				if i := strings.Index(key, "."); i > 0 {
 					key, profile = key[i+1:], true
 				}
@@ -282,13 +281,16 @@ func readRouteProps(root string, files []string, moduleDir func(string) string) 
 			props = append(props, roProp{module: module, key: key, value: value, profile: profile, site: site(line)})
 		}
 		switch {
-		case isConf:
-			for _, m := range ktorRootPath.FindAllStringSubmatchIndex(rawS, -1) {
-				v := rawS[m[2]:m[3]]
-				if v == "" || strings.Contains(v, "$") {
-					continue
+		case row.Format == "assign_lines":
+			for _, key := range row.AssignKeys {
+				re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(key) + `\s*[=:]\s*"?([^"\s#]*)"?`)
+				for _, m := range re.FindAllStringSubmatchIndex(rawS, -1) {
+					v := rawS[m[2]:m[3]]
+					if v == "" || strings.Contains(v, "$") {
+						continue
+					}
+					add(key, v, 1+strings.Count(rawS[:m[0]], "\n"), false)
 				}
-				add("rootPath", v, 1+strings.Count(rawS[:m[0]], "\n"), false)
 			}
 		case strings.HasSuffix(base, ".properties"):
 			for i, line := range strings.Split(rawS, "\n") {
@@ -314,7 +316,7 @@ func readRouteProps(root string, files []string, moduleDir func(string) string) 
 				walkYAMLLeaves(doc.Content[0], "", &leaves)
 				docProfile := fileProfile
 				for _, l := range leaves {
-					if l.key == "spring.config.activate.on-profile" || l.key == "spring.profiles" {
+					if hasKey(cd.ProfileKeys, l.key) {
 						docProfile = true
 					}
 				}
@@ -383,7 +385,7 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 	builds := map[string][]string{}
 	for _, p := range files {
 		base := path.Base(p)
-		if base == "pom.xml" || base == "build.gradle" || base == "build.gradle.kts" {
+		if hasKey(up.ConfigDocs.BuildFiles, base) {
 			if raw, ok := readSmall(root, p); ok {
 				m := moduleDir(p)
 				builds[m] = append(builds[m], string(raw))
@@ -456,7 +458,7 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 			seenRef[p.File+"\x00"+k[1]] = true
 			v, ok, amb := uniqueValue(propsOf(props, moduleDir(p.File), k[1]))
 			if amb {
-				t.NoteRoute("spring", p.File, "the placeholder ${"+k[1]+"} has two values in module "+moduleDir(p.File))
+				t.NoteRoute(up.ConfigDocs.Framework(), p.File, "the placeholder ${"+k[1]+"} has two values in module "+moduleDir(p.File))
 				continue
 			}
 			if !ok {
@@ -479,35 +481,40 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 	// annotation prefixes (application path), beaten by a servlet table row
 	servlet := b.servletApp(root, files, moduleDir)
 	byModule := map[string][]valued{}
+	rowOf := map[string]lexicon.UnitAnnot{} // the annotation row a module's application path came from
 	for _, a := range b.appPaths {
 		v := a.path.Text
 		if a.path.Expr {
 			c, ok := constOf(b, a.path.Text)
 			if !ok {
-				t.NoteRoute("jaxrs", a.site.File, "@ApplicationPath("+a.path.Text+") is not a literal; no prefix applied")
+				t.NoteRoute(a.row.Framework, a.site.File, "@"+a.row.Name+"("+a.path.Text+") is not a literal; no prefix applied")
 				continue
 			}
 			v = c
 		}
 		byModule[a.module] = append(byModule[a.module], valued{v, a.site})
+		rowOf[a.module] = a.row
 	}
 	for m, vs := range servlet {
 		byModule[m] = vs
+		if _, ok := rowOf[m]; !ok && len(up.Annots) > 0 {
+			rowOf[m] = up.Annots[0] // a descriptor's application mapping is the same kind of prefix
+		}
 	}
 	for _, m := range sortedMapKeys(byModule) {
 		v, ok, amb := uniqueValue(byModule[m])
 		if amb {
-			t.NoteRoute("jaxrs", m, "two different JAX-RS application paths in module "+m+"; no prefix applied")
+			t.NoteRoute(rowOf[m].Framework, m, "two different application paths in module "+m+"; no prefix applied")
 			continue
 		}
 		if !ok {
 			continue
 		}
-		fl := b.filesImporting(engineOf(m, []string{".java", ".kt", ".scala", ".groovy"}), up.ContainerImports)
+		fl := b.filesImporting(engineOf(m, rowOf[m].Exts), up.ContainerImports)
 		if len(fl) == 0 {
 			continue
 		}
-		t.AddRoutePrefix(graph.RoutePrefix{Framework: "jaxrs", Layer: graph.RouteLayerApp, Files: fl, Prefix: v.value, Sites: []graph.PrefixSite{v.site}})
+		t.AddRoutePrefix(graph.RoutePrefix{Framework: rowOf[m].Framework, Layer: routeLayer(rowOf[m].Layer), Files: fl, Prefix: v.value, Sites: []graph.PrefixSite{v.site}})
 		b.contextRoot(t, root, files, m, fl, moduleDir)
 	}
 	// global prefixes
@@ -551,26 +558,26 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 			}
 		}
 		if method {
-			t.NoteRoute(up.Versioning.Framework, f, "the controller uses @"+up.Versioning.MethodAnnot+" on methods; the version segment cannot be pinned to the routes")
+			t.NoteRoute(up.VersionSegment.Framework, f, "the controller uses @"+up.VersionSegment.MethodAnnot+" on methods; the version segment cannot be pinned to the routes")
 			continue
 		}
 		vers = uniqStrings(vers)
 		if len(vers) > 1 {
-			t.NoteRoute(up.Versioning.Framework, f, "the controllers of the file carry different versions; no version segment applied")
+			t.NoteRoute(up.VersionSegment.Framework, f, "the controllers of the file carry different versions; no version segment applied")
 			continue
 		}
 		version := uv.defVer
 		if len(vers) == 1 {
 			version = vers[0]
 		}
-		if version == "" || strings.ContainsAny(version, "[]") || strings.Contains(version, "VERSION_NEUTRAL") {
+		if version == "" || strings.ContainsAny(version, "[]") || hasKey(up.VersionSegment.Neutral, version) {
 			continue
 		}
 		sites := []graph.PrefixSite{uv.site}
 		if site.File != "" {
 			sites = append(sites, site)
 		}
-		t.AddRoutePrefix(graph.RoutePrefix{Framework: up.Versioning.Framework, Layer: graph.RouteLayerVersion, Files: []string{f}, Prefix: "/" + uv.prefix + version, Sites: sites})
+		t.AddRoutePrefix(graph.RoutePrefix{Framework: up.VersionSegment.Framework, Layer: graph.RouteLayerVersion, Files: []string{f}, Prefix: "/" + uv.prefix + version, Sites: sites})
 	}
 	for _, uf := range b.unitFiles {
 		t.AddRoutePrefix(graph.RoutePrefix{Framework: uf.row.Framework, Layer: routeLayer(uf.row.Layer), Dir: uf.dir, Exts: uf.row.Exts,
@@ -655,18 +662,18 @@ var (
 )
 
 type servletRow struct {
-	module  string
-	class   string
-	pattern string
-	site    graph.PrefixSite
-	jaxrs   bool
+	module    string
+	class     string
+	pattern   string
+	site      graph.PrefixSite
+	container bool
 }
 
 func (b *routeBuilder) servletRows(root string, files []string, moduleDir func(string) string) []servletRow {
 	if b.servlets != nil {
 		return b.servlets
 	}
-	st := b.lx.Routes.UnitPrefix.ServletTable
+	st := b.lx.Routes.UnitPrefix.DescriptorMounts
 	out := []servletRow{}
 	b.servlets = out
 	if st.File == "" {
@@ -682,7 +689,7 @@ func (b *routeBuilder) servletRows(root string, files []string, moduleDir func(s
 		}
 		src := string(raw)
 		rf := routeScanFile{path: p, raw: src}
-		classOf, jax := map[string]string{}, map[string]bool{}
+		classOf, cont := map[string]string{}, map[string]bool{}
 		for _, m := range xmlBlockRe(st.Servlet).FindAllStringSubmatch(src, -1) {
 			name := xmlElemRe(st.Name).FindStringSubmatch(m[1])
 			cls := xmlElemRe(st.Class).FindStringSubmatch(m[1])
@@ -692,12 +699,12 @@ func (b *routeBuilder) servletRows(root string, files []string, moduleDir func(s
 			if cls != nil {
 				classOf[name[1]] = cls[1]
 				if hasKey(st.Containers, cls[1]) {
-					jax[name[1]] = true
+					cont[name[1]] = true
 				}
 			}
 			for _, mk := range st.ContainerMarkers {
 				if strings.Contains(m[1], mk) {
-					jax[name[1]] = true
+					cont[name[1]] = true
 				}
 			}
 		}
@@ -709,7 +716,7 @@ func (b *routeBuilder) servletRows(root string, files []string, moduleDir func(s
 				continue
 			}
 			out = append(out, servletRow{module: moduleDir(p), class: classOf[name[1]], pattern: block[pat[2]:pat[3]],
-				site: siteAt(rf, m[2]+pat[0]), jaxrs: jax[name[1]]})
+				site: siteAt(rf, m[2]+pat[0]), container: cont[name[1]]})
 		}
 	}
 	b.servlets = out
@@ -720,7 +727,7 @@ func (b *routeBuilder) servletRows(root string, files []string, moduleDir func(s
 func (b *routeBuilder) servletApp(root string, files []string, moduleDir func(string) string) map[string][]valued {
 	out := map[string][]valued{}
 	for _, r := range b.servletRows(root, files, moduleDir) {
-		if !r.jaxrs {
+		if !r.container {
 			continue
 		}
 		v := strings.TrimSuffix(strings.TrimSuffix(r.pattern, "*"), "/")
@@ -733,7 +740,7 @@ func (b *routeBuilder) servletApp(root string, files []string, moduleDir func(st
 func (b *routeBuilder) servletMounts(root string, files []string, moduleDir func(string) string) []graph.RouteMount {
 	var out []graph.RouteMount
 	for _, r := range b.servletRows(root, files, moduleDir) {
-		if r.jaxrs || r.class == "" {
+		if r.container || r.class == "" {
 			continue
 		}
 		name := r.class
@@ -751,7 +758,7 @@ func (b *routeBuilder) servletMounts(root string, files []string, moduleDir func
 
 // contextRoot adds a web archive's context root of a module with an application path.
 func (b *routeBuilder) contextRoot(t *graph.ConfigHosts, root string, files []string, module string, fl []string, moduleDir func(string) string) {
-	cr := b.lx.Routes.UnitPrefix.ContextRoot
+	cr := b.lx.Routes.UnitPrefix.ArchiveRoot
 	if cr.File == "" {
 		return
 	}
@@ -769,10 +776,10 @@ func (b *routeBuilder) contextRoot(t *graph.ConfigHosts, root string, files []st
 		}
 	}
 	if v, ok, amb := uniqueValue(roots); ok {
-		t.AddRoutePrefix(graph.RoutePrefix{Framework: "jaxrs-war", Layer: graph.RouteLayerContext, Files: fl, Prefix: v.value, Sites: []graph.PrefixSite{v.site}})
+		t.AddRoutePrefix(graph.RoutePrefix{Framework: cr.Framework, Layer: graph.RouteLayerContext, Files: fl, Prefix: v.value, Sites: []graph.PrefixSite{v.site}})
 		return
 	} else if amb {
-		t.NoteRoute("jaxrs-war", module, "two different context roots in module "+module+"; no prefix applied")
+		t.NoteRoute(cr.Framework, module, "two different context roots in module "+module+"; no prefix applied")
 		return
 	}
 	for _, p := range files {
@@ -788,11 +795,9 @@ func (b *routeBuilder) contextRoot(t *graph.ConfigHosts, root string, files []st
 			continue
 		}
 		m := regexp.MustCompile(`<` + cr.FinalName + `>\s*([^<\s$]+)\s*</` + cr.FinalName + `>`).FindStringSubmatchIndex(src)
-		if m == nil || hasKey(cr.RootNames, src[m[2]:m[3]]) || strings.EqualFold(src[m[2]:m[3]], "ROOT") {
+		if m == nil || hasKey(cr.RootNames, src[m[2]:m[3]]) {
 			continue
 		}
-		t.AddRoutePrefix(graph.RoutePrefix{Framework: "jaxrs-war", Layer: graph.RouteLayerContext, Files: fl, Prefix: "/" + src[m[2]:m[3]], Sites: []graph.PrefixSite{siteAt(routeScanFile{path: p, raw: src}, m[0])}})
+		t.AddRoutePrefix(graph.RoutePrefix{Framework: cr.Framework, Layer: graph.RouteLayerContext, Files: fl, Prefix: "/" + src[m[2]:m[3]], Sites: []graph.PrefixSite{siteAt(routeScanFile{path: p, raw: src}, m[0])}})
 	}
 }
-
-var _ = sort.Strings

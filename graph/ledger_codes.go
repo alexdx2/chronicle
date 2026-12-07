@@ -106,15 +106,26 @@ const (
 
 // Routes from sites (routes.go; spec W7 B4).
 const (
-	CodeRouteNoSite    = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
-	CodeRouteUnmounted = "W7-EP-UNMOUNTED"        // an endpoint claim whose only sites live in a sub-router nothing mounts: it serves nothing
-	CodeRouteComposed  = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
-	CodeRouteVerbless  = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
+	CodeRouteNoSite     = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
+	CodeRouteUnmounted  = "W7-EP-UNMOUNTED"        // an endpoint claim whose only sites live in a sub-router nothing mounts: it serves nothing
+	CodeRouteComposed   = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
+	CodeRouteOperation  = "W7-EP-OPERATION"        // an endpoint claim whose method names an operation served through one endpoint (a query, a mutation): no route
+	CodeRouteDocumented = "W7-EP-DOCUMENTED"       // an endpoint claim of a file that registers nothing, whose path is the tail of a route the code serves
+	CodeRouteVerbless   = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
+)
+
+// Sources the scan did not read in full (a limit of the lexicon's source_limits).
+const (
+	CodeSkipOversize    = "W7-SKIP-OVERSIZE"     // a source file over the size limit: not read by the code index, the route model or the call pass
+	CodeSkipMinified    = "W7-SKIP-MINIFIED"     // a bundled or generated file (a very long line, or very dense text): not lexed
+	CodeSourceTruncated = "W7-SKIP-TRUNCATED"    // a file read only up to the read limit: what follows is not seen
+	CodeSummaryCapped   = "W7-SUMMARY-TRUNCATED" // the callers of a pass-through wrapper beyond the safety bound: each is a row of its own
 )
 
 // Deploy bindings (bindings.go; spec W7 B5).
 const (
-	CodeBindAdd      = "W7-BIND-ADD"       // a deploy binding became a BINDS_ADDRESS edge (one row per binding)
-	CodeBindNoTarget = "W7-BIND-NO-TARGET" // a binding whose address names no unit or host: no edge
-	CodeBindSelf     = "W7-BIND-SELF"      // a binding of a unit to itself: no edge
+	CodeBindAdd          = "W7-BIND-ADD"           // a deploy binding became a BINDS_ADDRESS edge (one row per binding)
+	CodeBindNoTarget     = "W7-BIND-NO-TARGET"     // a binding whose address names no unit or host: no edge
+	CodeBindSelf         = "W7-BIND-SELF"          // a binding of a unit to itself: no edge
+	CodeBindUntrackedEnv = "W7-BIND-UNTRACKED-ENV" // a .env that exists on disk but is not in scope (untracked): its values are not read
 )

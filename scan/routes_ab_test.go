@@ -13,7 +13,8 @@ import (
 
 // engineRoutes reads the fixture the way a scan does and lists the composed
 // routes of the route engine as "VERB /path file:line".
-func engineRoutes(t *testing.T, files map[string]string) ([]string, *graph.ConfigHosts) {
+// writeFixture writes the files under a temporary root and lists their names, sorted.
+func writeFixture(t *testing.T, files map[string]string) (string, []string) {
 	t.Helper()
 	root := t.TempDir()
 	var names []string
@@ -28,6 +29,12 @@ func engineRoutes(t *testing.T, files map[string]string) ([]string, *graph.Confi
 		names = append(names, p)
 	}
 	sort.Strings(names)
+	return root, names
+}
+
+func engineRoutes(t *testing.T, files map[string]string) ([]string, *graph.ConfigHosts) {
+	t.Helper()
+	root, names := writeFixture(t, files)
 	tbl, _ := ReadConfigHosts(root, names)
 	load := func(p string) *lexis.File {
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))

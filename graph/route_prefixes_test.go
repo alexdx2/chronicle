@@ -195,9 +195,10 @@ func TestResolver_PrefixIsOnlyForHTTPMethods(t *testing.T) {
 		{"", "contract:endpoint:demo:get:/api/orders"},
 		{"ANY", "contract:endpoint:demo:get:/api/orders"}, // the site states the verb
 		{"GRPC", "contract:endpoint:demo:grpc:/orders.orderservice/list"},
-		{"QUERY", "contract:endpoint:demo:query:/orders"},
-		{"MUTATION", "contract:endpoint:demo:mutation:/orders"},
-		{"SUBSCRIPTION", "contract:endpoint:demo:subscription:/orders"},
+		// an operation of one endpoint (lexicon routes.operation_methods) is no route: the claim is dropped
+		{"QUERY", ""},
+		{"MUTATION", ""},
+		{"SUBSCRIPTION", ""},
 		{"WS", "contract:endpoint:demo:ws:/orders"},
 	}
 	for _, c := range cases {
@@ -213,8 +214,10 @@ func TestResolver_PrefixIsOnlyForHTTPMethods(t *testing.T) {
 		// the site no claim covers is added with the prefix; the non-HTTP claim keeps its own spelling
 		want := []string{c.want}
 		switch c.method {
-		case "GRPC", "QUERY", "MUTATION", "SUBSCRIPTION", "WS":
+		case "GRPC", "WS":
 			want = append(want, "contract:endpoint:demo:get:/api/orders")
+		case "QUERY", "MUTATION", "SUBSCRIPTION":
+			want = []string{"contract:endpoint:demo:get:/api/orders"}
 		}
 		wantOnly(t, "method "+c.method, sortedStrings(keys), sortedStrings(want)...)
 	}

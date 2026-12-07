@@ -39,6 +39,10 @@ type RouteNode struct {
 	// Sub: the scope is a sub-router (made by a constructor that only builds a part of an
 	// application): it serves its routes only where something mounts it.
 	Sub bool
+	// Inert: a function that serves its routes only when the code registers it (a bean-like
+	// registration annotation inside a type that carries none of the holder annotations): nothing
+	// registers it, so it serves nothing.
+	Inert bool
 }
 
 // RouteSite is a place that registers a route.
@@ -131,6 +135,8 @@ type RootChain struct {
 	Reached bool
 	// Mounted: the scope was reached through a mount (not a root, not only its own prefix).
 	Mounted bool
+	// Dead: the chain starts at an inert scope.
+	Dead bool
 }
 
 const maxRouteDepth = 12
@@ -166,7 +172,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			}
 		}
 		for _, b := range bases {
-			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: true}
+			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: true, Dead: b.Dead}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
 			if !mt.Replace && ownOK {
 				ch.Own = ownSegs
@@ -176,7 +182,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 		}
 	}
 	if len(out) == 0 {
-		ch := RootChain{}
+		ch := RootChain{Dead: n.Inert}
 		if ownOK {
 			ch.Own, ch.Sites, ch.Reached = ownSegs, ownSites, len(ownSegs) > 0
 		} else if n.Own != nil {

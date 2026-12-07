@@ -49,19 +49,28 @@ type bindIndex struct {
 }
 
 type bindCollector struct {
-	t      *graph.ConfigHosts
-	root   string
-	docs   []*bindDoc
-	idx    bindIndex
-	dotenv map[string]map[string]string
-	seen   map[string]bool
+	t       *graph.ConfigHosts
+	root    string
+	docs    []*bindDoc
+	idx     bindIndex
+	dotenv  map[string]map[string]string
+	seen    map[string]bool
+	tracked map[string]bool // the files in scope: nothing else is read for a value
 }
+
+// dotenvNames are the interpolation files of a directory, strongest first. A
+// per-machine .env counts only when it is in scope (tracked); a tracked
+// defaults or example file stands in for an untracked one.
+var dotenvNames = []string{".env", ".env.defaults", ".env.example", ".env.dist"}
 
 // collectBindings reads the deploy documents among files (repo-relative, tracked, sorted).
 func collectBindings(t *graph.ConfigHosts, root string, files []string) {
-	c := &bindCollector{t: t, root: root, dotenv: map[string]map[string]string{}, seen: map[string]bool{},
+	c := &bindCollector{t: t, root: root, dotenv: map[string]map[string]string{}, seen: map[string]bool{}, tracked: map[string]bool{},
 		idx: bindIndex{imageOfKey: map[string]string{}, imageOfDir: map[string]string{}, workload: map[string]string{}, configMap: map[string]string{}, chart: map[string]string{}}}
 	var tf []string
+	for _, p := range files {
+		c.tracked[p] = true
+	}
 	for _, p := range files {
 		if skipDeployPath(p) {
 			continue
@@ -326,10 +335,10 @@ func (c *bindCollector) unitOf(d *bindDoc, m *yaml.Node, key string) unitRef {
 		}
 	}
 	if u := c.idx.imageOfKey[d.dir+"\x00"+key]; u != "" && key != "" {
-		return unitRef{u, keyNode(m, key)}
+		return unitRef{u, nil}
 	}
 	if u := c.imageOnly(m, d.dir, true); u != "" {
-		return unitRef{u, keyNode(m, key)}
+		return unitRef{u, nil}
 	}
 	if d.kind != "" && d.name != "" {
 		if u := c.idx.workload[d.name]; u != "" {
@@ -343,9 +352,9 @@ func (c *bindCollector) unitOf(d *bindDoc, m *yaml.Node, key string) unitRef {
 	}
 	if key != "" {
 		if u := c.idx.imageOfDir[key]; u != "" {
-			return unitRef{u, keyNode(m, key)}
+			return unitRef{u, nil}
 		}
-		return unitRef{strings.ToLower(key), keyNode(m, key)}
+		return unitRef{strings.ToLower(key), nil}
 	}
 	if d.name != "" {
 		return unitRef{strings.ToLower(d.name), c.docNameNode(d)}
@@ -355,9 +364,6 @@ func (c *bindCollector) unitOf(d *bindDoc, m *yaml.Node, key string) unitRef {
 	}
 	return unitRef{}
 }
-
-// keyNode: the key of a mapping is not kept as a node; the unit's line is searched in the text.
-func keyNode(m *yaml.Node, key string) *yaml.Node { return nil }
 
 func (c *bindCollector) docNameNode(d *bindDoc) *yaml.Node {
 	n, _ := dottedNode(d.root, lexicon.Default().DeployUnitKeys.DocName)
@@ -658,7 +664,23 @@ func (c *bindCollector) varsOf(dir string) map[string]string {
 		return m
 	}
 	m := map[string]string{}
-	if body, ok := readSmall(c.root, path.Join(dir, ".env")); ok {
+	var body []byte
+	for _, n := range dotenvNames {
+		p := path.Join(dir, n)
+		if !c.tracked[p] {
+			continue
+		}
+		if b, ok := readSmall(c.root, p); ok {
+			body = b
+			break
+		}
+	}
+	if p := path.Join(dir, ".env"); !c.tracked[p] {
+		if _, ok := readSmall(c.root, p); ok {
+			c.t.NoteSkip(p, graph.CodeBindUntrackedEnv, "an untracked .env differs per machine: its values are not read")
+		}
+	}
+	if body != nil {
 		for _, l := range strings.Split(string(body), "\n") {
 			t := strings.TrimSpace(strings.TrimSuffix(l, "\r"))
 			if t == "" || strings.HasPrefix(t, "#") {

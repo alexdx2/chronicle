@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bytes"
 	"path"
 	"regexp"
 	"strings"
@@ -125,9 +126,58 @@ func joinRoute(prefix, p string) string {
 	return strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(p, "/")
 }
 
+// collectDeclaredModels reads the files whose language states a stored model by a statement of its own
+// (lexicon declarations.models): one declared model per match, with the line it stands on.
+func collectDeclaredModels(t *graph.ConfigHosts, ss *sourceStore, files []string) (read []string) {
+	lx := lexicon.Default()
+	for _, p := range files {
+		if lx.IsTestPath(p) || lx.InSkippedDir(p) || graph.IsNonCallSiteFile(p) {
+			continue
+		}
+		if len(lx.Declarations.Models) == 0 {
+			return nil
+		}
+		raw, ok := ss.read(p)
+		if !ok {
+			continue
+		}
+		seen := map[string]bool{}
+		decls := lx.ModelDecls(p, raw)
+		if len(decls) > 0 {
+			read = append(read, p) // the config pass read it: the file is covered
+		}
+		for _, m := range decls {
+			if seen[m.Name] {
+				continue
+			}
+			seen[m.Name] = true
+			t.DeclaredModels = append(t.DeclaredModels, graph.DeclaredModel{File: p, Line: m.Line, Name: m.Name, Text: lineAt(raw, m.Line)})
+		}
+	}
+	return read
+}
+
+// lineAt is the trimmed text of a 1-based line, cut at 200 bytes.
+func lineAt(src []byte, line int) string {
+	for i := 1; i < line; i++ {
+		j := bytes.IndexByte(src, '\n')
+		if j < 0 {
+			return ""
+		}
+		src = src[j+1:]
+	}
+	if j := bytes.IndexByte(src, '\n'); j >= 0 {
+		src = src[:j]
+	}
+	if len(src) > 200 {
+		src = src[:200]
+	}
+	return strings.TrimSpace(string(src))
+}
+
 // collectDeclaredClients reads the sources among files for declarative clients
 // and for the registrations that give them a base.
-func collectDeclaredClients(t *graph.ConfigHosts, root string, files []string) {
+func collectDeclaredClients(t *graph.ConfigHosts, ss *sourceStore, files []string) {
 	lx := lexicon.Default()
 	cd := lx.Calls.ClientDecl
 	type decl struct {
@@ -141,15 +191,11 @@ func collectDeclaredClients(t *graph.ConfigHosts, root string, files []string) {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(p))
-		if ext != ".java" && ext != ".kt" && ext != ".cs" && ext != ".scala" && ext != ".groovy" {
+		if len(cd.Exts) > 0 && !containsWord(cd.Exts, ext) {
 			continue
 		}
-		raw, ok := readSmall(root, p)
+		f, raw, ok := ss.lex(p)
 		if !ok || len(raw) > maxDeclClientBytes {
-			continue
-		}
-		f := lexis.Scan(p, raw, lx)
-		if !f.Known() {
 			continue
 		}
 		lexed = append(lexed, decl{p, f})
@@ -290,7 +336,7 @@ func declInterfaces(t *graph.ConfigHosts, file string, f *lexis.File, cd lexicon
 						p = q
 					}
 				}
-				if row.Pattern == "HTTP" {
+				if row.NamedPathOnly {
 					p, _ = annotNamed(f, a.Args, row.PathArgs)
 				}
 				t.AddDeclaredCall(graph.DeclaredCall{
@@ -323,11 +369,10 @@ func discoveryBase(name string) string {
 
 // annotText is the annotation as written on its line.
 func annotText(f *lexis.File, a lexis.Annot) string {
-	ls := strings.Split(string(f.Src), "\n")
-	if a.Line < 1 || a.Line > len(ls) {
+	l := f.LineText(a.Line)
+	if l == "" {
 		return ""
 	}
-	l := strings.TrimSpace(ls[a.Line-1])
 	if i := strings.Index(l, "@"+a.Name); i >= 0 {
 		return l[i:]
 	}

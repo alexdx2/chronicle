@@ -19,6 +19,7 @@ import (
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/extract/structural"
 	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
@@ -869,6 +870,8 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.domainConfig = g.configHosts[domainKey]
 	g.currentDomain = domainKey
 	g.srcCache = map[string]string{}
+	g.skippedNoted = false
+	g.cappedNoted = nil
 	g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
 	g.resolveRole = opts.ExtractionRole
 	defer func() {
@@ -876,7 +879,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.domainConfig = nil
 		g.srcCache = nil
 		g.liveCache = nil
-		g.codeCache = nil
+		g.codeCache, g.codeCacheOrder, g.codeCacheBytes = nil, nil, 0
 		g.valRes = nil
 		g.currentDomain = ""
 		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
@@ -4861,7 +4864,13 @@ func (g *Graph) detectContainsCycles(domainKey string, revisionID int64) {
 		inStack[node] = false
 	}
 
+	// the walk starts from the lowest node id first: which edge of a cycle is cut must not depend on map order
+	starts := make([]int64, 0, len(children))
 	for nodeID := range children {
+		starts = append(starts, nodeID)
+	}
+	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
+	for _, nodeID := range starts {
 		if !visited[nodeID] {
 			dfs(nodeID)
 		}
@@ -6717,7 +6726,7 @@ func normalizeControllerBase(base string) string {
 	if base == "" {
 		return ""
 	}
-	for _, suffix := range []string{"Controller", "Gateway"} {
+	for _, suffix := range lexicon.Default().Routes.ClassBaseSuffixes {
 		if strings.HasSuffix(base, suffix) {
 			return strings.ToLower(strings.TrimSuffix(base, suffix))
 		}
@@ -7223,9 +7232,14 @@ func (g *Graph) readSourceForConfig(filePath string) (string, bool) {
 		return "", false
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxConfigSourceRead))
+	b, err := io.ReadAll(io.LimitReader(f, maxConfigSourceRead+1))
 	if err != nil {
 		return "", false
+	}
+	if len(b) > maxConfigSourceRead {
+		b = b[:maxConfigSourceRead]
+		g.note(Disposition{File: filePath, Kind: "source", Origin: OriginConfig, Stage: StageResolve, Outcome: OutcomeKept, Code: CodeSourceTruncated,
+			Detail: fmt.Sprintf("read only the first %d bytes", maxConfigSourceRead)})
 	}
 	if g.srcCache == nil {
 		g.srcCache = map[string]string{}
@@ -7462,6 +7476,7 @@ func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fil
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	files = g.injectDeclaredCalls(files, idx, seen, domainKey)
+	files = g.injectDeclaredModels(files, idx, seen, domainKey)
 	files = g.matchCallSites(files, idx, seen, domainKey)
 	files = g.applyRouteModel(files, idx, seen, domainKey)
 	if len(g.domainConfig.Uses) == 0 {
@@ -7581,11 +7596,32 @@ var (
 	awsARNRe      = regexp.MustCompile(`^arn:aws[a-z\-]*:(?:sqs|sns):[a-z0-9\-]*:[0-9]*:([A-Za-z0-9_\-.]+)$`)
 )
 
+// namingPathRe: `scheme:/a/b/Name` or `scheme:a/b/Name` of a scheme that is no web address.
+var namingPathRe = regexp.MustCompile(`^(?:[a-z][a-z0-9+.-]*):/*(?:[\w.-]+/)+([\w.-]+)$`)
+
+var (
+	angleHoleRe  = regexp.MustCompile(`<([A-Za-z_][\w.]*)>`)
+	formatHoleRe = regexp.MustCompile(`%[sdvq]`)
+)
+
+// canonPlaceholders spells the holes of a channel name that depends on a runtime value one way,
+// `{name}`: `<region>` (how a reader writes a pattern) and `%s` (a format verb) are `{region}` and `{}`.
+func canonPlaceholders(t string) string {
+	if strings.ContainsAny(t, "<%") {
+		t = angleHoleRe.ReplaceAllString(t, "{$1}")
+		t = formatHoleRe.ReplaceAllString(t, "{}")
+	}
+	return t
+}
+
 // canonChannelName is the name a queue or topic goes by when the model wrote
 // its address: an SQS queue URL or an SQS/SNS ARN stands for the last segment,
 // which is the name every other repo uses. Any other target is unchanged.
 func canonChannelName(to string) string {
-	t := strings.TrimSpace(to)
+	t := canonPlaceholders(strings.TrimSpace(to))
+	if t != strings.TrimSpace(to) {
+		to = t
+	}
 	if m := pubsubPathRe.FindStringSubmatch(t); m != nil {
 		return m[1] // projects/corp/topics/fraud-signals
 	}
@@ -7595,6 +7631,9 @@ func canonChannelName(to string) string {
 	if strings.Contains(t, "/") {
 		if m := awsQueueURLRe.FindStringSubmatch(t); m != nil {
 			return m[1]
+		}
+		if m := namingPathRe.FindStringSubmatch(t); m != nil && !strings.Contains(t, "://") {
+			return m[1] // a naming-service path (scheme:/ns/queue/Name) stands for its last segment
 		}
 	}
 	return to
@@ -7800,6 +7839,7 @@ func (g *Graph) injectChannelBindings(files []fileFacts, idx map[string]int, see
 // configuration into facts of the files that hold them. The rule is the
 // recognition; nothing else names the channel to the model.
 func (g *Graph) injectRuleChannels(files []fileFacts, idx map[string]int, seen map[string]bool) []fileFacts {
+	g.noteSkippedSources()
 	if g.domainConfig == nil {
 		return files
 	}

@@ -115,7 +115,7 @@ type Seg struct {
 // Address is a value read as an address.
 type Address struct {
 	Scheme, Host string
-	HostPattern  string // computed host: "{tenant.region}.sensors.larkspur.internal"
+	HostPattern  string // computed host: "{tenant.region}.sensors.acme.internal"
 	ConfigKey    string
 	EnvVar       string
 	Path         []Seg
@@ -814,14 +814,13 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 			}
 		}
 	}
-	if row, ok := lx.DottedSuffix("env_calls", callee); ok && len(args) > 0 {
+	if _, ok := lx.DottedSuffix("env_calls", callee); ok && len(args) > 0 {
 		key, _ := arg(0)
 		if len(key.Parts) == 1 && key.Parts[0].Kind == PartLit {
 			def := ""
 			if d, ok := arg(1); ok && len(d.Parts) == 1 && d.Parts[0].Kind == PartLit {
 				def = d.Parts[0].Text
 			}
-			_ = row
 			return Value{Parts: []Part{{Kind: PartEnv, Text: key.Parts[0].Text, Default: def}}}
 		}
 	}
@@ -917,12 +916,11 @@ var fmtVerbRe = regexp.MustCompile(`%[-+# 0]*\d*(?:\.\d+)?[sdvqfx]|\{\d*\}|\{\d+
 // format fills the placeholders of a template value with the arguments.
 func (p *px) format(tmpl Value, args [][2]int) Value {
 	var vals []Value
-	for i, a := range args {
+	for _, a := range args {
 		v := p.argValue(a)
 		if !v.Known() {
 			v = paramValue(paramName(p.src[p.f.Toks[a[0]].Off:p.f.Toks[a[1]-1].End]))
 		}
-		_ = i
 		vals = append(vals, v)
 	}
 	var out Value
@@ -1017,18 +1015,17 @@ func (r *Resolver) readsEnvOfParam(c vctx, name string, idx int) bool {
 				continue
 			}
 			param := strings.TrimLeft(s.Params[idx], "$")
-			lines := strings.Split(string(f.Src), "\n")
-			if s.Line < 1 || s.EndLine > len(lines) {
+			// the body as code: a commented-out read does not make a reader
+			body := string(f.LineSpan(s.Line, s.EndLine))
+			if body == "" {
 				continue
 			}
-			body := strings.Join(lines[s.Line-1:s.EndLine], "\n")
 			for _, root := range lx.Values.EnvRoots {
-				if strings.Contains(body, root+"["+param+"]") || strings.Contains(body, root+"."+param) && false {
+				if strings.Contains(body, root+"["+param+"]") {
 					return true
 				}
 			}
 			for _, cl := range lx.Values.EnvCalls {
-				cl = strings.ReplaceAll(cl, "::", "::")
 				if strings.Contains(body, cl+"("+param) || strings.Contains(body, cl+"(&"+param) {
 					return true
 				}

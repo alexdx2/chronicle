@@ -10,6 +10,7 @@ import (
 // structure is the token-level pass: brackets, scopes, calls, annotations,
 // assignments and imports. One pass per concern, all over the same tokens.
 type structure struct {
+	argBytes int // bytes of argument text copied so far (argText)
 	f        *File
 	lx       *lexicon.Lexicon
 	t        []Tok
@@ -182,9 +183,7 @@ func (s *structure) scopesBrace() {
 			id := s.addScope(sc)
 			stack = append(stack, frame{id, cl})
 			s.tokScope[i] = id
-			saved := paren
 			paren = 0
-			_ = saved
 		case "}":
 			if len(stack) > 1 && stack[len(stack)-1].closeTok == i {
 				s.tokScope[i] = stack[len(stack)-1].id
@@ -226,8 +225,7 @@ func (s *structure) bodyless(i, parent int) {
 	if k < len(s.t) && s.is(k, "{") {
 		return
 	}
-	id := s.addScope(Scope{Parent: parent, Kind: ScopeFunc, Name: s.t[i].Text, Params: s.paramNames(i + 1), Line: s.t[i].Line, EndLine: s.t[cl].Line, BodyLess: true, nameTok: i})
-	_ = id
+	s.addScope(Scope{Parent: parent, Kind: ScopeFunc, Name: s.t[i].Text, Params: s.paramNames(i + 1), Line: s.t[i].Line, EndLine: s.t[cl].Line, BodyLess: true, nameTok: i})
 }
 
 // classifyBrace says what the `{` at i opens.
@@ -250,7 +248,6 @@ func (s *structure) classifyBrace(i int) Scope {
 		}
 		h = j
 	}
-	hdr := func(k int) bool { return k >= h && k < i }
 	// 1. a type declaration
 	for k := h; k < i; k++ {
 		tk := s.t[k]
@@ -350,6 +347,14 @@ func (s *structure) classifyBrace(i int) Scope {
 		}
 		return sc
 	}
+	// 3b. a call that is only a trailing block (`name {`, `"text".name {`): the scope is the call's lambda
+	if syn, ok := s.lx.Syntax(s.fam); ok && syn.BlockCalls && i >= 1 && s.t[i-1].Kind == Ident {
+		nm := s.t[i-1].Text
+		if !s.lx.IsControlKeyword(nm) && !s.lx.IsTypeKeyword(nm) && !s.lx.IsFuncKeyword(nm) && !s.lx.IsBlockNonCall(nm) &&
+			(i == 1 || s.is(i-2, ".") || s.t[i-2].Line != s.t[i-1].Line || s.is(i-2, "{") || s.is(i-2, "}") || s.is(i-2, ";")) {
+			return Scope{Kind: ScopeFunc, Name: nm, Line: s.t[i-1].Line, nameTok: i - 1}
+		}
+	}
 	// 4. method shorthand: `name(...) {` or `name(...): T {` / `-> T {` / `throws X {`
 	for k := h; k < i; k++ {
 		if !s.is(k, "(") || s.match[k] < 0 || s.match[k] >= i || k == h {
@@ -380,7 +385,6 @@ func (s *structure) classifyBrace(i int) Scope {
 			return Scope{Kind: ScopeObject, Line: s.t[i].Line, nameTok: -1}
 		}
 	}
-	_ = hdr
 	return Scope{Kind: ScopeBlock, Line: s.t[i].Line, nameTok: -1}
 }
 
@@ -618,7 +622,59 @@ func (s *structure) calls() {
 	if syn, ok := s.lx.Syntax(s.fam); ok && syn.CommandCalls {
 		s.commandCalls()
 	}
+	if syn, ok := s.lx.Syntax(s.fam); ok && syn.BlockCalls {
+		s.blockCalls()
+	}
 	sort.SliceStable(s.f.Calls, func(a, b int) bool { return s.f.Calls[a].Off < s.f.Calls[b].Off })
+}
+
+// blockCalls reads the calls that are only a trailing block: `name { }`, `recv.name { }`,
+// `"text".name { }` (the literal receiver stands as the first argument, like `name("text") { }`).
+// The call starts a statement or follows a `.`; a declaration head (`class A {`, `object : B {`) does not.
+func (s *structure) blockCalls() {
+	for i := 1; i+1 < len(s.t); i++ {
+		tk := s.t[i]
+		if tk.Kind != Ident || !s.is(i+1, "{") || s.t[i+1].Line != tk.Line || s.match[i+1] < 0 {
+			continue
+		}
+		if s.lx.IsControlKeyword(tk.Text) || s.lx.IsTypeKeyword(tk.Text) || s.lx.IsFuncKeyword(tk.Text) || s.lx.IsBlockNonCall(tk.Text) {
+			continue
+		}
+		chain := []string{tk.Text}
+		j := i
+		recv, chained := -1, false
+		for j >= 2 && s.is(j-1, ".") {
+			if nm, ok := s.ident(j - 2); ok {
+				chain = append([]string{nm}, chain...)
+				j -= 2
+				continue
+			}
+			if s.t[j-2].Kind == Str {
+				recv = j - 2
+				j -= 2
+			} else if s.is(j-2, ")") || s.is(j-2, "]") {
+				chained = true
+			}
+			break
+		}
+		if recv < 0 && !chained && j >= 1 && !s.is(j-1, ".") {
+			p := s.t[j-1]
+			if p.Line == s.t[j].Line && !(p.Kind == Punct && (p.Text == "{" || p.Text == "}" || p.Text == ";")) {
+				continue // `class Foo {`, `object : Bar {`: the word is part of a declaration head
+			}
+		}
+		c := Call{Callee: []string{tk.Text}, Chained: chained, Line: tk.Line, EndLine: s.t[s.match[i+1]].Line, Off: tk.Off, End: s.t[i+1].End, Scope: s.tokScope[i]}
+		if len(chain) > 1 {
+			c.Callee = chain
+			c.Off, c.Line = s.t[j].Off, s.t[j].Line
+		}
+		if recv >= 0 {
+			rt := s.t[recv]
+			c.Off, c.Line = rt.Off, rt.Line
+			c.Args = []Arg{{Off: rt.Off, End: rt.End, Line: rt.Line, Text: string(s.f.Src[rt.Off:rt.End]), Str: rt.Str}}
+		}
+		s.f.Calls = append(s.f.Calls, c)
+	}
 }
 
 // commandCalls reads the calls of a family that may leave out the parentheses:
@@ -643,8 +699,7 @@ func (s *structure) commandCalls() {
 		}
 		nt := s.t[n]
 		startsArg := nt.Kind == Str || nt.Kind == Num || nt.Kind == Ident ||
-			(nt.Kind == Punct && (nt.Text == ":" && n+1 < len(s.t) && s.t[n+1].Kind == Ident && s.t[n+1].Off == nt.End || nt.Text == "[")) ||
-			(nt.Kind == Op && nt.Text == "::" && false)
+			(nt.Kind == Punct && (nt.Text == ":" && n+1 < len(s.t) && s.t[n+1].Kind == Ident && s.t[n+1].Off == nt.End || nt.Text == "["))
 		if !startsArg {
 			continue
 		}
@@ -707,13 +762,41 @@ func (s *structure) genericEnd(lt int) int {
 	return 0
 }
 
+// Limits that keep the text a file's calls copy proportional to the file: an
+// argument's text is cut at maxArgText, and once the arguments of one file have
+// copied argBudget bytes the rest keep only argStubText (their Off/End stay
+// exact, so a reader can still slice the source). Nested calls otherwise copy
+// their span once per level of nesting.
+const (
+	maxArgText  = 8192
+	argBudget   = 4 << 20
+	argStubText = 256
+	maxCallArgs = 256
+)
+
+func (s *structure) argText(off, end int) string {
+	n := end - off
+	limit := maxArgText
+	if s.argBytes > argBudget {
+		limit = argStubText
+	}
+	if n > limit {
+		n = limit
+	}
+	s.argBytes += n
+	return strings.TrimSpace(string(s.f.Src[off : off+n]))
+}
+
 // args reads the arguments of the group opened at open (closing at cl).
 func (s *structure) args(open, cl int) []Arg {
 	var out []Arg
-	for _, seg := range s.splitTop(open+1, cl) {
+	for i, seg := range s.splitTop(open+1, cl) {
+		if i >= maxCallArgs {
+			break
+		}
 		a, b := seg[0], seg[1]
 		arg := Arg{Off: s.t[a].Off, End: s.t[b-1].End, Line: s.t[a].Line, Str: -1}
-		arg.Text = strings.TrimSpace(string(s.f.Src[arg.Off:arg.End]))
+		arg.Text = s.argText(arg.Off, arg.End)
 		v := a
 		if nm, ok := s.ident(a); ok && b-a > 1 && (s.is(a+1, "=") || (s.is(a+1, ":") && !s.is(a+1, "::"))) {
 			arg.Name = nm
@@ -1172,9 +1255,7 @@ func (s *structure) importStmt(i int) {
 			}
 			return
 		}
-		if s.is(k-1, "*") || s.fam != "clike" || true {
-			s.f.Imports = append(s.f.Imports, Import{Path: p, Line: tk.Line, Off: tk.Off})
-		}
+		s.f.Imports = append(s.f.Imports, Import{Path: p, Line: tk.Line, Off: tk.Off})
 	}
 }
 

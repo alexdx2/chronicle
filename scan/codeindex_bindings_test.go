@@ -111,3 +111,38 @@ func TestBindingTarget(t *testing.T) {
 		t.Errorf("a public host names itself, got %q", n)
 	}
 }
+
+// A per-machine .env that is not in scope (untracked, ignored) never fills a ${VAR}: the same
+// repository must give the same bindings on a developer machine and in CI. A tracked defaults file
+// stands in, and the ignored .env is a ledger row.
+func TestBindings_UntrackedDotenvIsNotRead(t *testing.T) {
+	dir := t.TempDir()
+	compose := "services:\n  rates:\n    image: ghcr.io/acme/acme-rates:1\n  sync:\n    image: ghcr.io/acme/acme-sync:1\n    environment:\n      RATES_URL: http://rates:${RATES_PORT:-80}\n"
+	for p, body := range map[string]string{
+		"docker-compose.yml": compose,
+		".env":               "RATES_PORT=9999\n", // on disk, not in the file list
+		".env.example":       "RATES_PORT=8000\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tab, _ := ReadConfigHosts(dir, []string{".env.example", "docker-compose.yml"})
+	var got []string
+	for _, b := range tab.Bindings {
+		got = append(got, b.Unit+" "+b.Var+" -> "+b.Target)
+	}
+	wantBindings(t, got, "acme-sync RATES_URL -> acme-rates")
+	for _, b := range tab.Bindings {
+		if strings.Contains(b.Value, "9999") {
+			t.Errorf("a value of the untracked .env reached a binding: %+v", b)
+		}
+	}
+	seen := false
+	for _, s := range tab.Skipped {
+		seen = seen || s.File == ".env" && s.Code == "W7-BIND-UNTRACKED-ENV"
+	}
+	if !seen {
+		t.Errorf("no ledger row for the ignored .env: %+v", tab.Skipped)
+	}
+}

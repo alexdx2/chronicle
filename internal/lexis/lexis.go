@@ -17,6 +17,8 @@
 package lexis
 
 import (
+	"strings"
+
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
 
@@ -180,6 +182,7 @@ type File struct {
 	Mask    []bool // per byte: inside a comment
 
 	lineStart []int
+	masked    []byte
 }
 
 // Known says the lexicon knows the file's family.
@@ -197,6 +200,57 @@ func (f *File) LineOf(off int) int {
 		}
 	}
 	return lo
+}
+
+// MaxLineText bounds the text LineText returns for one line: a line longer than
+// this is a generated or bundled one, and no fact quotes more than a clip of it.
+const MaxLineText = 2000
+
+// LineText returns the trimmed text of a 1-based line, cut at MaxLineText. It
+// reads the line table the lexer built once, so it never copies the source.
+func (f *File) LineText(n int) string {
+	if f == nil || n < 1 || n > len(f.lineStart) {
+		return ""
+	}
+	a, b := f.lineStart[n-1], len(f.Src)
+	if n < len(f.lineStart) {
+		b = f.lineStart[n]
+	}
+	if b-a > MaxLineText {
+		b = a + MaxLineText
+	}
+	return strings.TrimSpace(string(f.Src[a:b]))
+}
+
+// LineEnd returns the byte offset just after line n (its newline included), clipped to the source.
+func (f *File) LineEnd(n int) int {
+	if f == nil || n < 1 {
+		return 0
+	}
+	if n >= len(f.lineStart) {
+		return len(f.Src)
+	}
+	return f.lineStart[n]
+}
+
+// LineSpan returns the source (comments masked out) of the lines from..to, both 1-based and inclusive.
+func (f *File) LineSpan(from, to int) []byte {
+	if f == nil || from < 1 || to < from || from > len(f.lineStart) {
+		return nil
+	}
+	a, b := f.lineStart[from-1], len(f.Src)
+	if to < len(f.lineStart) {
+		b = f.lineStart[to]
+	}
+	return f.MaskedBytes()[a:b]
+}
+
+// MaskedBytes is Masked, computed once per file; the caller must not change it.
+func (f *File) MaskedBytes() []byte {
+	if f.masked == nil {
+		f.masked = f.Masked()
+	}
+	return f.masked
 }
 
 // Masked returns the source with every comment byte replaced by a space

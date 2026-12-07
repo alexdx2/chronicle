@@ -37,6 +37,7 @@ type routeScanFile struct {
 type routeCtx struct {
 	t          *graph.ConfigHosts
 	root       string
+	ss         *sourceStore
 	files      []string
 	fileSet    map[string]bool
 	manifestOf func(string) string
@@ -51,8 +52,8 @@ type routeCtx struct {
 // collectRoutePrefixes runs the pass over files (repo-relative, tracked, sorted)
 // and returns the config files it read that carry nothing else (gateway
 // tables); the caller records them as covered.
-func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, manifestOf func(string) string) []string {
-	c := &routeCtx{t: t, root: root, files: files, fileSet: map[string]bool{}, manifestOf: manifestOf, modFiles: map[string][]string{}}
+func collectRoutePrefixes(t *graph.ConfigHosts, ss *sourceStore, files []string, manifestOf func(string) string) []string {
+	c := &routeCtx{t: t, root: ss.root, ss: ss, files: files, fileSet: map[string]bool{}, manifestOf: manifestOf, modFiles: map[string][]string{}}
 	for _, f := range files {
 		c.fileSet[f] = true
 		if !lexicon.Default().IsTestPath(f) {
@@ -60,14 +61,14 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 			c.modFiles[m] = append(c.modFiles[m], f)
 		}
 	}
-	c.t.Code = buildCodeIndex(root, files)
+	c.t.Code = buildCodeIndex(ss, files)
 	c.consts = constsFromIndex(c.t.Code)
 	var gateway []string
 	for _, p := range files {
 		if !isRouteScanned(p) {
 			continue
 		}
-		raw, ok := readSmall(root, p)
+		raw, ok := ss.read(p)
 		if !ok {
 			continue
 		}
@@ -76,7 +77,7 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 			gateway = append(gateway, p)
 		}
 	}
-	collectRouteModel(c.t, root, files, c.modFiles, c.moduleDir)
+	collectRouteModel(c.t, ss, files, c.modFiles, c.moduleDir)
 	c.t.StringConsts = append(c.t.StringConsts, c.consts...)
 	c.resolveNginxUpstreams()
 	for _, n := range c.t.RouteNotes {
@@ -92,10 +93,8 @@ func isRouteScanned(p string) bool {
 	if lexicon.Default().IsTestPath(p) || strings.HasSuffix(lower, ".d.ts") || strings.HasSuffix(lower, ".min.js") {
 		return false
 	}
-	for _, skip := range []string{"node_modules/", "vendor/", "/target/", "/build/", "/dist/", "/.next/", "/venv/", "/.venv/", "/site-packages/", "/bin/", "/obj/"} {
-		if strings.Contains("/"+lower, skip) {
-			return false
-		}
+	if lexicon.Default().InSkippedDir(p) {
+		return false
 	}
 	base := path.Base(lower)
 	if base == "go.mod" || base == "build.gradle" {
