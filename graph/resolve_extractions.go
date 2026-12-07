@@ -881,6 +881,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.srcCache = map[string]string{}
 	g.callClaims = map[string]map[int]bool{}
 	defer func() { g.domainConfig = nil; g.srcCache = nil; g.callClaims = nil; g.currentDomain = "" }()
+	g.precisionEndpoints(allFiles)
 	allFiles = g.injectConfigUses(allFiles, domainKey)
 
 	// Snapshot the packages this domain publishes itself (existing service
@@ -2492,6 +2493,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		rawTo := fact.To
 		var chanSrc *ConfigEntry
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
+		var dropChan bool
+		if fact.To, dropChan = g.precisionChannel(filePath, rawTo, fact.To, chanSrc != nil, fact.Origin); dropChan {
+			return counts, nil, nil
+		}
 		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
 		// is a config symbol that resolves to a real channel name above; what
 		// must never become a topic is a resolved name that is a class, a
@@ -2558,6 +2563,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		rawTo := fact.To
 		var chanSrc *ConfigEntry
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
+		var dropChan bool
+		if fact.To, dropChan = g.precisionChannel(filePath, rawTo, fact.To, chanSrc != nil, fact.Origin); dropChan {
+			return counts, nil, nil
+		}
 		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
 		// is a config symbol that resolves to a real channel name above; what
 		// must never become a topic is a resolved name that is a class, a
@@ -2673,6 +2682,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		counts.evidence++
 
 	case "model":
+		// A pydantic schema, the declarative base, a JPA @Embeddable or
+		// @MappedSuperclass, an abstract or proxy Django model, a DTO record
+		// persist nothing: no data model.
+		if why := g.precisionModel(filePath, fact.To); why != "" {
+			g.precisionNote(filePath, "model "+fact.To, why)
+			return counts, nil, nil
+		}
 		// Data model — node + USES_MODEL edge from source file
 		nodeKey := canonicalNodeKey("data:model:" + domainKey + ":" + fact.To)
 		modelID := g.ensureNodeID(domainKey, revisionID, nodeKey, fact.To, "")
@@ -6260,6 +6276,12 @@ func normalizeEndpointKey(domainKey, method, path string) (nodeKey string, displ
 	// ":id" (code) and "{id}" (OpenAPI) are one endpoint.
 	path = validate.CanonicalRoutePath(path)
 	displayName = method + " " + path
+	if method == "GRPC" {
+		// A gRPC method is named package.Service/Method, as the .proto declares
+		// it. The key keeps the rooted route shape (the one spelling that keeps
+		// the dots of the package), the name has no leading slash.
+		displayName = method + " " + strings.TrimLeft(path, "/")
+	}
 	nodeKey = canonicalNodeKey("contract:endpoint:" + domainKey + ":" + strings.ToLower(method+":"+path))
 	return
 }
@@ -7428,18 +7450,25 @@ func (g *Graph) channelNameAndSource(filePath, to string) (string, *ConfigEntry)
 			key = k
 		}
 		if e, ok := g.domainConfig.lookupChannel(filePath, key); ok {
-			return e.Channel, &e
+			return canonChannelName(e.Channel), &e
 		}
 		// ${KEY:default}: the configured name, else the default the code writes
 		if envKey, def, ok := ChannelEnvDefault(t); ok {
 			if e, found := g.domainConfig.lookupChannel(filePath, envKey); found {
-				return e.Channel, &e
+				return canonChannelName(e.Channel), &e
 			}
-			return def, nil
+			return canonChannelName(def), nil
 		}
 		// a constant defined in another file: Topics.ORDER_CREATED
 		if k, ok := g.domainConfig.ChannelConst(t); ok {
-			return k.Value, &ConfigEntry{Key: strings.TrimPrefix(k.Class+"."+k.Name, "."), File: k.File, Dir: dirOf(k.File), Channel: k.Value}
+			return canonChannelName(k.Value), &ConfigEntry{Key: strings.TrimPrefix(k.Class+"."+k.Name, "."), File: k.File, Dir: dirOf(k.File), Channel: k.Value}
+		}
+		// settings.damage_reported_topic: the default the settings class holds,
+		// or the env file beside it
+		if isSettingsAttr(t) {
+			if e, ok := g.domainConfig.ChannelEntry(filePath, t); ok {
+				return canonChannelName(e.Channel), &e
+			}
 		}
 	}
 	return canonChannelName(to), nil

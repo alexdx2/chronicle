@@ -104,6 +104,9 @@ type Graph struct {
 	// table while ResolveExtractions runs. See ConfigHosts.
 	configHosts  map[string]*ConfigHosts
 	domainConfig *ConfigHosts
+	// precision collects what the precision pass dropped or renamed (see
+	// PrecisionDrops); a pointer, because a resolve runs on a copy of the Graph.
+	precision *precisionSink
 	// srcCache holds the source files hostFromConfigSymbol read during one
 	// ResolveExtractions, by repo-relative path.
 	srcCache map[string]string
@@ -171,7 +174,7 @@ func defaultEvidenceConfidence(explicit float64) float64 {
 
 // New creates a new Graph.
 func New(s *store.Store, r *registry.Registry) *Graph {
-	return &Graph{store: s, reg: r, emitter: noopEmitter{}, resolveInFlight: &sync.Map{}}
+	return &Graph{store: s, reg: r, emitter: noopEmitter{}, resolveInFlight: &sync.Map{}, precision: &precisionSink{}}
 }
 
 // SetEventEmitter attaches a listener for scan events.

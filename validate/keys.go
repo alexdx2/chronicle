@@ -101,18 +101,33 @@ func routeQualifiedName(qn string) (prefix, path string, ok bool) {
 // ("{id}.json", "{id}{x}") does not match and stays as written.
 var routeBraceParam = regexp.MustCompile(`^\$?\{([A-Za-z_][A-Za-z0-9_.-]*)(?::(?:[^{}]|\{[^{}]*\})*)?\}$`)
 
-// CanonicalRoutePath rewrites brace-style path parameters to the colon style
-// ("/orders/{id}" and "/orders/${id}" become "/orders/:id") so one endpoint
-// keys to one node whichever source described it: a NestJS controller (":id")
-// or an OpenAPI document ("{id}"). Case is left alone; callers lowercase.
-// Bracket style ("[id]") is a different framework convention and stays as is.
+// routeAngleParam matches a whole path segment that is one angle-bracket
+// parameter: Flask/Werkzeug "<doc_id>", "<int:doc_id>", Django "<path:pk>",
+// "<slug:name>". The converter before the colon is dropped.
+var routeAngleParam = regexp.MustCompile(`^<(?:[A-Za-z_][A-Za-z0-9_]*:)?([A-Za-z_][A-Za-z0-9_]*)>$`)
+
+// routeColonRegexParam matches an Express/path-to-regexp parameter that carries
+// a pattern: ":id(\\d+)". The pattern is dropped.
+var routeColonRegexParam = regexp.MustCompile(`^:([A-Za-z_][A-Za-z0-9_]*)\(.*\)$`)
+
+// CanonicalRoutePath rewrites parameter syntaxes to the colon style: brace
+// ("/orders/{id}", "/orders/${id}", "/orders/{id:int}"), angle ("/docs/<doc_id>",
+// "/docs/<int:doc_id>") and pattern-carrying colon ("/orders/:id(\\d+)") all
+// become "/orders/:id", so one endpoint keys to one node whichever source
+// described it: a NestJS controller (":id"), an OpenAPI document ("{id}") or a
+// Flask view ("<id>"). Case is left alone; callers lowercase. Bracket style
+// ("[id]") is a different framework convention and stays as is.
 func CanonicalRoutePath(path string) string {
-	if !strings.Contains(path, "{") {
+	if !strings.ContainsAny(path, "{<(") {
 		return path
 	}
 	segs := strings.Split(path, "/")
 	for i, seg := range segs {
 		if m := routeBraceParam.FindStringSubmatch(seg); m != nil {
+			segs[i] = ":" + m[1]
+		} else if m := routeAngleParam.FindStringSubmatch(seg); m != nil {
+			segs[i] = ":" + m[1]
+		} else if m := routeColonRegexParam.FindStringSubmatch(seg); m != nil {
 			segs[i] = ":" + m[1]
 		}
 	}

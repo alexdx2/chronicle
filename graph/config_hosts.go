@@ -99,6 +99,13 @@ type ConfigHosts struct {
 	// DeclaredCalls are the route-annotated methods of declarative HTTP
 	// clients (OpenFeign, @HttpExchange, Retrofit, Refit): each is a call.
 	DeclaredCalls []DeclaredCall
+	// ClientSpecs, ProtoServices and ChannelRenames are what the precision
+	// pass (precision.go) decides on: API descriptions a client generator
+	// reads, gRPC services of the .proto files, and channel names that stand
+	// for another name.
+	ClientSpecs    []ClientSpec
+	ProtoServices  []ProtoService
+	ChannelRenames []ChannelRename
 }
 
 // GatewayRoute is one Spring Cloud Gateway route: `uri` is where traffic is
@@ -804,8 +811,17 @@ func (c *ConfigHosts) AddChannel(key, name, file string) {
 // name a configuration key holds. The expression, its last segment, and the
 // dotted-to-colon spelling are tried against the channel entries nearest to file.
 func (c *ConfigHosts) ChannelValue(file, expr string) (name, key string, ok bool) {
-	if c == nil {
+	e, ok := c.ChannelEntry(file, expr)
+	if !ok {
 		return "", "", false
+	}
+	return e.Channel, e.Key, true
+}
+
+// ChannelEntry is ChannelValue that returns the configuration entry it read.
+func (c *ConfigHosts) ChannelEntry(file, expr string) (ConfigEntry, bool) {
+	if c == nil {
+		return ConfigEntry{}, false
 	}
 	expr = strings.TrimSuffix(strings.TrimSpace(expr), "()")
 	tries := []string{expr}
@@ -814,13 +830,13 @@ func (c *ConfigHosts) ChannelValue(file, expr string) (name, key string, ok bool
 	}
 	for _, t := range tries {
 		if e, found := c.lookupChannel(file, t); found {
-			return e.Channel, e.Key, true
+			return e, true
 		}
 		if e, found := c.lookupChannel(file, strings.ToUpper(t)); found {
-			return e.Channel, e.Key, true
+			return e, true
 		}
 	}
-	return "", "", false
+	return ConfigEntry{}, false
 }
 
 // AddChannelValue records a configuration value a project's scan config marks

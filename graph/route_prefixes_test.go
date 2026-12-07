@@ -247,14 +247,18 @@ func TestResolver_PrefixIsOnlyForHTTPMethods(t *testing.T) {
 		{"GET", "contract:endpoint:demo:get:/api/orders"},
 		{"", "contract:endpoint:demo:get:/api/orders"},
 		{"ANY", "contract:endpoint:demo:any:/api/orders"},
-		{"GRPC", "contract:endpoint:demo:grpc:/orders"},
+		{"GRPC", "contract:endpoint:demo:grpc:/orders.orderservice/list"},
 		{"QUERY", "contract:endpoint:demo:query:/orders"},
 		{"MUTATION", "contract:endpoint:demo:mutation:/orders"},
 		{"SUBSCRIPTION", "contract:endpoint:demo:subscription:/orders"},
 		{"WS", "contract:endpoint:demo:ws:/orders"},
 	}
 	for _, c := range cases {
-		_, s, _ := resolveFiles(t, cfg, srcFacts{"svc/OrderController.ts", []Fact{{Kind: "endpoint", Method: c.method, Target: "/orders", FromType: "controller"}}})
+		target := "/orders"
+		if c.method == "GRPC" {
+			target = "/orders.OrderService/List" // a gRPC route is package.Service/Method (spec W4)
+		}
+		_, s, _ := resolveFiles(t, cfg, srcFacts{"svc/OrderController.ts", []Fact{{Kind: "endpoint", Method: c.method, Target: target, FromType: "controller"}}})
 		var keys []string
 		for _, e := range activeEdgesOf(t, s, "EXPOSES_ENDPOINT") {
 			keys = append(keys, e[strings.Index(e, "->")+3:])
