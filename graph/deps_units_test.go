@@ -44,7 +44,7 @@ func TestWriteDepsExtractions_WorkspaceUnitsAndInternalDependencies(t *testing.T
 		}
 	}{
 		{
-			name: "go.work: modules keep their module path",
+			name: "go.work: a require by module path reaches the unit named by its short name",
 			files: map[string]string{
 				"go.work":             "go 1.22\n\nuse (\n\t./pkg/geo\n\t./services/api\n\t./services/web\n)\n",
 				"pkg/geo/go.mod":      "module corp.example/m/pkg/geo\n",
@@ -99,6 +99,19 @@ func TestWriteDepsExtractions_WorkspaceUnitsAndInternalDependencies(t *testing.T
 				from, to string
 				line     int
 			}{{"src/Api/Api.csproj", "src/Domain/Domain.csproj", 3}},
+		},
+		{
+			name: "gradle: two projects with one last segment are two units",
+			files: map[string]string{
+				"settings.gradle.kts":           "include(\":services:api\", \":admin:api\")\n",
+				"services/api/build.gradle.kts": "plugins {\n    id(\"org.springframework.boot\")\n}\ndependencies {\n    implementation(project(\":admin:api\"))\n}\n",
+				"admin/api/build.gradle.kts":    "plugins {\n    `java-library`\n}\n",
+			},
+			units: map[string]string{"services/api/build.gradle.kts": "app", "admin/api/build.gradle.kts": "library"},
+			edges: []struct {
+				from, to string
+				line     int
+			}{{"services/api/build.gradle.kts", "admin/api/build.gradle.kts", 5}},
 		},
 		{
 			name: "uv workspace",

@@ -286,7 +286,8 @@ func hasWorkerName(name string) bool {
 }
 
 // finishKinds settles Kind of every unit that has none yet: an application
-// runs (a worker when its name says so), anything else is a library.
+// runs (a worker when its name says so), anything else is a library. A name
+// never makes a library run: only runnable evidence does.
 func (c *wsContext) finishKinds() {
 	for i := range c.out.Publishes {
 		p := &c.out.Publishes[i]
@@ -298,8 +299,6 @@ func (c *wsContext) finishKinds() {
 			p.Kind = "worker"
 		case p.App:
 			p.Kind = "app"
-		case hasWorkerName(p.Name):
-			p.Kind, p.App = "worker", true
 		default:
 			p.Kind = "library"
 		}

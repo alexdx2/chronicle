@@ -36,6 +36,7 @@ type nestCtrl struct {
 type jsMount struct {
 	from     string // file with the mount call
 	prefix   string // literal prefix of the mount
+	register bool   // a Fastify register call
 	expr     string // a prefix written as a constant name
 	explicit bool
 	recv     string // receiver variable
@@ -54,6 +55,7 @@ type nodeState struct {
 	versioning []nestVersioning
 	ctrls      []nestCtrl
 	mounts     []jsMount
+	wrapped    map[string]bool // file exports a fastify-plugin plugin (not encapsulated)
 	routers    map[string]int  // file -> router declarations
 	roots      map[string]bool // file creates an application
 	own        map[string]map[string]string
@@ -61,27 +63,33 @@ type nodeState struct {
 }
 
 var (
-	jsImportDefault = regexp.MustCompile(`import\s+(?:type\s+)?(\w+)\s*(?:,\s*\{[^}]*\})?\s+from\s*['"](\.[^'"]*)['"]`)
-	jsImportNamed   = regexp.MustCompile(`import\s*(?:type\s+)?\{([^}]+)\}\s*from\s*['"](\.[^'"]*)['"]`)
-	jsImportStar    = regexp.MustCompile(`import\s*\*\s*as\s+(\w+)\s+from\s*['"](\.[^'"]*)['"]`)
-	jsRequireIdent  = regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
-	jsRequireDestr  = regexp.MustCompile(`(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
-	jsUseCall       = regexp.MustCompile(`(\w+)\s*\.\s*use\s*\(`)
-	jsRegisterCall  = regexp.MustCompile(`(\w+)\s*\.\s*register\s*\(`)
-	jsRouteCall     = regexp.MustCompile(`(\w+)\s*\.\s*route\s*\(`)
-	jsRequireInline = regexp.MustCompile(`^require\(\s*['"](\.[^'"]*)['"]\s*\)`)
-	jsStringLit     = regexp.MustCompile("^(['\"`])([^'\"`$]*)['\"`]$")
-	jsPrefixOpt     = regexp.MustCompile(`prefix\s*:\s*([^,}]+)`)
-	jsRouterDecl    = regexp.MustCompile(`\b(?:express\s*\.\s*)?Router\s*\(|new\s+(?:Router|KoaRouter|Hono|Elysia)\b|\bFastifyPluginAsync\b|fastify-plugin`)
-	jsAppCreate     = regexp.MustCompile(`\bexpress\s*\(\s*\)|new\s+(?:Koa|Hono|Elysia)\b|\b[Ff]astify\s*\(|\.listen\s*\(|NestFactory`)
-	jsKoaOwnPrefix  = regexp.MustCompile(`(\w+)\s*=\s*new\s+(?:Router|KoaRouter)\s*\(\s*\{[^}]*prefix\s*:\s*['"]([^'"]*)['"]`)
-	jsHonoBase      = regexp.MustCompile(`(\w+)\s*=\s*new\s+Hono\b[^;]*?\.basePath\(\s*['"]([^'"]*)['"]\s*\)`)
-	nestGlobalRe    = regexp.MustCompile("setGlobalPrefix\\s*\\(\\s*(?:(['\"`])([^'\"`]*)['\"`]|([^,)]+))\\s*(?:,\\s*\\{([\\s\\S]*?)\\}\\s*)?\\)")
-	nestVersioningR = regexp.MustCompile(`enableVersioning\s*\(\s*\{([\s\S]*?)\}\s*\)`)
-	nestCtrlObjRe   = regexp.MustCompile(`@Controller\s*\(\s*\{([\s\S]*?)\}\s*\)`)
-	nestVersionRe   = regexp.MustCompile(`version\s*:\s*(\[[^\]]*\]|['"][^'"]*['"]|[\w.]+)`)
-	nestMethodVer   = regexp.MustCompile(`@Version\s*\(`)
-	nextBasePathRe  = regexp.MustCompile(`basePath\s*:\s*(?:(['"` + "`" + `])([^'"` + "`" + `$]*)['"` + "`" + `]|([^,}\n]+))`)
+	jsImportDefault      = regexp.MustCompile(`import\s+(?:type\s+)?(\w+)\s*(?:,\s*\{[^}]*\})?\s+from\s*['"](\.[^'"]*)['"]`)
+	jsImportNamed        = regexp.MustCompile(`import\s*(?:type\s+)?\{([^}]+)\}\s*from\s*['"](\.[^'"]*)['"]`)
+	jsImportStar         = regexp.MustCompile(`import\s*\*\s*as\s+(\w+)\s+from\s*['"](\.[^'"]*)['"]`)
+	jsRequireIdent       = regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
+	jsRequireDestr       = regexp.MustCompile(`(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
+	jsUseCall            = regexp.MustCompile(`(\w+)\s*\.\s*use\s*\(`)
+	jsRegisterCall       = regexp.MustCompile(`(\w+)\s*\.\s*register\s*\(`)
+	jsRouteCall          = regexp.MustCompile(`(\w+)\s*\.\s*route\s*\(`)
+	jsRequireInline      = regexp.MustCompile(`^require\(\s*['"](\.[^'"]*)['"]\s*\)`)
+	jsStringLit          = regexp.MustCompile("^(['\"`])([^'\"`$]*)['\"`]$")
+	jsPrefixOpt          = regexp.MustCompile(`prefix\s*:\s*([^,}]+)`)
+	jsRouterDecl         = regexp.MustCompile(`\b(?:express\s*\.\s*)?Router\s*\(|new\s+(?:Router|KoaRouter|Hono|Elysia)\b|\bFastifyPluginAsync\b|fastify-plugin`)
+	jsAppCreate          = regexp.MustCompile(`\bexpress\s*\(\s*\)|new\s+(?:Koa|Hono|Elysia)\b|\b[Ff]astify\s*\(|\.listen\s*\(|NestFactory`)
+	jsKoaOwnPrefix       = regexp.MustCompile(`(\w+)\s*=\s*new\s+(?:Router|KoaRouter)\s*\(\s*\{[^}]*prefix\s*:\s*['"]([^'"]*)['"]`)
+	nestVersionURIRe     = regexp.MustCompile(`VersioningType\s*\.\s*URI|type\s*:\s*['"]URI['"]`)
+	nestVersionPrefixRe  = regexp.MustCompile(`prefix\s*:\s*(false|['"]([^'"]*)['"])`)
+	nestDefaultVersionRe = regexp.MustCompile(`defaultVersion\s*:\s*['"]([^'"]*)['"]`)
+	fastifyPluginRe      = regexp.MustCompile(`(?:from|require\s*\()\s*['"]fastify-plugin['"]`)
+	jsRouterVarDecl      = regexp.MustCompile(`(\w+)\s*=\s*(?:express\s*\.\s*)?Router\s*\(`)
+	jsLocalUse           = regexp.MustCompile(`\w+\s*\.\s*use\s*\(\s*['"]([^'"]*)['"]\s*,\s*(\w+)\s*\)`)
+	jsHonoBase           = regexp.MustCompile(`(\w+)\s*=\s*new\s+Hono\b[^;]*?\.basePath\(\s*['"]([^'"]*)['"]\s*\)`)
+	nestGlobalRe         = regexp.MustCompile("setGlobalPrefix\\s*\\(\\s*(?:(['\"`])([^'\"`]*)['\"`]|([^,)]+))\\s*(?:,\\s*\\{([\\s\\S]*?)\\}\\s*)?\\)")
+	nestVersioningR      = regexp.MustCompile(`enableVersioning\s*\(\s*\{([\s\S]*?)\}\s*\)`)
+	nestCtrlObjRe        = regexp.MustCompile(`@Controller\s*\(\s*\{([\s\S]*?)\}\s*\)`)
+	nestVersionRe        = regexp.MustCompile(`version\s*:\s*(\[[^\]]*\]|['"][^'"]*['"]|[\w.]+)`)
+	nestMethodVer        = regexp.MustCompile(`@Version\s*\(`)
+	nextBasePathRe       = regexp.MustCompile(`basePath\s*:\s*(?:(['"` + "`" + `])([^'"` + "`" + `$]*)['"` + "`" + `]|([^,}\n]+))`)
 )
 
 var jsExts = []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
@@ -95,6 +103,12 @@ func (c *routeCtx) scanNodeSource(f routeScanFile) {
 	base := path.Base(f.path)
 	if strings.HasPrefix(base, "next.config.") {
 		c.scanNextConfig(f)
+	}
+	if strings.Contains(f.src, "fastify-plugin") && fastifyPluginRe.MatchString(f.src) {
+		if st.wrapped == nil {
+			st.wrapped = map[string]bool{}
+		}
+		st.wrapped[f.path] = true
 	}
 	if n := len(jsRouterDecl.FindAllStringIndex(f.src, -1)); n > 0 {
 		st.routers[f.path] = n
@@ -125,6 +139,13 @@ func (c *routeCtx) scanNodeSource(f routeScanFile) {
 	for _, m := range jsHonoBase.FindAllStringSubmatch(f.src, -1) {
 		own[m[1]] = m[2]
 	}
+	// Express: a router the file defines and mounts itself, api.use('/users', u)
+	// beside app.use('/api', api), carries '/api' down to what it mounts.
+	for _, m := range jsLocalUse.FindAllStringSubmatch(f.src, -1) {
+		if _, set := own[m[2]]; !set && declaresRouterVar(f.src, m[2]) {
+			own[m[2]] = m[1]
+		}
+	}
 	st.own[f.path] = own
 	if hasUse {
 		c.scanJSUse(f, imports)
@@ -135,6 +156,16 @@ func (c *routeCtx) scanNodeSource(f routeScanFile) {
 	if hasRoute {
 		c.scanJSRoute(f, imports)
 	}
+}
+
+// declaresRouterVar says whether src declares name as an Express router.
+func declaresRouterVar(src, name string) bool {
+	for _, m := range jsRouterVarDecl.FindAllStringSubmatch(src, -1) {
+		if m[1] == name {
+			return true
+		}
+	}
+	return false
 }
 
 // jsImports maps the local names of f to the tracked file they import.
@@ -241,11 +272,19 @@ func mountPrefixArg(arg string) (prefix, expr string, ok bool) {
 	return "", arg, false
 }
 
-func (c *routeCtx) addMount(f routeScanFile, off int, recv, prefix, expr string, explicit bool, target string) {
+func (c *routeCtx) addMount(f routeScanFile, off int, recv, prefix, expr string, explicit bool, target string) bool {
 	if target == "" || target == f.path {
-		return
+		return false
 	}
 	c.node.mounts = append(c.node.mounts, jsMount{from: f.path, prefix: prefix, expr: expr, explicit: explicit, recv: recv, target: target, site: siteAt(f, off)})
+	return true
+}
+
+// addRegister is addMount for fastify.register(plugin, { prefix }).
+func (c *routeCtx) addRegister(f routeScanFile, off int, recv, prefix, expr string, explicit bool, target string) {
+	if c.addMount(f, off, recv, prefix, expr, explicit, target) {
+		c.node.mounts[len(c.node.mounts)-1].register = true
+	}
 }
 
 // scanJSUse: app.use('/p', router), app.use('/p', mw, router), router.use(sub).
@@ -295,7 +334,7 @@ func (c *routeCtx) scanJSRegister(f routeScanFile, imports map[string]string) {
 				explicit = true
 			}
 		}
-		c.addMount(f, m[0], f.src[m[2]:m[3]], prefix, expr, explicit, target)
+		c.addRegister(f, m[0], f.src[m[2]:m[3]], prefix, expr, explicit, target)
 	}
 }
 
@@ -318,9 +357,14 @@ func (c *routeCtx) scanJSRoute(f routeScanFile, imports map[string]string) {
 // resolveMountChains) and the NestJS prefixes.
 func (c *routeCtx) resolveNode() {
 	c.resolveNestPrefixes()
-	edges := make([]mountEdge, len(c.node.mounts))
-	for i, m := range c.node.mounts {
-		edges[i] = mountEdge{from: m.from, recv: m.recv, target: m.target, prefix: m.prefix, expr: m.expr, explicit: m.explicit, site: m.site}
+	edges := make([]mountEdge, 0, len(c.node.mounts))
+	for _, m := range c.node.mounts {
+		if m.register && c.node.wrapped[m.target] {
+			// Fastify skips encapsulation for a fastify-plugin plugin: its prefix option has no effect
+			c.note("node-mount", m.target, "the plugin is wrapped with fastify-plugin, Fastify ignores the register prefix; no prefix applied")
+			continue
+		}
+		edges = append(edges, mountEdge{from: m.from, recv: m.recv, target: m.target, prefix: m.prefix, expr: m.expr, explicit: m.explicit, site: m.site})
 	}
 	c.resolveMountChains(mountRules{
 		framework: "node-mount", layer: graph.RouteLayerMount,
@@ -379,18 +423,18 @@ func nestExcludes(opts string) []string {
 func (c *routeCtx) scanNestVersioning(f routeScanFile) {
 	for _, m := range nestVersioningR.FindAllStringSubmatchIndex(f.src, -1) {
 		opts := f.src[m[2]:m[3]]
-		if !regexp.MustCompile(`VersioningType\s*\.\s*URI|type\s*:\s*['"]URI['"]`).MatchString(opts) {
+		if !nestVersionURIRe.MatchString(opts) {
 			continue
 		}
 		v := nestVersioning{dir: appRoot(f.path), prefix: "v", site: siteAt(f, m[0]), enabled: true}
-		if pm := regexp.MustCompile(`prefix\s*:\s*(false|['"]([^'"]*)['"])`).FindStringSubmatch(opts); pm != nil {
+		if pm := nestVersionPrefixRe.FindStringSubmatch(opts); pm != nil {
 			if pm[1] == "false" {
 				v.prefix = ""
 			} else {
 				v.prefix = pm[2]
 			}
 		}
-		if dm := regexp.MustCompile(`defaultVersion\s*:\s*['"]([^'"]*)['"]`).FindStringSubmatch(opts); dm != nil {
+		if dm := nestDefaultVersionRe.FindStringSubmatch(opts); dm != nil {
 			v.defVer = dm[1]
 		}
 		c.node.versioning = append(c.node.versioning, v)

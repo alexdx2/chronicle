@@ -84,7 +84,7 @@ var (
 )
 
 // gemfileApp returns the package a Gemfile-only application publishes: named
-// after its directory (a Gemfile has no name), cited at the line of the first
+// after its directory (a Gemfile has no name; a root one after the repository), cited at the line of the first
 // gem that makes it run. A Gemfile with a gemspec directive belongs to a
 // library; a Gemfile of only tooling gems publishes nothing.
 func gemfileApp(root, rel string, body []byte, depends []Dependency) (Package, bool) {
@@ -112,15 +112,24 @@ func gemfileApp(root, rel string, body []byte, depends []Dependency) (Package, b
 	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
 	name := base(dir)
 	if dir == "." {
-		name = filepath.Base(root)
+		// A root Gemfile names nothing, and the checkout folder differs per
+		// clone: the repository's name is filled in by the scan (Options.RepoName).
+		name = rootGemfileName
 	}
 	if name == "" || name == "." || name == "/" {
 		return Package{}, false // a Gemfile names nothing; without a directory name there is no service name
 	}
 	return Package{
-		Name: Normalize("gem", name), Ecosystem: "gem", File: rel, Line: hit.Line, Text: hit.Text,
+		Name: gemName(name), Ecosystem: "gem", File: rel, Line: hit.Line, Text: hit.Text,
 		App: true, Kind: kindIf(kind), Unit: false,
 	}, true
+}
+
+func gemName(name string) string {
+	if name == rootGemfileName {
+		return name
+	}
+	return Normalize("gem", name)
 }
 
 func kindIf(k string) string {

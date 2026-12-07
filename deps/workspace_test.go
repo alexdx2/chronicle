@@ -170,8 +170,8 @@ func TestWorkspaces(t *testing.T) {
 				"services/api/main_test.go": "package main\n",
 			},
 			units: []wantUnit{
-				{"pkg/geo/go.mod", "corp.example/m/pkg/geo", "library", 1},
-				{"services/api/go.mod", "corp.example/m/services/api", "app", 1},
+				{"pkg/geo/go.mod", "geo", "library", 1},
+				{"services/api/go.mod", "api", "app", 1},
 			},
 			internal: []wantDep{{"services/api/go.mod", 5, "corp.example/m/pkg/geo"}},
 		},
@@ -294,7 +294,7 @@ func TestWorkspaceMemberWithoutManifestWarnsWithCode(t *testing.T) {
 	if len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], "[DEPS_WORKSPACE_MEMBER]") || !strings.HasPrefix(r.Warnings[0], "go.work:") {
 		t.Fatalf("warnings %v", r.Warnings)
 	}
-	checkUnits(t, r, []wantUnit{{"ok/go.mod", "corp/ok", "library", 1}}, nil)
+	checkUnits(t, r, []wantUnit{{"ok/go.mod", "ok", "library", 1}}, nil)
 }
 
 func TestNoWorkspaceNoUnits(t *testing.T) {

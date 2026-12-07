@@ -115,7 +115,7 @@ func isRouteScanned(p string) bool {
 		}
 	}
 	base := path.Base(lower)
-	if base == "go.mod" {
+	if base == "go.mod" || base == "build.gradle" {
 		return true
 	}
 	switch path.Ext(lower) {
@@ -132,6 +132,9 @@ func (c *routeCtx) scanFile(f routeScanFile) {
 	if path.Base(f.path) == "go.mod" {
 		c.scanGoMod(f)
 		return
+	}
+	if b := path.Base(f.path); b == "build.gradle" || b == "build.gradle.kts" {
+		c.scanBuildStack(f)
 	}
 	switch ext {
 	case ".properties", ".yml", ".yaml":

@@ -64,6 +64,28 @@ var (
 
 type grp struct{ parent, prefix string }
 
+// goVar is a variable name in the top-level function (scope) that declares it.
+type goVar struct {
+	scope int
+	name  string
+}
+
+var (
+	goTopFunc      = regexp.MustCompile(`(?m)^func\b`)
+	inlineGroup    = regexp.MustCompile(`^(\w+)\s*\.\s*Group\s*\(\s*"([^"]*)"\s*\)$`)
+	goImportSingle = regexp.MustCompile(`(?m)^import\s+(?:\w+\s+)?"[^"]+"`)
+)
+
+// goScopes returns a function that maps a source offset to its top-level
+// function: 0 outside any function (package level), else the 1-based index of
+// the function declaration the offset lies in.
+func goScopes(src string) func(off int) int {
+	starts := goTopFunc.FindAllStringIndex(src, -1)
+	return func(off int) int {
+		return sort.Search(len(starts), func(i int) bool { return starts[i][0] > off })
+	}
+}
+
 type goRegion struct {
 	start, end int
 	prefix     string
@@ -90,26 +112,45 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 	}
 	imports := goImports(f.src)
 	regions := goRegions(f.src)
-	groups := map[string]string{}
-	routers := map[string]bool{}
-	for _, m := range goRouterVar.FindAllStringSubmatch(f.src, -1) {
-		routers[m[1]] = true
+	// Variable names are scoped to the top-level function that declares them:
+	// g := r.Group("/v1") in one function is not the g of another.
+	scopeOf := goScopes(f.src)
+	routers := map[goVar]bool{}
+	for _, m := range goRouterVar.FindAllStringSubmatchIndex(f.src, -1) {
+		routers[goVar{scopeOf(m[0]), f.src[m[2]:m[3]]}] = true
 	}
 	// in-file group variables, chained: v1 := api.Group("/v1")
-	gs := map[string]grp{}
-	for _, m := range goGroupVar.FindAllStringSubmatch(f.src, -1) {
-		gs[m[1]] = grp{m[2], m[3]}
+	gs := map[goVar]grp{}
+	for _, m := range goGroupVar.FindAllStringSubmatchIndex(f.src, -1) {
+		gs[goVar{scopeOf(m[0]), f.src[m[2]:m[3]]}] = grp{f.src[m[4]:m[5]], f.src[m[6]:m[7]]}
 	}
-	var chain func(v string, depth int) string
-	chain = func(v string, depth int) string {
-		g, ok := gs[v]
+	// find looks a variable up in the function, then among package-level ones.
+	find := func(scope int, v string) (goVar, bool) {
+		for _, sc := range []int{scope, 0} {
+			if _, ok := gs[goVar{sc, v}]; ok {
+				return goVar{sc, v}, true
+			}
+		}
+		return goVar{}, false
+	}
+	// chain is the prefix of a group: the parent's chain first, then its own.
+	var chain func(k goVar, depth int) string
+	chain = func(k goVar, depth int) string {
+		g, ok := gs[k]
 		if !ok || depth > 8 {
 			return ""
 		}
-		return g.prefix + "/" + chain(g.parent, depth+1)
+		up := ""
+		if pk, ok := find(k.scope, g.parent); ok {
+			up = chain(pk, depth+1)
+		}
+		return up + "/" + g.prefix
 	}
-	for v, g := range gs {
-		groups[v] = graph.NormalizePrefix(chain(g.parent, 1) + "/" + g.prefix)
+	groupAt := func(v string, off int) string {
+		if k, ok := find(scopeOf(off), v); ok {
+			return graph.NormalizePrefix(chain(k, 0))
+		}
+		return ""
 	}
 	at := func(recv string, off int) string {
 		for i := len(regions) - 1; i >= 0; i-- {
@@ -117,11 +158,15 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 				return r.prefix
 			}
 		}
-		return groups[recv]
+		return groupAt(recv, off)
 	}
-	assigned := map[string][2]string{} // var := pkg.Fn(...)
-	for _, m := range goAssignCall.FindAllStringSubmatch(f.src, -1) {
-		assigned[m[1]] = [2]string{m[2], m[3]}
+	assigned := map[goVar][2]string{} // var := pkg.Fn(...)
+	for _, m := range goAssignCall.FindAllStringSubmatchIndex(f.src, -1) {
+		pkg := ""
+		if m[4] >= 0 {
+			pkg = f.src[m[4]:m[5]]
+		}
+		assigned[goVar{scopeOf(m[0]), f.src[m[2]:m[3]]}] = [2]string{pkg, f.src[m[6]:m[7]]}
 	}
 	edge := func(off int, recv, prefix, pkg, fn string) {
 		if fn == "" {
@@ -137,13 +182,13 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 		st.edges = append(st.edges, goEdge{dir: dir, fn: fn, pkgRef: ref, edge: mountEdge{
 			from: f.path, recv: recv, prefix: graph.NormalizePrefix(prefix), site: siteAt(f, off)}})
 	}
-	callee := func(expr string) (pkg, fn string) {
+	callee := func(expr string, off int) (pkg, fn string) {
 		expr = strings.TrimSpace(expr)
 		if m := goCallee.FindStringSubmatch(expr); m != nil {
 			return m[1], m[2]
 		}
 		if id := goLeadIdent.FindStringSubmatch(expr); id != nil {
-			if a, ok := assigned[id[1]]; ok {
+			if a, ok := assigned[goVar{scopeOf(off), id[1]}]; ok {
 				return a[0], a[1]
 			}
 		}
@@ -151,7 +196,7 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 	}
 	for _, m := range goMountCall.FindAllStringSubmatchIndex(f.src, -1) {
 		recv, p := f.src[m[2]:m[3]], f.src[m[4]:m[5]]
-		pkg, fn := callee(f.src[m[1]:])
+		pkg, fn := callee(f.src[m[1]:], m[0])
 		edge(m[0], recv, at(recv, m[0])+"/"+p, pkg, fn)
 	}
 	for _, m := range goRouteFn.FindAllStringSubmatchIndex(f.src, -1) {
@@ -164,7 +209,7 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 	}
 	for _, m := range goStripCall.FindAllStringSubmatchIndex(f.src, -1) {
 		recv, handle, strip := f.src[m[2]:m[3]], f.src[m[4]:m[5]], f.src[m[6]:m[7]]
-		pkg, fn := callee(f.src[m[1]:])
+		pkg, fn := callee(f.src[m[1]:], m[0])
 		if strings.TrimSuffix(handle, "/") != strings.TrimSuffix(strip, "/") {
 			c.note("go", f.path, "Handle("+handle+") strips "+strip+"; the prefixes differ, no prefix applied")
 			continue
@@ -172,7 +217,6 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 		edge(m[0], recv, at(recv, m[0])+"/"+strip, pkg, fn)
 	}
 	// a router or group handed to a function: orders.Register(v1), Register(r.Group("/p"))
-	inlineGroup := regexp.MustCompile(`^(\w+)\s*\.\s*Group\s*\(\s*"([^"]*)"\s*\)$`)
 	for _, m := range goCallOpen.FindAllStringSubmatchIndex(f.src, -1) {
 		pkg := ""
 		if m[2] >= 0 {
@@ -187,7 +231,7 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 			arg = strings.TrimSpace(arg)
 			if gm := inlineGroup.FindStringSubmatch(arg); gm != nil {
 				edge(m[0], gm[1], at(gm[1], m[0])+"/"+gm[2], pkg, fn)
-			} else if _, isGroup := gs[arg]; isIdent(arg) && (isGroup || routers[arg] || isRegionParam(regions, arg, m[0])) {
+			} else if _, isGroup := find(scopeOf(m[0]), arg); isIdent(arg) && (isGroup || routers[goVar{scopeOf(m[0]), arg}] || isRegionParam(regions, arg, m[0])) {
 				edge(m[0], arg, at(arg, m[0]), pkg, fn)
 			}
 		}
@@ -262,7 +306,7 @@ func goImports(src string) map[string]string {
 	for _, b := range goImportBlock.FindAllStringSubmatch(src, -1) {
 		add(b[1])
 	}
-	for _, m := range regexp.MustCompile(`(?m)^import\s+(?:\w+\s+)?"[^"]+"`).FindAllString(src, -1) {
+	for _, m := range goImportSingle.FindAllString(src, -1) {
 		add(m)
 	}
 	return out

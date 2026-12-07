@@ -114,7 +114,7 @@ func (c *routeCtx) scanConsts(f routeScanFile) {
 				c.addConst(f, m[2]+mm[0], "", body[mm[2]:mm[3]], body[mm[4]:mm[5]])
 			}
 		}
-		for _, m := range regexp.MustCompile("(?m)^const\\s+(\\w+)\\s*(?:string\\s*)?=\\s*[\"`]([^\"`\\\\\\n]*)[\"`]").FindAllStringSubmatchIndex(f.src, -1) {
+		for _, m := range constGoSingle.FindAllStringSubmatchIndex(f.src, -1) {
 			c.addConst(f, m[0], "", f.src[m[2]:m[3]], f.src[m[4]:m[5]])
 		}
 	}
@@ -130,3 +130,6 @@ func (c *routeCtx) constsNamed(name string) []graph.StringConst {
 	}
 	return c.constIdx[name]
 }
+
+// constGoSingle is a one-line Go `const Name = "value"`.
+var constGoSingle = regexp.MustCompile("(?m)^const\\s+(\\w+)\\s*(?:string\\s*)?=\\s*[\"`]([^\"`\\\\\\n]*)[\"`]")
