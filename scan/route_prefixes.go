@@ -21,10 +21,10 @@ import (
 //
 // The pass is the repository's own parsers, not the independent reference in
 // truth/extract (scan/ and graph/ never import it: scan/independence_test.go).
-// The collectors are small and per framework:
+// The families in lexicon routes.engine_exts (JVM, Node) are read by the route
+// engine (codeindex_routes.go, codeindex_routes_unit.go; spec W7 B4); the
+// collectors that remain are small and per framework:
 //
-//	route_prefixes_spring.go  Spring MVC/WebFlux, JAX-RS, Quarkus, Micronaut
-//	route_prefixes_node.go    NestJS, Express/Koa/Fastify/Hono, Next.js
 //	route_prefixes_py.go      FastAPI, Flask, Django
 //	route_prefixes_go.go      chi, gin, echo, http.StripPrefix
 //	route_prefixes_net.go     ASP.NET, Laravel
@@ -49,21 +49,12 @@ type routeCtx struct {
 	manifestOf func(string) string
 	modFiles   map[string][]string // module dir -> files
 
-	props  []routeProp // Spring-style properties of application config files
-	spring springState
-	jaxrs  jaxrsState
-	node   nodeState
-	py     pyState
-	gos    goState
-	net    netState
-	ktor   ktorState
-	drf    drfState
-	iface  ifaceState
-	// ktorPending are the Kotlin files whose route blocks wait for the whole
-	// repository's Route functions to be known.
-	ktorPending []ktorFile
-	consts      []graph.StringConst
-	constIdx    map[string][]graph.StringConst
+	py       pyState
+	gos      goState
+	net      netState
+	drf      drfState
+	consts   []graph.StringConst
+	constIdx map[string][]graph.StringConst
 	// nginxUps are the upstream blocks of every nginx file: name -> first server
 	nginxUps map[string]string
 }
@@ -97,16 +88,11 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 			gateway = append(gateway, p)
 		}
 	}
-	c.resolveSpring()
-	c.resolveJaxrs()
-	c.resolveJaxrsResources()
-	c.resolveNode()
+	collectRouteModel(c.t, root, files, c.modFiles, c.moduleDir)
 	c.resolvePy()
 	c.resolveGo()
 	c.resolveNet()
-	c.resolveKtor()
 	c.resolveDRF()
-	c.resolveIface()
 	c.t.StringConsts = append(c.t.StringConsts, c.consts...)
 	c.resolveNginxUpstreams()
 	for _, n := range c.t.RouteNotes {
@@ -142,27 +128,14 @@ func isRouteScanned(p string) bool {
 // scanFile dispatches one file to the collectors that read it.
 func (c *routeCtx) scanFile(f routeScanFile) {
 	ext := strings.ToLower(path.Ext(f.path))
+	if lexicon.Default().EngineFile(f.path) {
+		return // the route engine reads these (codeindex_routes.go)
+	}
 	if path.Base(f.path) == "go.mod" {
 		c.scanGoMod(f)
 		return
 	}
-	if b := path.Base(f.path); b == "build.gradle" || b == "build.gradle.kts" {
-		c.scanBuildStack(f)
-	}
 	switch ext {
-	case ".properties", ".yml", ".yaml":
-		c.scanProps(f)
-	case ".xml":
-		c.scanXML(f)
-	case ".java", ".kt", ".kts", ".scala", ".groovy":
-		c.scanJVMSource(f)
-		if ext == ".kt" {
-			c.scanKtorSource(f)
-		}
-	case ".conf":
-		c.scanKtorConf(f)
-	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts":
-		c.scanNodeSource(f)
 	case ".py":
 		c.scanPySource(f)
 		c.scanDRFSource(f)

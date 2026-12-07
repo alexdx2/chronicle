@@ -9,9 +9,9 @@ import (
 
 // GraphHygieneStats counts resolver-side cleanups after merge.
 type GraphHygieneStats struct {
-	TopicEndpointsSuppressed int `json:"topic_endpoints_suppressed"`
+	TopicEndpointsSuppressed  int `json:"topic_endpoints_suppressed"`
 	ControllerContainsRemoved int `json:"controller_contains_removed"`
-	ServiceDuplicatesMerged  int `json:"service_duplicates_merged"`
+	ServiceDuplicatesMerged   int `json:"service_duplicates_merged"`
 }
 
 // applyGraphHygiene enforces graph model invariants after fact resolution.

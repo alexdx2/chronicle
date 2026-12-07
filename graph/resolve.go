@@ -162,9 +162,9 @@ func (g *Graph) resolveReplacedBy(targetKind, targetKey, reason, evidenceJSON, r
 
 	// Build replacement assertion
 	replacementAssertion, _ := json.Marshal(map[string]any{
-		"old_claim":  targetKey,
-		"new_claim":  replacementKey,
-		"reason":     reason,
+		"old_claim": targetKey,
+		"new_claim": replacementKey,
+		"reason":    reason,
 	})
 
 	input := validate.EvidenceInput{

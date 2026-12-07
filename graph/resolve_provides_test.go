@@ -23,9 +23,10 @@ import (
 // not on the other service's node or a phantom stem node.
 //
 // Layout:
-//   svc-a/src/common/prisma.service.ts  ← svc-a's prisma (imported as ./common/prisma.service)
-//   svc-b/src/common/prisma.service.ts  ← svc-b's prisma (same class name, different service)
-//   svc-a/src/svc-a.module.ts           ← imports and provides PrismaService from ./common/prisma.service
+//
+//	svc-a/src/common/prisma.service.ts  ← svc-a's prisma (imported as ./common/prisma.service)
+//	svc-b/src/common/prisma.service.ts  ← svc-b's prisma (same class name, different service)
+//	svc-a/src/svc-a.module.ts           ← imports and provides PrismaService from ./common/prisma.service
 func TestR8_ProvidesViaImportMap_TwoServicesSameProviderName(t *testing.T) {
 	g, s, revID := setupTestGraph(t)
 

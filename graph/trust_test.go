@@ -53,7 +53,7 @@ func TestCombineConfidence(t *testing.T) {
 func TestPositiveNegativeConfidence(t *testing.T) {
 	evidence := []store.EvidenceRow{
 		{EvidencePolarity: "positive", EvidenceStatus: "valid", Confidence: 0.95},
-		{EvidencePolarity: "positive", EvidenceStatus: "stale", Confidence: 0.80},    // stale positive doesn't count
+		{EvidencePolarity: "positive", EvidenceStatus: "stale", Confidence: 0.80}, // stale positive doesn't count
 		{EvidencePolarity: "negative", EvidenceStatus: "valid", Confidence: 0.92},
 		{EvidencePolarity: "positive", EvidenceStatus: "invalidated", Confidence: 0.9}, // invalidated doesn't count
 	}

@@ -46,7 +46,7 @@ var (
 		".otf": true, ".wasm": true,
 	}
 	staticScriptExts = map[string]bool{".js": true, ".mjs": true, ".cjs": true}
-	staticDirs = map[string]bool{
+	staticDirs       = map[string]bool{
 		"static": true, "assets": true, "public": true, "images": true, "img": true,
 		"icons": true, "fonts": true, "css": true, "js": true, "media": true,
 		"dist": true, "build": true, "_next": true, "_static": true,

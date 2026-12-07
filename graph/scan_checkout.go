@@ -47,17 +47,17 @@ type CheckoutItem struct {
 
 // CheckoutBatch is the slim checkout response (shared paths, per-file items).
 type CheckoutBatch struct {
-	RevisionID       int64          `json:"revision_id"`
-	DomainKey        string         `json:"domain_key"`
-	OutboxDir        string         `json:"outbox_dir"`
-	WorkDir          string         `json:"work_dir"`
-	Items            []CheckoutItem `json:"items,omitempty"`
-	ItemsPath        string         `json:"items_path,omitempty"`
-	ItemCount        int            `json:"item_count"`
-	RequestedLimit   int            `json:"requested_limit"`
-	EffectiveLimit   int            `json:"effective_limit"`
-	Truncated        bool           `json:"truncated"`
-	RemainingAfter   int            `json:"remaining_after_checkout,omitempty"`
+	RevisionID     int64          `json:"revision_id"`
+	DomainKey      string         `json:"domain_key"`
+	OutboxDir      string         `json:"outbox_dir"`
+	WorkDir        string         `json:"work_dir"`
+	Items          []CheckoutItem `json:"items,omitempty"`
+	ItemsPath      string         `json:"items_path,omitempty"`
+	ItemCount      int            `json:"item_count"`
+	RequestedLimit int            `json:"requested_limit"`
+	EffectiveLimit int            `json:"effective_limit"`
+	Truncated      bool           `json:"truncated"`
+	RemainingAfter int            `json:"remaining_after_checkout,omitempty"`
 }
 
 // ScanCheckoutBatches claims up to limit obligations and returns checkout batches for extractors.

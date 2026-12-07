@@ -137,7 +137,6 @@ func TestParentFact_SelfReference(t *testing.T) {
 	}
 }
 
-
 // TestParentFact_DedupWithProvides verifies that when both injects (from module)
 // and parent facts create CONTAINS edges to the same parent, they are deduplicated.
 func TestParentFact_DedupWithProvides(t *testing.T) {

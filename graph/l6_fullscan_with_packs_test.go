@@ -195,8 +195,8 @@ func TestL6_FullScanWithCustomPacks(t *testing.T) {
 		"EXPOSES_ENDPOINT",
 		"CALLS_SERVICE",
 		"USES_MODEL",
-		"PUBLISHES_TOPIC",  // Kafka + Bull queues + Socket.IO
-		"CONSUMES_TOPIC",   // Kafka + Bull queues
+		"PUBLISHES_TOPIC", // Kafka + Bull queues + Socket.IO
+		"CONSUMES_TOPIC",  // Kafka + Bull queues
 		"REFERENCES_MODEL",
 	}
 	for _, et := range mustHaveEdgeTypes {

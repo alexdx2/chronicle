@@ -70,9 +70,9 @@ func TestDiscoverFilesDomainAssignment(t *testing.T) {
 
 	// Create files in different directories
 	files := map[string]string{
-		"api/main.go":      "package main",
-		"web/index.html":   "<html></html>",
-		"other/readme.md":  "# readme",
+		"api/main.go":     "package main",
+		"web/index.html":  "<html></html>",
+		"other/readme.md": "# readme",
 	}
 	for f, content := range files {
 		dir := filepath.Join(tmpDir, filepath.Dir(f))
@@ -303,7 +303,7 @@ func TestDiscoverManifestInfraDomainAndType(t *testing.T) {
 	tmpDir := gitFixtureRepo(t)
 
 	m := &manifest.Manifest{
-		Domains: []manifest.DomainEntry{{Name: "Tom and Jerry", Scan: manifest.ScanConfig{Include: []string{"src/**"}}}},
+		Domains:        []manifest.DomainEntry{{Name: "Tom and Jerry", Scan: manifest.ScanConfig{Include: []string{"src/**"}}}},
 		Infrastructure: []manifest.InfraEntry{{Name: "kafka:9092", Type: "message_broker"}},
 	}
 

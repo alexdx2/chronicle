@@ -230,3 +230,103 @@ calls:
     # registration calls that create the client of an interface: create(X::class.java), create<X>()
     create_calls: [create, createClient]
     value_annots: [Value]
+
+# Routes (graph/routes.go, scan/codeindex_routes.go; spec W7 B4): what registers a route,
+# what mounts one scope under a prefix, where a unit-wide prefix is written. A row is a
+# spelling of a mechanism; the engine knows no framework.
+routes:
+  # File extensions the route engine reads. A family migrates by joining this list; the
+  # per-framework collectors of the others keep their own files until their deletion.
+  engine_exts: [.java, .kt, .kts, .scala, .groovy, .ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
+  # A word that is an HTTP verb, by verb. `ANY` words register every verb.
+  verb_words:
+    GET: [get, Get, GET]
+    POST: [post, Post, POST]
+    PUT: [put, Put, PUT]
+    PATCH: [patch, Patch, PATCH]
+    DELETE: [delete, Delete, DELETE, del]
+    HEAD: [head, Head, HEAD]
+    OPTIONS: [options, Options, OPTIONS]
+    ANY: [all, All, ALL, any, Any, ANY]
+  # An annotation or decorator is a verb annotation when its name, with one of these words
+  # taken off, is a verb word: GetMapping, HttpGet, Get, GET.
+  verb_affixes: [Mapping, Http]
+  # A method whose own name states the verb and carries no path: it serves its type's path.
+  verb_methods:
+    GET: [doGet]
+    POST: [doPost]
+    PUT: [doPut]
+    PATCH: [doPatch]
+    DELETE: [doDelete]
+    HEAD: [doHead]
+    OPTIONS: [doOptions]
+  # Annotations whose argument is a path: a prefix on a type, the path of the verbs on a method.
+  path_annots: [RequestMapping, Path, Controller, Route, RouteBase, WebServlet]
+  # Arguments of those annotations: the path, the verbs (a word or a list of words).
+  path_args: [value, path, name]
+  verb_args: [method, methods]
+  # A call that registers a route with the verb in an argument: route('POST', '/x', h).
+  verb_arg_calls: [route, Route, add, match]
+  # A call whose chained verb calls carry no path of their own: route('/x').get(h).post(h).
+  route_head_calls: [route, Route]
+  # A verb word as the callee name registers a route when its first argument is a path.
+  # A call that mounts: a path or a prefix option, and the routers / lambdas it holds.
+  mount_callers: [use, mount, Mount, nest, include, include_router, register, register_blueprint, route, Route, Group, MapGroup, group, scope, namespace, router]
+  # A call that wraps a path predicate: nest(path("/api"), ...).
+  path_wrappers: [path, pathPrefix, Path]
+  # Keys of an options object or keyword arguments that hold a scope's prefix.
+  scope_prefix_args: [prefix, url_prefix, basePath, base_path]
+  # Keys of an options object that hold a route's address and verb (route({method, url})).
+  route_object_keys: {path: [url, path], method: [method, methods]}
+  # Assigned `x = recv.Group("/p")`: x is mounted on recv under /p. `x = new Hono().basePath("/p")`: /p is x's own prefix.
+  derive_calls: [Group, MapGroup, group]
+  own_prefix_calls: [basePath]
+  # Types that are served through no registration of their own: only a mapping reaches them.
+  # A filesystem route: the file's place is the path, the exported names are the verbs.
+  filesystem_routes:
+    - {glob: "**/app/**/route.{ts,js,tsx,jsx,mjs,mts}", strip: app, verbs_from_exports: true}
+    - {glob: "**/src/app/**/route.{ts,js,tsx,jsx,mjs,mts}", strip: src/app, verbs_from_exports: true}
+  # Segment spellings of a filesystem route: [id] -> {id}, [...rest] -> {rest}, (group) -> nothing.
+  path_param_syntax: {open: "[", close: "]", rest: "...", group_open: "(", group_close: ")"}
+  # A route the program registers without naming it (health endpoints of a bootstrap call).
+  implicit_routes: []
+  graphql_endpoint: {default_path: /graphql, method: POST}
+  # Prefixes written outside the route files.
+  unit_prefix:
+    # A key of an application config file (yaml, properties, conf) that is a prefix of every route of its module.
+    # skip_if_build: the module's build file holds all of `has` and none of `lacks` (a starter set the
+    # property is ignored under). only_annots: only routes registered by these annotations take it.
+    config_keys:
+      - {keys: [server.servlet.context-path, server.context-path], layer: context, framework: spring, exts: [.java, .kt, .scala, .groovy], skip_if_build: {has: [spring-boot-starter-webflux], lacks: [spring-boot-starter-web]}}
+      - {keys: [spring.webflux.base-path], layer: context, framework: spring-webflux, exts: [.java, .kt, .scala, .groovy], skip_if_build: {has: [spring-boot-starter-web]}}
+      - {keys: [spring.mvc.servlet.path], layer: app, framework: spring-servlet, exts: [.java, .kt, .scala, .groovy], skip_if_build: {has: [spring-boot-starter-webflux], lacks: [spring-boot-starter-web]}}
+      - {keys: [quarkus.http.root-path], layer: context, framework: quarkus, exts: [.java, .kt, .scala, .groovy]}
+      - {keys: [quarkus.rest.path, quarkus.resteasy.path, quarkus.resteasy-reactive.path], layer: app, framework: quarkus-rest, exts: [.java, .kt, .scala, .groovy], only_annots: [Path]}
+      - {keys: [micronaut.server.context-path], layer: context, framework: micronaut, exts: [.java, .kt, .scala, .groovy]}
+      - {keys: [rootPath], layer: context, framework: ktor-root, only_files: [application.conf], exts: [.kt]}
+    # An annotation that is the prefix of every route of its module.
+    annots:
+      - {name: ApplicationPath, layer: app, framework: jaxrs, exts: [.java, .kt, .scala, .groovy]}
+    # A call whose first argument is a prefix of every route of its application (dir of the file),
+    # with an options object that may exclude paths.
+    calls:
+      - {name: setGlobalPrefix, layer: context, framework: nestjs, exclude_key: exclude, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
+    # A call that turns on URI versioning and an annotation key that pins a type's version.
+    versioning: {call: enableVersioning, type_key: type, type_values: [URI], prefix_key: prefix, default_key: defaultVersion, type_annot_key: version, method_annot: Version, framework: nestjs-version, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
+    # A key of a config file that is a prefix of the filesystem routes beside it.
+    files:
+      - {file_prefix: next.config., key: basePath, layer: context, framework: nextjs, only: next-routes, exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
+    # A servlet table: a mapping of a servlet name to a url pattern, and the servlet's class. A class in
+    # `containers` serves a resource framework: its pattern is the unit's application prefix.
+    servlet_table:
+      file: web.xml
+      servlet: servlet
+      mapping: servlet-mapping
+      name: servlet-name
+      class: servlet-class
+      pattern: url-pattern
+      containers: [org.glassfish.jersey.servlet.ServletContainer, org.jboss.resteasy.plugins.server.servlet.HttpServletDispatcher, org.jboss.resteasy.plugins.server.servlet.Filter30Dispatcher, org.apache.cxf.jaxrs.servlet.CXFNonSpringJaxrsServlet, com.sun.jersey.spi.container.servlet.ServletContainer, org.apache.wink.server.internal.servlet.RestServlet]
+      container_markers: [javax.ws.rs.Application, jakarta.ws.rs.Application]
+    container_imports: [ws.rs]
+    # A web archive's context root: an explicit document key, else the build's final name.
+    context_root: {file: jboss-web.xml, element: context-root, build_file: pom.xml, packaging: war, final_name: finalName, root_names: [ROOT]}

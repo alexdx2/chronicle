@@ -36,13 +36,13 @@ type DepNode struct {
 
 // Stats holds aggregate counts for a domain.
 type Stats struct {
-	NodeCount          int            `json:"node_count"`
-	EdgeCount          int            `json:"edge_count"`
-	NodesByLayer       map[string]int `json:"nodes_by_layer"`
-	EdgesByType        map[string]int `json:"edges_by_type"`
-	EdgesByDerivation  map[string]int `json:"edges_by_derivation"`
-	ActiveNodes        int            `json:"active_nodes"`
-	StaleNodes         int            `json:"stale_nodes"`
+	NodeCount         int            `json:"node_count"`
+	EdgeCount         int            `json:"edge_count"`
+	NodesByLayer      map[string]int `json:"nodes_by_layer"`
+	EdgesByType       map[string]int `json:"edges_by_type"`
+	EdgesByDerivation map[string]int `json:"edges_by_derivation"`
+	ActiveNodes       int            `json:"active_nodes"`
+	StaleNodes        int            `json:"stale_nodes"`
 }
 
 // QueryDeps performs a BFS from nodeKey following outgoing edges, up to maxDepth.

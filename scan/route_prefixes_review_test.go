@@ -75,83 +75,17 @@ func TestRoutePrefixRootFileKeepsItsRouterOwnPrefix(t *testing.T) {
 		in    string
 		want  string
 	}{
-		{"koa", map[string]string{
-			"main.ts":  "import Router from '@koa/router';\nimport users from './users';\nconst app = new Koa();\nconst api = new Router({ prefix: '/api' });\napi.use('/users', users.routes());\napp.use(api.routes());\napp.listen(3000);\n",
-			"users.ts": "const users = new Router();\nusers.get('/:id', h);\nexport default users;\n",
-		}, "users.ts", "/:id", "/api/users/:id"},
-		{"hono", map[string]string{
-			"index.ts": "import books from './books';\nconst app = new Hono().basePath('/api');\napp.route('/books', books);\nexport default app;\n",
-			"books.ts": "const books = new Hono();\nbooks.get('/', h);\nexport default books;\n",
-		}, "books.ts", "/", "/api/books"},
 		{"fastapi", map[string]string{
 			"main.py":         "from fastapi import FastAPI, APIRouter\nfrom app import users as u\napp = FastAPI()\napi = APIRouter(prefix=\"/api\")\napi.include_router(u.router, prefix=\"/users\")\napp.include_router(api)\n",
 			"app/users.py":    "from fastapi import APIRouter\nrouter = APIRouter()\n",
 			"app/__init__.py": "",
 		}, "app/users.py", "/me", "/api/users/me"},
-		{"express", map[string]string{
-			"app.js":   "const express = require('express');\nconst users = require('./users');\nconst app = express();\nconst api = express.Router();\napi.use('/users', users);\napp.use('/api', api);\napp.listen(3000);\n",
-			"users.js": "const r = require('express').Router();\nr.get('/', h);\nmodule.exports = r;\n",
-		}, "users.js", "/", "/api/users"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			tbl := routeFixture(t, c.files)
 			checkRoutes(t, tbl, []routeCase{{c.file, c.in, c.want}})
 		})
-	}
-}
-
-// Review W1 finding 10: Spring ignores server.servlet.context-path in a WebFlux
-// application, and spring.webflux.base-path in an MVC one; Quarkus applies
-// quarkus.rest.path to @Path resources, not to Reactive Routes.
-func TestRoutePrefixSpringStackAndQuarkusRoutes(t *testing.T) {
-	ctx := "server:\n  servlet:\n    context-path: /ctx\n"
-	tbl := routeFixture(t, map[string]string{
-		"flux/pom.xml": "<project><dependencies><dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>",
-		"flux/src/main/resources/application.yml":      ctx,
-		"flux/src/main/java/A.java":                    "class A {}",
-		"fluxg/build.gradle.kts":                       "dependencies { implementation(\"org.springframework.boot:spring-boot-starter-webflux\") }\n",
-		"fluxg/src/main/resources/application.yml":     ctx,
-		"fluxg/src/main/java/A.java":                   "class A {}",
-		"mvc/pom.xml":                                  "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>",
-		"mvc/src/main/resources/application.yml":       ctx + "spring:\n  webflux:\n    base-path: /flux\n",
-		"mvc/src/main/java/A.java":                     "class A {}",
-		"both/pom.xml":                                 "<project><artifactId>spring-boot-starter-web</artifactId><artifactId>spring-boot-starter-webflux</artifactId></project>",
-		"both/src/main/resources/application.yml":      ctx,
-		"both/src/main/java/A.java":                    "class A {}",
-		"plain/pom.xml":                                "<project/>",
-		"plain/src/main/resources/application.yml":     ctx,
-		"plain/src/main/java/A.java":                   "class A {}",
-		"qk/pom.xml":                                   "<project/>",
-		"qk/src/main/resources/application.properties": "quarkus.http.root-path=/q\nquarkus.rest.path=/rest\n",
-		"qk/src/main/java/R.java":                      "@Path(\"/x\") class R {}",
-		"qk/src/main/java/Routes.java":                 "class Routes { @Route(path = \"/y\") void y() {} }",
-	})
-	checkRoutes(t, tbl, []routeCase{
-		{"flux/src/main/java/A.java", "/x", "/x"},
-		{"fluxg/src/main/java/A.java", "/x", "/x"},
-		{"mvc/src/main/java/A.java", "/x", "/ctx/x"},
-		{"both/src/main/java/A.java", "/x", "/ctx/x"},
-		{"plain/src/main/java/A.java", "/x", "/ctx/x"},
-		{"qk/src/main/java/R.java", "/x", "/q/rest/x"},
-		{"qk/src/main/java/Routes.java", "/y", "/q/y"},
-	})
-}
-
-// Review W1 finding 11: Fastify ignores the register prefix of a plugin that is
-// wrapped with fastify-plugin (it is not encapsulated).
-func TestRoutePrefixFastifyPluginWrappedIgnoresPrefix(t *testing.T) {
-	tbl := routeFixture(t, map[string]string{
-		"srv/app.ts":    "const fastify = Fastify();\nimport orders from './orders';\nimport shared from './shared';\nfastify.register(orders, { prefix: '/orders-api' });\nfastify.register(shared, { prefix: '/shared-api' });\nfastify.listen({port:1});\n",
-		"srv/orders.ts": "export default async function (f) { f.get('/', h); }\n",
-		"srv/shared.ts": "import fp from 'fastify-plugin';\nexport default fp(async function (f) { f.get('/s', h); });\n",
-	})
-	checkRoutes(t, tbl, []routeCase{
-		{"srv/orders.ts", "/", "/orders-api"},
-		{"srv/shared.ts", "/s", "/s"},
-	})
-	if !strings.Contains(notes(tbl), "fastify-plugin") {
-		t.Errorf("the ignored prefix must be noted:\n%s", notes(tbl))
 	}
 }
 

@@ -12,35 +12,35 @@ import (
 
 // ImportNode describes a node to import.
 type ImportNode struct {
-	NodeKey       string  `json:"node_key"`
-	Layer         string  `json:"layer"`
-	NodeType      string  `json:"node_type"`
-	DomainKey     string  `json:"domain_key"`
-	Domain        string  `json:"domain,omitempty"` // alias for domain_key — Claude often sends this
-	Name          string  `json:"name"`
-	QualifiedName string  `json:"qualified_name,omitempty"`
-	RepoName      string  `json:"repo_name,omitempty"`
-	FilePath      string  `json:"file_path,omitempty"`
-	Lang          string  `json:"lang,omitempty"`
-	OwnerKey      string  `json:"owner_key,omitempty"`
-	Environment   string  `json:"environment,omitempty"`
-	Visibility    string  `json:"visibility,omitempty"`
-	Status        string  `json:"status,omitempty"`
-	Confidence    float64 `json:"confidence,omitempty"`
+	NodeKey       string     `json:"node_key"`
+	Layer         string     `json:"layer"`
+	NodeType      string     `json:"node_type"`
+	DomainKey     string     `json:"domain_key"`
+	Domain        string     `json:"domain,omitempty"` // alias for domain_key — Claude often sends this
+	Name          string     `json:"name"`
+	QualifiedName string     `json:"qualified_name,omitempty"`
+	RepoName      string     `json:"repo_name,omitempty"`
+	FilePath      string     `json:"file_path,omitempty"`
+	Lang          string     `json:"lang,omitempty"`
+	OwnerKey      string     `json:"owner_key,omitempty"`
+	Environment   string     `json:"environment,omitempty"`
+	Visibility    string     `json:"visibility,omitempty"`
+	Status        string     `json:"status,omitempty"`
+	Confidence    float64    `json:"confidence,omitempty"`
 	Metadata      FlexString `json:"metadata,omitempty"`
 }
 
 // ImportEdge describes an edge to import.
 type ImportEdge struct {
-	EdgeKey        string  `json:"edge_key,omitempty"`
-	FromNodeKey    string  `json:"from_node_key"`
-	ToNodeKey      string  `json:"to_node_key"`
-	EdgeType       string  `json:"edge_type"`
-	DerivationKind string  `json:"derivation_kind"`
-	FromLayer      string  `json:"from_layer"`
-	ToLayer        string  `json:"to_layer"`
-	ContextKey     string  `json:"context_key,omitempty"`
-	Confidence     float64 `json:"confidence,omitempty"`
+	EdgeKey        string     `json:"edge_key,omitempty"`
+	FromNodeKey    string     `json:"from_node_key"`
+	ToNodeKey      string     `json:"to_node_key"`
+	EdgeType       string     `json:"edge_type"`
+	DerivationKind string     `json:"derivation_kind"`
+	FromLayer      string     `json:"from_layer"`
+	ToLayer        string     `json:"to_layer"`
+	ContextKey     string     `json:"context_key,omitempty"`
+	Confidence     float64    `json:"confidence,omitempty"`
 	Metadata       FlexString `json:"metadata,omitempty"`
 	// DependencySource is SQ-Contract 2 axis 1 (code|manifest|manifest_peer).
 	// Empty defaults to "code" — see validate.ValidateEdgeInput.
@@ -139,29 +139,29 @@ type ImportPayload struct {
 // ImportResult holds the result counts after an import.
 // Valid items are written; invalid items are skipped and returned as errors with suggestions.
 type ImportResult struct {
-	NodesCreated    int              `json:"nodes_created"`
-	EdgesCreated    int              `json:"edges_created"`
-	EvidenceCreated int              `json:"evidence_created"`
-	AliasesCreated  int              `json:"aliases_created"`
-	Rejected        []RejectedItem   `json:"rejected,omitempty"`
+	NodesCreated    int            `json:"nodes_created"`
+	EdgesCreated    int            `json:"edges_created"`
+	EvidenceCreated int            `json:"evidence_created"`
+	AliasesCreated  int            `json:"aliases_created"`
+	Rejected        []RejectedItem `json:"rejected,omitempty"`
 }
 
 // RejectedItem describes an item that failed validation with a suggested fix.
 type RejectedItem struct {
-	Index      int            `json:"index"`
-	Kind       string         `json:"kind"` // "node", "edge"
-	Error      string         `json:"error"`
-	Suggestion *SuggestedFix  `json:"suggestion,omitempty"`
+	Index      int           `json:"index"`
+	Kind       string        `json:"kind"` // "node", "edge"
+	Error      string        `json:"error"`
+	Suggestion *SuggestedFix `json:"suggestion,omitempty"`
 }
 
 // DryRunResult holds the validation results from a dry-run import.
 type DryRunResult struct {
-	Valid             bool             `json:"valid"`
-	NodesValidated    int              `json:"nodes_validated"`
-	EdgesValidated    int              `json:"edges_validated"`
-	EvidenceValidated int              `json:"evidence_validated"`
-	Errors            []string         `json:"errors"`
-	SuggestedFixes    []SuggestedFix   `json:"suggested_fixes"`
+	Valid             bool           `json:"valid"`
+	NodesValidated    int            `json:"nodes_validated"`
+	EdgesValidated    int            `json:"edges_validated"`
+	EvidenceValidated int            `json:"evidence_validated"`
+	Errors            []string       `json:"errors"`
+	SuggestedFixes    []SuggestedFix `json:"suggested_fixes"`
 }
 
 // SuggestedFix suggests a correction for an invalid import item.
@@ -186,14 +186,14 @@ func (g *Graph) ImportAllDryRun(payload ImportPayload, revisionID int64) (*DryRu
 	// Validate nodes
 	for i, n := range payload.Nodes {
 		input := validate.NodeInput{
-			NodeKey:   n.NodeKey,
-			Layer:     n.Layer,
-			NodeType:  n.NodeType,
-			DomainKey: normalizeDomainKey(&n),
-			Name:      n.Name,
-			Status:    n.Status,
+			NodeKey:    n.NodeKey,
+			Layer:      n.Layer,
+			NodeType:   n.NodeType,
+			DomainKey:  normalizeDomainKey(&n),
+			Name:       n.Name,
+			Status:     n.Status,
 			Confidence: n.Confidence,
-			Metadata:  string(n.Metadata),
+			Metadata:   string(n.Metadata),
 		}
 		if _, err := validate.ValidateNodeInput(input, g.reg); err != nil {
 			result.Valid = false

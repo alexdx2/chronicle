@@ -1,0 +1,396 @@
+package graph
+
+import (
+	"encoding/json"
+	"log"
+	"strings"
+
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
+	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/validate"
+)
+
+// Routes from sites (spec W7 B4.3-B4.6): the model's endpoint facts are claims
+// matched to the registration sites of their file; the path of a matched claim
+// is the one this pass composes (unit prefixes + mounts + the scope's own
+// prefix + the site's path), whatever the model wrote; a claim no site backs is
+// dropped; a site no claim covers is added when it names its verb and path.
+
+// engineFile says the route engine owns the endpoints of the file.
+func (g *Graph) engineFile(file string) bool {
+	c := g.domainConfig
+	return c != nil && c.RouteModel != nil && lexicon.Default().EngineFile(file)
+}
+
+type routeCand struct {
+	site   int
+	chains []RootChain
+	// full paths, one per chain
+	paths []string
+	in    []string // path with the scope's own prefix and the local path only
+	sites [][]PrefixSite
+}
+
+// composeSite composes every full path of a site.
+func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) routeCand {
+	s := m.Sites[si]
+	cand := routeCand{site: si}
+	local, lsites, ok := comp.resolve(s.Local, PrefixSite{})
+	if !ok {
+		return cand
+	}
+	var chains []RootChain
+	if s.FS {
+		chains = []RootChain{{}}
+	} else {
+		chains = m.chains(s.Node, comp, 0, map[int]bool{})
+	}
+	if len(chains) == 0 {
+		chains = []RootChain{{}}
+	}
+	for _, ch := range chains {
+		if s.NeedsMount && !ch.Reached {
+			continue
+		}
+		own := append(append([]string{}, ch.Own...), local...)
+		inFile := "/" + strings.Join(own, "/")
+		pre, post, sites, note := c.unitChain(s.File, inFile)
+		if note != "" {
+			comp.note(s.File, note)
+		}
+		all := append(append(append(append([]string{}, pre...), ch.Mount...), post...), own...)
+		full := "/" + strings.Join(all, "/")
+		sts := append(append(append([]PrefixSite{}, sites...), ch.Sites...), lsites...)
+		cand.chains = append(cand.chains, ch)
+		cand.paths = append(cand.paths, full)
+		cand.in = append(cand.in, inFile)
+		cand.sites = append(cand.sites, sts)
+	}
+	return cand
+}
+
+// unitChain gives the unit-wide prefixes of a file, before and after the mounts.
+func (c *ConfigHosts) unitChain(file, inFile string) (pre, post []string, sites []PrefixSite, note string) {
+	if c == nil || len(c.RoutePrefixes) == 0 {
+		return
+	}
+	chosen, n := c.choosePrefixes(file)
+	if n != "" {
+		return nil, nil, nil, n
+	}
+	for _, rp := range chosen {
+		if skipByExclude(rp, inFile) {
+			continue
+		}
+		if rp.Layer < RouteLayerVersion {
+			pre = append(pre, splitRoute(rp.Prefix)...)
+		} else {
+			post = append(post, splitRoute(rp.Prefix)...)
+		}
+		sites = append(sites, rp.Sites...)
+	}
+	return
+}
+
+func siteVerbOK(verbs []string, method string) bool {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if len(verbs) == 0 || method == "" || method == "ANY" || method == "ALL" {
+		return true
+	}
+	for _, v := range verbs {
+		if v == method || v == "ANY" {
+			return true
+		}
+	}
+	return false
+}
+
+func lineDist(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+// tailCompatible says the model's path can be the path of the site: it ends with
+// the site's own path, or it is a tail of what the scope's chain says.
+func tailCompatible(model string, cand routeCand, ci int, local *RoutePath, localSegs []string) bool {
+	ms := routeSegs(model)
+	if len(localSegs) > 0 {
+		return segsHaveSuffix(ms, localSegs)
+	}
+	inSegs := routeSegs(cand.in[ci])
+	full := routeSegs(cand.paths[ci])
+	if len(ms) == 0 {
+		return true
+	}
+	return segsHaveSuffix(full, ms) || segsHaveSuffix(inSegs, ms) || segsHaveSuffix(ms, inSegs) && len(inSegs) > 0
+}
+
+// applyRouteModel is the engine's resolver step: it replaces dropRouteEndpoints,
+// injectRouteEndpoints and applyRoutePrefixes for the files it reads.
+func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
+	c := g.domainConfig
+	if c == nil || c.RouteModel == nil {
+		return files
+	}
+	if g.resolveRole == store.DepsExtractionRole {
+		return files // the manifest pass reads manifests; the routes of the code belong to the resolves that read the files
+	}
+	m := c.RouteModel
+	m.index()
+	comp := &routeComposer{res: g.resolver(), notes: func(file, reason string) {
+		log.Printf("route: %s: %s; the path is left as the file shows it", file, reason)
+	}}
+	candCache := map[int]routeCand{}
+	cand := func(si int) routeCand {
+		if cd, ok := candCache[si]; ok {
+			return cd
+		}
+		cd := composeSite(c, m, comp, si)
+		candCache[si] = cd
+		return cd
+	}
+	type claimKey struct {
+		site, chain int
+		verb        string
+	}
+	claimed := map[claimKey]bool{}
+	var scanned map[string]bool
+
+	for i := range files {
+		fp := files[i].filePath
+		if !g.engineFile(fp) {
+			continue
+		}
+		sidx := m.SitesOf(fp)
+		var out []Fact
+		for _, f := range files[i].facts {
+			if f.Kind != "endpoint" || f.Origin == configUseOrigin || !httpPrefixable(f.Method) {
+				out = append(out, f)
+				continue
+			}
+			path := endpointFactPath(f)
+			best, bestD := -1, 1<<30
+			for _, si := range sidx {
+				s := m.Sites[si]
+				if s.Client || !siteVerbOK(s.Verbs, f.Method) {
+					continue
+				}
+				cd := cand(si)
+				if len(cd.paths) == 0 {
+					continue
+				}
+				ls, _, ok := comp.resolve(s.Local, PrefixSite{})
+				if !ok {
+					continue
+				}
+				for k := range ls {
+					ls[k] = routeSeg(ls[k])
+				}
+				okAny := false
+				for ci := range cd.paths {
+					if tailCompatible(path, cd, ci, s.Local, ls) {
+						okAny = true
+					}
+				}
+				if !okAny {
+					continue
+				}
+				d := lineDist(s.Line, f.Line)
+				if s.Serve != nil && s.Serve.File == fp {
+					d = lineDist(s.Serve.Line, f.Line)
+				}
+				if d < bestD {
+					best, bestD = si, d
+				}
+			}
+			if best < 0 {
+				g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint")
+				continue
+			}
+			s := m.Sites[best]
+			cd := cand(best)
+			verbs := s.Verbs
+			method := strings.ToUpper(strings.TrimSpace(f.Method))
+			if len(verbs) == 0 || (method != "" && method != "ANY" && method != "ALL") {
+				verbs = []string{f.Method}
+			}
+			first := true
+			for ci := range cd.paths {
+				for _, v := range verbs {
+					nf := f
+					nf.Method = v
+					if v == "ANY" && len(s.Verbs) == 0 {
+						nf.Method = f.Method
+					}
+					claimed[claimKey{best, ci, strings.ToUpper(nf.Method)}] = true
+					if !first {
+						nf.Reason = ""
+					}
+					first = false
+					if cd.paths[ci] != path || len(cd.sites[ci]) > 0 {
+						// what the file itself shows: the model's path when it is the site's own, else the site's
+						nf.InFilePath = path
+						if strings.Join(routeSegs(path), "/") != strings.Join(routeSegs(cd.in[ci]), "/") {
+							nf.InFilePath = cd.in[ci]
+						}
+						nf.Target = cd.paths[ci]
+						if nf.To != "" && !strings.HasPrefix(f.Target, "/") && f.Target == "" {
+							nf.To = cd.paths[ci]
+						}
+						nf.PrefixSites = append(append([]PrefixSite{}, f.PrefixSites...), dedupSites(cd.sites[ci])...)
+						if len(nf.PrefixSites) == 0 || cd.paths[ci] == path {
+							nf.PrefixSites = nil
+							nf.InFilePath = ""
+						}
+						if cd.paths[ci] != path {
+							g.noteFact(StagePrecision, fp, f, OutcomeRewritten, CodeRouteComposed, path+" -> "+cd.paths[ci])
+						}
+					}
+					out = append(out, nf)
+				}
+			}
+		}
+		files[i].facts = out
+	}
+
+	// sites no claim covers
+	byFile := map[string]int{}
+	for si := range m.Sites {
+		s := m.Sites[si]
+		if s.Client || len(s.Verbs) == 0 && !s.FS {
+			if !s.Client && len(s.Verbs) == 0 && !s.NeedsMount {
+				g.note(Disposition{File: s.File, Line: s.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
+					Raw: rawText(s.Text), Outcome: OutcomeKept, Code: CodeRouteVerbless, Detail: "a registration with no verb"})
+			}
+			continue
+		}
+		if !g.engineFile(s.File) || s.Local == nil && !s.NeedsMount && s.Registrar == "" {
+			continue
+		}
+		cd := cand(si)
+		for ci, full := range cd.paths {
+			for _, v := range s.Verbs {
+				if claimed[claimKey{si, ci, v}] {
+					continue
+				}
+				if v == "ANY" {
+					continue
+				}
+				if g.siteFileClient(s.File, s.Line) {
+					continue
+				}
+				anchor := PrefixSite{File: s.File, Line: s.Line, Text: s.Text}
+				if s.Serve != nil {
+					anchor = *s.Serve
+				}
+				pi := idx[anchor.File]
+				_, have := idx[anchor.File]
+				if !have {
+					if scanned == nil {
+						scanned = g.coveredFiles(domainKey)
+					}
+					if !scanned[anchor.File] {
+						if scanned[s.File] {
+							anchor = PrefixSite{File: s.File, Line: s.Line, Text: s.Text}
+						} else {
+							g.note(Disposition{File: s.File, Line: s.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
+								Raw: rawText(s.Text), Outcome: OutcomeDropped, Code: CodeAddFileNotScanned, Detail: "the scan has no coverage row for the file"})
+							continue
+						}
+					}
+					if _, ok := idx[anchor.File]; !ok {
+						files = append(files, fileFacts{filePath: anchor.File})
+						idx[anchor.File] = len(files) - 1
+					}
+					pi = idx[anchor.File]
+				}
+				key := anchor.File + "\x00routesite\x00" + itoa(anchor.Line) + "\x00" + v + "\x00" + full
+				if seen[key] || byFile[key] > 0 {
+					continue
+				}
+				seen[key] = true
+				ev := cd.sites[ci]
+				if s.Serve != nil {
+					ev = append([]PrefixSite{{File: s.File, Line: s.Line, Text: s.Text}}, ev...)
+				}
+				files[pi].facts = append(files[pi].facts, Fact{
+					Kind: "endpoint", Method: v, Target: full, FromType: "controller", Origin: configUseOrigin,
+					Line: anchor.Line, Text: anchor.Text, EvidenceText: anchor.Text,
+					PrefixSites: dedupSites(ev), InFilePath: cd.in[ci], ComposedRoute: true, Confidence: 1.0,
+				})
+			}
+		}
+	}
+	return files
+}
+
+func dedupSites(in []PrefixSite) []PrefixSite {
+	seen := map[PrefixSite]bool{}
+	var out []PrefixSite
+	for _, s := range in {
+		if s.File == "" || s.Text == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// siteFileClient says the call sink pass reads the line as a request sent, not a route served.
+func (g *Graph) siteFileClient(file string, line int) bool {
+	if isNonCallSiteFile(file) {
+		return false
+	}
+	fs := g.callSites(file)
+	if fs == nil || fs.f == nil {
+		return false
+	}
+	return fs.sinkLns[line]
+}
+
+var _ = validate.CanonicalRoutePath
+
+// ComposedRoute is one full route the model composes.
+type ComposedRoute struct {
+	File   string
+	Line   int
+	Method string
+	Path   string
+	InFile string
+}
+
+// ComposedRoutes composes every server site of the model (tests and tools).
+func (c *ConfigHosts) ComposedRoutes(load func(string) *lexis.File) []ComposedRoute {
+	m := c.RouteModel
+	if m == nil {
+		return nil
+	}
+	m.index()
+	comp := &routeComposer{res: &Resolver{Load: load, Cfg: c, Index: c.Code}}
+	var out []ComposedRoute
+	for si, s := range m.Sites {
+		if s.Client {
+			continue
+		}
+		cd := composeSite(c, m, comp, si)
+		for ci, p := range cd.paths {
+			verbs := s.Verbs
+			if len(verbs) == 0 {
+				verbs = []string{""}
+			}
+			for _, v := range verbs {
+				out = append(out, ComposedRoute{File: s.File, Line: s.Line, Method: v, Path: p, InFile: cd.in[ci]})
+			}
+		}
+	}
+	return out
+}
+
+func rawText(t string) json.RawMessage {
+	b, _ := json.Marshal(map[string]string{"text": t})
+	return b
+}

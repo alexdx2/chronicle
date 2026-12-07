@@ -164,3 +164,37 @@ func TestCallsRows(t *testing.T) {
 		t.Error("tests.py is a test file, attests.py is not")
 	}
 }
+
+// One row per spelling of the routes section: a name it must match and a look-alike it must not.
+func TestRouteRows(t *testing.T) {
+	lx := Default()
+	annots := []struct{ match, verb, lookalike string }{
+		{"GetMapping", "GET", "GetExchange"}, {"HttpPost", "POST", "HttpClient"}, {"DELETE", "DELETE", "Deleted"},
+		{"Put", "PUT", "Putter"}, {"PatchMapping", "PATCH", "PatchNotes"},
+	}
+	for _, r := range annots {
+		if got := lx.RouteVerbOfAnnot(r.match); got != r.verb {
+			t.Errorf("RouteVerbOfAnnot(%s) = %q, want %s", r.match, got, r.verb)
+		}
+		if got := lx.RouteVerbOfAnnot(r.lookalike); got != "" {
+			t.Errorf("RouteVerbOfAnnot(%s) = %q, want none", r.lookalike, got)
+		}
+	}
+	for _, w := range []string{"use", "nest", "Group", "route"} {
+		if !lx.RouteWord("mount_callers", w) {
+			t.Errorf("%s should mount", w)
+		}
+	}
+	if lx.RouteWord("mount_callers", "get") || lx.RouteWord("mount_callers", "useState") {
+		t.Error("a verb or a look-alike is no mounting call")
+	}
+	if !lx.EngineFile("src/A.java") || !lx.EngineFile("a/b.mts") || lx.EngineFile("a/b.py") {
+		t.Error("engine_exts")
+	}
+	if lx.RouteVerbMethod("doGet") != "GET" || lx.RouteVerbMethod("get") != "" {
+		t.Error("verb_methods")
+	}
+	if lx.RouteVerb("all") != "ANY" || lx.RouteVerb("GET") != "GET" || lx.RouteVerb("getter") != "" {
+		t.Error("verb_words")
+	}
+}

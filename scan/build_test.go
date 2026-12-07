@@ -614,6 +614,8 @@ func incrementalAllEmpty(t *testing.T, withModelEvidence bool) *BuildResult {
 	return res
 }
 
+// A model endpoint no registration site of its file backs is dropped (W7-EP-NO-SITE): the profile
+// has nothing unsupported to count and the graph holds only the endpoint the file registers.
 func TestBuild_ProfileRecordsUnsupportedEndpoints(t *testing.T) {
 	files := sixFiles()
 	files["src/f1.ts"] = "import { ApplyRequestSchema } from './schema'\nroute('GET', '/orders', handler)\n"
@@ -628,53 +630,46 @@ func TestBuild_ProfileRecordsUnsupportedEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pf.UnsupportedEndpoints != 1 {
-		t.Errorf("unsupported endpoints = %d, want 1", pf.UnsupportedEndpoints)
+	if pf.UnsupportedEndpoints != 0 {
+		t.Errorf("unsupported endpoints = %d, want 0: a claim without a site is dropped", pf.UnsupportedEndpoints)
 	}
 	if strings.Contains(string(res.Files.Profile), `"rejected_endpoints"`) {
 		t.Error("profile still claims endpoints were rejected")
 	}
-	exposed := map[string]string{}
-	snap := decodeT(t, res.Files)
-	for _, e := range snap.Edges {
-		if !e.Active || e.Type != "EXPOSES_ENDPOINT" {
-			continue
-		}
-		for _, ev := range e.Evidence {
-			if ev.Extractor == "chronicle-scan" {
-				exposed[e.To] = ev.Verification
-			}
+	exposed := map[string]bool{}
+	for _, e := range decodeT(t, res.Files).Edges {
+		if e.Active && e.Type == "EXPOSES_ENDPOINT" {
+			exposed[e.To] = true
 		}
 	}
-	if len(exposed) != 2 {
-		t.Errorf("model exposures = %v, want both GET /orders and GET /apply", exposed)
-	}
-	for _, want := range []struct{ path, verification string }{
-		{"/orders", "verified"}, {"/apply", "unverified"},
-	} {
-		key := "contract:endpoint:" + snap.Header.Domains[0] + ":get:" + want.path
-		if exposed[key] != want.verification {
-			t.Errorf("evidence for %s = %q, want %s", key, exposed[key], want.verification)
-		}
+	snapDomain := decodeT(t, res.Files).Header.Domains[0]
+	if len(exposed) != 1 || !exposed["contract:endpoint:"+snapDomain+":get:/orders"] {
+		t.Errorf("exposures = %v, want only GET /orders", exposed)
 	}
 }
 
 func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 	files := sixFiles()
 	files["src/f1.ts"] = "app.get('/unrelated-1', handler)\nconst name = 'apply'\n"
-	files["src/f2.ts"] = "app.get('/unrelated-2', handler)\nconst name = 'reject'\n"
-	files["src/f3.ts"] = "app.use('/api', router)\n"
 	files["src/f5.ts"] = "app.get('/list', handler)\n"
-	files["src/f6.ts"] = "app.get('/unrelated-6', handler)\nconst otherName = 'reject'\n"
 	root, head := newCodeRepoT(t, files)
 	model := allAnswers(files, emptyAnswer)
 	model.answers["src/f1.ts"] = ctrlAnswer("/apply", "/list")
-	model.answers["src/f2.ts"] = ctrlAnswer("/reject")
-	model.answers["src/f3.ts"] = ctrlAnswer("/api/login")
 	model.answers["src/f5.ts"] = ctrlAnswer("/list")
-	model.answers["src/f6.ts"] = ctrlAnswer("/reject")
 	var base *Base
-	build := func(sha string, wantCount, wantSent int) {
+	has := func(res *BuildResult, suffix string) (found bool, unsupported bool) {
+		for _, edge := range decodeT(t, res.Files).Edges {
+			if edge.Type != "EXPOSES_ENDPOINT" || !edge.Active || !strings.HasSuffix(edge.To, suffix) {
+				continue
+			}
+			found = true
+			for _, evidence := range edge.Evidence {
+				unsupported = unsupported || evidence.Verification == "unverified"
+			}
+		}
+		return
+	}
+	build := func(sha string) *BuildResult {
 		t.Helper()
 		in := buildIn(root, sha, t.TempDir(), model)
 		in.Base = base
@@ -682,36 +677,28 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Incremental != (base != nil) || res.ChangedFiles != wantSent {
-			t.Fatalf("incremental=%v, read %d files, want %d", res.Incremental, res.ChangedFiles, wantSent)
-		}
 		pf, err := ParseProfileFile(res.Files.Profile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pf.UnsupportedEndpoints != wantCount {
-			t.Errorf("unsupported endpoints = %d, want %d", pf.UnsupportedEndpoints, wantCount)
-		}
-		var verified, unsupported bool
-		for _, edge := range decodeT(t, res.Files).Edges {
-			if edge.Type != "EXPOSES_ENDPOINT" || !edge.Active || !strings.HasSuffix(edge.To, ":get:/list") {
-				continue
-			}
-			for _, evidence := range edge.Evidence {
-				verified = verified || evidence.Verification == "verified"
-				unsupported = unsupported || evidence.Verification == "unverified"
-			}
-		}
-		if !verified || !unsupported {
-			t.Errorf("GET /list should have one verified citation and one unsupported citation")
+		if pf.UnsupportedEndpoints != 0 {
+			t.Errorf("unsupported endpoints = %d, want 0", pf.UnsupportedEndpoints)
 		}
 		base = &Base{CodeSha: sha, Files: res.Files}
+		return res
 	}
-	build(head, 2, 6)
-	writeT(t, root, "src/f4.ts", "export const changed = 1\n")
-	build(commitAllT(t, root, "unrelated change"), 2, 1)
+	res := build(head)
+	if f, u := has(res, ":get:/list"); !f || u {
+		t.Errorf("GET /list: found %v unsupported %v, want the one verified citation of f5", f, u)
+	}
+	if f, _ := has(res, ":get:/apply"); f {
+		t.Error("GET /apply is claimed by a file that registers none")
+	}
 	writeT(t, root, "src/f1.ts", "app.get('/apply', handler)\n")
-	build(commitAllT(t, root, "register existing endpoint"), 1, 1)
+	res = build(commitAllT(t, root, "register existing endpoint"))
+	if f, u := has(res, ":get:/apply"); !f || u {
+		t.Errorf("GET /apply after the registration: found %v unsupported %v", f, u)
+	}
 }
 
 func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {

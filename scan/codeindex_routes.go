@@ -1,0 +1,1383 @@
+package scan
+
+import (
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
+)
+
+// The route model (spec W7 B4): sites, scopes and mounts read with the lexical
+// layer. One rule per mechanism, every word a row of the lexicon `routes`
+// section:
+//
+//   - a SITE is a call whose name is a verb word and whose first argument is a
+//     path, a registrar call that names the verb in an argument, a chained verb
+//     call of a route head, an annotation that holds a verb, or a method whose
+//     own name states the verb;
+//   - a SCOPE is a type (its own path annotation), a function, a variable a
+//     router lives in (its constructor prefix), or the region a mounting call
+//     opens (its arguments and trailing block);
+//   - a MOUNT says scope T is reachable under prefix P from scope S: a mounting
+//     call with a path, a variable derived from another (`g = r.Group("/x")`), a
+//     reference to a router inside a mounting call, a call of a function that
+//     registers routes, a method with a path and no verb that returns a type
+//     (a sub-resource locator), a servlet table row.
+//
+// Composition is graph/routes.go's; the scan only reads what the code says.
+
+type routeBuilder struct {
+	lx    *lexicon.Lexicon
+	m     *graph.RouteModel
+	nodes map[string]int
+	files map[string]*routeFile
+
+	typeNodes map[string][]int // type name -> nodes
+	funcNodes map[string][]int // function name -> nodes (made when a scope of the function is needed)
+	funcDecls map[string][]funcDecl
+	impls     map[string][]implInfo
+	defaults  map[string]string
+	varsOf    map[string][]int
+	pending   []routeRef
+	plain     []plainCall
+	methods   []pendingMethod
+	noted     map[string]bool
+	notes     func(framework, file, reason string)
+
+	appPaths  []unitValue
+	globals   []unitGlobal
+	versions  []unitVersion
+	ctrlVers  []ctrlVersion
+	proseSite map[string]graph.PrefixSite
+	unitFiles []unitFilePrefix
+	servlets  []servletRow
+}
+
+type funcDecl struct {
+	file  string
+	scope int
+	node  int
+}
+
+type implInfo struct {
+	file    string
+	methods map[string]graph.PrefixSite
+}
+
+type routeFile struct {
+	path    string
+	f       *lexis.File
+	raw     []byte
+	lines   []string
+	regions []routeRegion
+}
+
+type routeRegion struct {
+	node       int
+	scope      int // lexis scope of a trailing block, -1 for an argument span
+	start, end int
+}
+
+type routeRef struct {
+	file string
+	from int
+	name string
+	site graph.PrefixSite
+}
+
+type plainCall struct {
+	file, name string
+	from       int
+	site       graph.PrefixSite
+}
+
+type pendingMethod struct {
+	site   int
+	locate bool // a path with no verb: a locator when the return type is a type of the repository
+	ret    string
+	node   int
+	path   *graph.RoutePath
+	psite  graph.PrefixSite
+	typeNm string
+	iface  bool
+	body   bool
+	name   string
+}
+
+type unitValue struct {
+	module string
+	path   graph.RoutePath
+	site   graph.PrefixSite
+}
+
+type unitGlobal struct {
+	dir     string
+	file    string
+	prefix  string
+	exclude []string
+	site    graph.PrefixSite
+	row     lexicon.UnitCall
+	ok      bool
+	expr    string
+}
+
+type unitVersion struct {
+	dir     string
+	prefix  string
+	defVer  string
+	site    graph.PrefixSite
+	enabled bool
+}
+
+type ctrlVersion struct {
+	file      string
+	versions  []string
+	hasMethod bool
+	site      graph.PrefixSite
+}
+
+func (b *routeBuilder) node(key string, n graph.RouteNode) int {
+	if id, ok := b.nodes[key]; ok {
+		return id
+	}
+	id := len(b.m.Nodes)
+	b.m.Nodes = append(b.m.Nodes, n)
+	b.nodes[key] = id
+	return id
+}
+
+func itoaR(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var d []byte
+	for n > 0 {
+		d = append([]byte{byte('0' + n%10)}, d...)
+		n /= 10
+	}
+	return string(d)
+}
+
+func (rf *routeFile) lineText(n int) string {
+	if n < 1 || n > len(rf.lines) {
+		return ""
+	}
+	t := strings.TrimSpace(strings.TrimSuffix(rf.lines[n-1], "\r"))
+	if len(t) > 300 {
+		t = strings.TrimSpace(t[:300])
+	}
+	return t
+}
+
+func (rf *routeFile) site(line int) graph.PrefixSite {
+	return graph.PrefixSite{File: rf.path, Line: line, Text: rf.lineText(line)}
+}
+
+// chain lists the ids of the scope and its ancestors, innermost first.
+func (rf *routeFile) chain(id int) []int {
+	var out []int
+	for id >= 0 && id < len(rf.f.Scopes) && len(out) < 64 {
+		out = append(out, id)
+		id = rf.f.Scopes[id].Parent
+	}
+	return out
+}
+
+func (rf *routeFile) enclosing(id int, kind lexis.ScopeKind) int {
+	for _, s := range rf.chain(id) {
+		if rf.f.Scopes[s].Kind == kind {
+			return s
+		}
+	}
+	return -1
+}
+
+// funcName is the name of a function scope: a declaration written as a call
+// on the scope's line names it better than the scope does (`fun Route.name(`).
+func (rf *routeFile) funcName(s lexis.Scope) string {
+	for _, c := range rf.f.Calls {
+		if c.Decl && c.Line == s.Line && c.Scope == s.Parent && c.Name() != "" {
+			return c.Name()
+		}
+	}
+	return s.Name
+}
+
+// ---- argument readers ------------------------------------------------------
+
+var (
+	quotedRe  = regexp.MustCompile("^(['\"`])(.*)['\"`]$")
+	objKeyFmt = `(?:^|[{,\s])%s\s*[:=]\s*(?:['"` + "`" + `]([^'"` + "`" + `]*)['"` + "`" + `]|([A-Za-z_][\w.]*))`
+)
+
+func (rf *routeFile) strOf(a lexis.Arg) (string, bool, bool) {
+	if a.Str >= 0 && a.Str < len(rf.f.Strs) {
+		s := rf.f.Strs[a.Str]
+		return s.Value(), s.HasInterp(), true
+	}
+	return "", false, false
+}
+
+// objectKey reads `key: 'value'` out of an options object or `key=value` of a
+// keyword argument list written as one text.
+func objectKey(text string, keys []string) (val string, expr bool, ok bool) {
+	for _, k := range keys {
+		re := regexp.MustCompile(strings.ReplaceAll(objKeyFmt, "%s", regexp.QuoteMeta(k)))
+		if m := re.FindStringSubmatch(text); m != nil {
+			if m[1] != "" || strings.Contains(m[0], "'") || strings.Contains(m[0], `"`) || strings.Contains(m[0], "`") {
+				return m[1], false, true
+			}
+			return m[2], true, true
+		}
+	}
+	return "", false, false
+}
+
+// pathOfArg reads an argument as a path: a literal, a path wrapper around a
+// literal, or an expression.
+func (b *routeBuilder) pathOfArg(rf *routeFile, a lexis.Arg) *graph.RoutePath {
+	if v, interp, ok := rf.strOf(a); ok {
+		if interp {
+			return &graph.RoutePath{Text: strings.TrimSpace(a.Text), Expr: true, File: rf.path, Line: a.Line}
+		}
+		return &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
+	}
+	t := strings.TrimSpace(a.Text)
+	if m := regexp.MustCompile(`^(\w+)\s*\(\s*(.*)\)$`).FindStringSubmatch(t); m != nil && b.lx.RouteWord("path_wrappers", m[1]) {
+		inner := strings.TrimSpace(m[2])
+		if q := quotedRe.FindStringSubmatch(inner); q != nil && !strings.Contains(inner[1:len(inner)-1], string(inner[0])) {
+			return &graph.RoutePath{Text: q[2], File: rf.path, Line: a.Line}
+		}
+	}
+	return nil
+}
+
+func shapedPath(p *graph.RoutePath, nargs int) bool {
+	return p != nil && !p.Expr && (strings.HasPrefix(p.Text, "/") || p.Text == "" && nargs >= 2)
+}
+
+// annotPath reads the path an annotation holds: a named argument of path_args,
+// a field of an options object, the first positional value, the first of a list.
+func (b *routeBuilder) annotPath(rf *routeFile, a lexis.Annot) *graph.RoutePath {
+	for _, arg := range a.Args {
+		var text string
+		switch {
+		case arg.Name != "":
+			if !b.lx.RouteWord("path_args", arg.Name) {
+				continue
+			}
+			text = strings.TrimSpace(arg.Text)
+		case strings.HasPrefix(strings.TrimSpace(arg.Text), "{") && strings.Contains(arg.Text, ":") && !strings.Contains(arg.Text, "\""):
+			if v, ex, ok := objectKey(arg.Text, b.lx.Routes.PathArgs); ok {
+				return &graph.RoutePath{Text: v, Expr: ex, File: rf.path, Line: arg.Line}
+			}
+			continue
+		default:
+			text = strings.TrimSpace(arg.Text)
+		}
+		return b.pathOfText(rf, arg, text)
+	}
+	return nil
+}
+
+// pathOfText reads one annotation value: `"x"`, `{"x", "y"}`, `A.B`.
+func (b *routeBuilder) pathOfText(rf *routeFile, arg lexis.Arg, text string) *graph.RoutePath {
+	if arg.Str >= 0 {
+		if v, interp, ok := rf.strOf(arg); ok && !interp {
+			return &graph.RoutePath{Text: v, File: rf.path, Line: arg.Line}
+		}
+	}
+	t := strings.Trim(strings.TrimSpace(text), "{}[]")
+	t = strings.TrimSpace(t)
+	if i := topComma(t); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	if q := quotedRe.FindStringSubmatch(t); q != nil && !strings.ContainsAny(q[2], "\"'`") {
+		if strings.Contains(q[2], "${") && !strings.HasPrefix(q[2], "${") && q[1] != "`" {
+			return &graph.RoutePath{Text: q[2], File: rf.path, Line: arg.Line}
+		}
+		return &graph.RoutePath{Text: q[2], File: rf.path, Line: arg.Line}
+	}
+	if t == "" || strings.Contains(t, "=") && !strings.Contains(t, "+") {
+		return nil
+	}
+	// a concatenation of literals and constants, or a constant
+	return &graph.RoutePath{Text: t, Expr: true, File: rf.path, Line: arg.Line}
+}
+
+func topComma(s string) int {
+	depth := 0
+	var q byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if q != 0 {
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			q = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+var wordRe2 = regexp.MustCompile(`[A-Za-z]+`)
+
+// annotVerbs reads the verbs of the verb arguments of an annotation.
+func (b *routeBuilder) annotVerbs(a lexis.Annot) []string {
+	var out []string
+	for _, arg := range a.Args {
+		if arg.Name == "" || !b.lx.RouteWord("verb_args", arg.Name) {
+			continue
+		}
+		for _, w := range wordRe2.FindAllString(arg.Text, -1) {
+			if v := b.lx.RouteVerb(w); v != "" && v != "ANY" {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func uniqStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ---- building --------------------------------------------------------------
+
+// collectRouteModel reads the engine's files and fills t.RouteModel and the unit prefixes.
+func collectRouteModel(t *graph.ConfigHosts, root string, files []string, modFiles map[string][]string, moduleDir func(string) string) {
+	lx := lexicon.Default()
+	b := &routeBuilder{lx: lx, m: &graph.RouteModel{}, nodes: map[string]int{}, files: map[string]*routeFile{},
+		typeNodes: map[string][]int{}, funcNodes: map[string][]int{}, funcDecls: map[string][]funcDecl{}, impls: map[string][]implInfo{},
+		defaults: map[string]string{}, varsOf: map[string][]int{}, noted: map[string]bool{},
+		notes: func(fw, file, reason string) { t.NoteRoute(fw, file, reason) }}
+	fileSet := map[string]bool{}
+	for _, p := range files {
+		fileSet[p] = true
+	}
+	var engine []string
+	for _, p := range files {
+		if lx.EngineFile(p) && isRouteScanned(p) {
+			engine = append(engine, p)
+		}
+	}
+	for _, p := range engine {
+		raw, ok := readSmall(root, p)
+		if !ok {
+			continue
+		}
+		f := lexis.Scan(p, raw, lx)
+		if !f.Known() {
+			continue
+		}
+		rf := &routeFile{path: p, f: f, raw: raw, lines: strings.Split(string(raw), "\n")}
+		b.scanFile(rf, moduleDir(p))
+		b.fsRoutes(rf)
+		// keep only what phase 2 needs
+		rf.f.Toks = nil
+		b.files[p] = rf
+	}
+	b.resolve(t, fileSet)
+	b.units(t, root, files, modFiles, moduleDir)
+	b.m.Mounts = append(b.m.Mounts, b.servletMounts(root, files, moduleDir)...)
+	if len(b.m.Sites) > 0 || len(b.m.Mounts) > 0 {
+		t.RouteModel = b.m
+	}
+}
+
+func (b *routeBuilder) note(file, reason string) {
+	k := file + "\x00" + reason
+	if b.noted[k] {
+		return
+	}
+	b.noted[k] = true
+	b.notes("routes", file, reason)
+}
+
+func (b *routeBuilder) typeNode(rf *routeFile, s lexis.Scope) int {
+	return b.node(rf.path+"#type#"+itoaR(s.ID), graph.RouteNode{File: rf.path, Kind: "type", Name: s.Name})
+}
+
+func (b *routeBuilder) funcNode(rf *routeFile, id int) int {
+	s := rf.f.Scopes[id]
+	return b.node(rf.path+"#func#"+itoaR(id), graph.RouteNode{File: rf.path, Kind: "func", Name: rf.funcName(s)})
+}
+
+func (b *routeBuilder) varNode(rf *routeFile, declScope int, name string) int {
+	key := rf.path + "#var#" + itoaR(declScope) + "#" + name
+	if id, ok := b.nodes[key]; ok {
+		return id
+	}
+	id := b.node(key, graph.RouteNode{File: rf.path, Kind: "var", Name: name})
+	b.varsOf[rf.path] = append(b.varsOf[rf.path], id)
+	return id
+}
+
+func (b *routeBuilder) fileNode(rf *routeFile) int {
+	return b.node(rf.path+"#file", graph.RouteNode{File: rf.path, Kind: "file"})
+}
+
+// findDecl finds the assignment that declares name in the scope chain of scope.
+func (rf *routeFile) findDecl(scope int, name string) (int, bool) {
+	for _, s := range rf.chain(scope) {
+		for _, a := range rf.f.Assigns {
+			if a.Name == name && a.Recv == "" && a.Scope == s && (a.Kind == "decl" || a.Kind == "assign") {
+				return s, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// ctx is the scope a call lives in: the variable its receiver names when the
+// file declares it, else the region it stands in, else the function around it.
+func (b *routeBuilder) ctx(rf *routeFile, c lexis.Call) int {
+	if len(c.Callee) >= 2 {
+		if ds, ok := rf.findDecl(c.Scope, c.Callee[0]); ok {
+			return b.varNode(rf, ds, c.Callee[0])
+		}
+	}
+	if r := rf.regionAt(c); r >= 0 {
+		return r
+	}
+	return b.funcCtx(rf, c.Scope)
+}
+
+func (b *routeBuilder) funcCtx(rf *routeFile, scope int) int {
+	if fs := rf.enclosing(scope, lexis.ScopeFunc); fs >= 0 {
+		return b.funcNode(rf, fs)
+	}
+	return b.fileNode(rf)
+}
+
+// regionAt finds the innermost region a call stands in.
+func (rf *routeFile) regionAt(c lexis.Call) int {
+	best, bestStart := -1, -1
+	for _, s := range rf.chain(c.Scope) {
+		for _, r := range rf.regions {
+			if r.scope == s && r.start > bestStart && r.start < c.Off {
+				best, bestStart = r.node, r.start
+			}
+		}
+	}
+	for _, r := range rf.regions {
+		if r.scope < 0 && c.Off >= r.start && c.Off < r.end && r.start > bestStart {
+			best, bestStart = r.node, r.start
+		}
+	}
+	return best
+}
+
+func (rf *routeFile) lineEndOff(line int) int {
+	off := 0
+	for i := 0; i < line && i < len(rf.lines); i++ {
+		off += len(rf.lines[i]) + 1
+	}
+	if off > len(rf.raw) {
+		off = len(rf.raw)
+	}
+	return off
+}
+
+func (b *routeBuilder) scanFile(rf *routeFile, module string) {
+	f := rf.f
+	lx := b.lx
+	annotsOf := map[int][]lexis.Annot{}
+	for _, a := range f.Annots {
+		if a.Target >= 0 {
+			annotsOf[a.Target] = append(annotsOf[a.Target], a)
+		}
+	}
+	// text of the file's default export
+	if m := regexp.MustCompile(`(?m)^\s*(?:export\s+default|module\.exports\s*=)\s+(\w+)\s*;?\s*$`).FindSubmatch(f.Masked()); m != nil {
+		b.defaults[rf.path] = string(m[1])
+	}
+	// 1. types
+	typeOf := map[int]int{}
+	for _, s := range f.Scopes {
+		if s.Kind != lexis.ScopeType || s.Name == "" {
+			continue
+		}
+		id := b.typeNode(rf, s)
+		typeOf[s.ID] = id
+		b.typeNodes[s.Name] = append(b.typeNodes[s.Name], id)
+		for _, a := range annotsOf[s.ID] {
+			if lx.RouteWord("path_annots", a.Name) {
+				if p := b.annotPath(rf, a); p != nil && b.m.Nodes[id].Own == nil {
+					b.m.Nodes[id].Own = p
+					b.m.Nodes[id].OwnSite = rf.site(a.Line)
+				}
+			}
+			if a.Name == "ApplicationPath" || b.unitAnnot(a.Name) {
+				if p := b.annotPath(rf, a); p != nil {
+					b.appPaths = append(b.appPaths, unitValue{module: module, path: *p, site: rf.site(a.Line)})
+				}
+			}
+			b.ctrlVersion(rf, a, s)
+		}
+		if !s.Interface {
+			for _, sup := range supertypes(f, s) {
+				im := implInfo{file: rf.path, methods: map[string]graph.PrefixSite{}}
+				for _, ms := range f.Scopes {
+					if ms.Kind == lexis.ScopeFunc && ms.Parent == s.ID && ms.Name != "" {
+						im.methods[ms.Name] = rf.site(ms.Line)
+					}
+				}
+				b.impls[sup] = append(b.impls[sup], im)
+			}
+		}
+	}
+	// 2. functions are declared by name
+	for _, s := range f.Scopes {
+		if s.Kind == lexis.ScopeFunc {
+			if n := rf.funcName(s); n != "" {
+				b.funcDecls[n] = append(b.funcDecls[n], funcDecl{file: rf.path, scope: s.ID, node: -1})
+			}
+		}
+	}
+	b.unitCalls(rf)
+	// 3. regions of mounting calls, assignments that make scopes
+	b.assigns(rf)
+	var order []int
+	for i, c := range f.Calls {
+		if !c.Decl && lx.RouteWord("mount_callers", c.Name()) {
+			order = append(order, i)
+		}
+	}
+	// outermost first, so an inner call finds its region
+	sort.SliceStable(order, func(i, j int) bool { return f.Calls[order[i]].Off < f.Calls[order[j]].Off })
+	mountAt := map[int]int{}
+	for _, ci := range order {
+		c := f.Calls[ci]
+		if n, ok := b.mountCall(rf, c); ok {
+			mountAt[ci] = n
+		}
+	}
+	// 4. annotation sites
+	for _, s := range f.Scopes {
+		if s.Kind != lexis.ScopeFunc {
+			continue
+		}
+		b.methodSite(rf, s, annotsOf[s.ID], typeOf)
+	}
+	// annotations of a method that has no scope of its own (an expression-bodied function)
+	orphans := map[int][]lexis.Annot{}
+	for _, a := range f.Annots {
+		if a.Target >= 0 || !(lx.RouteVerbOfAnnot(a.Name) != "" || lx.RouteWord("path_annots", a.Name)) {
+			continue
+		}
+		ts := -1
+		for _, s := range f.Scopes {
+			if s.Kind == lexis.ScopeType && s.Line <= a.Line && a.Line <= s.EndLine && (ts < 0 || s.Line >= f.Scopes[ts].Line) {
+				ts = s.ID
+			}
+		}
+		if ts < 0 {
+			continue
+		}
+		for ci, c := range f.Calls {
+			if c.Decl && c.Scope == ts && c.Line >= a.Line {
+				orphans[ci] = append(orphans[ci], a)
+				break
+			}
+		}
+	}
+	for ci, as := range orphans {
+		c := f.Calls[ci]
+		b.methodSite(rf, lexis.Scope{ID: -1, Parent: c.Scope, Kind: lexis.ScopeFunc, Name: c.Name(), Line: c.Line, EndLine: c.EndLine}, as, typeOf)
+	}
+	b.blockSites(rf)
+	// 5. call sites and plain calls
+	hasRoutes := len(rf.regions) > 0
+	var plain []lexis.Call
+	for i, c := range f.Calls {
+		if c.Decl || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] {
+			continue
+		}
+		if _, isMount := mountAt[i]; isMount && !b.alsoSite(c) {
+			continue
+		}
+		if b.callSite(rf, c) {
+			hasRoutes = true
+			continue
+		}
+		plain = append(plain, c)
+	}
+	if hasRoutes {
+		for _, c := range plain {
+			if lx.IsControlKeyword(c.Name()) || len(c.Name()) < 3 {
+				continue
+			}
+			b.plain = append(b.plain, plainCall{file: rf.path, name: c.Name(), from: b.ctx(rf, c), site: rf.site(c.Line)})
+		}
+	}
+}
+
+func (b *routeBuilder) unitAnnot(name string) bool {
+	for _, a := range b.lx.Routes.UnitPrefix.Annots {
+		if a.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// alsoSite: a mounting call that also registers a route (route('POST', '/x', h)).
+func (b *routeBuilder) alsoSite(c lexis.Call) bool { return b.lx.RouteWord("verb_arg_calls", c.Name()) }
+
+// assigns reads the scopes variables are: a constructor with a prefix option,
+// a call that gives the prefix of its result, a variable derived from another.
+func (b *routeBuilder) assigns(rf *routeFile) {
+	f := rf.f
+	lx := b.lx
+	for _, a := range f.Assigns {
+		if a.Recv != "" || (a.Kind != "decl" && a.Kind != "assign") || a.Expr == "" {
+			continue
+		}
+		end := a.ExprOff + len(a.Expr)
+		for _, c := range f.Calls {
+			if c.Decl || c.Off < a.ExprOff || c.Off >= end {
+				continue
+			}
+			name := c.Name()
+			switch {
+			case lx.RouteWord("own_prefix_calls", name):
+				for _, arg := range c.Args {
+					if p := b.pathOfArg(rf, arg); p != nil {
+						n := b.varNode(rf, a.Scope, a.Name)
+						b.m.Nodes[n].Own, b.m.Nodes[n].OwnSite = p, rf.site(c.Line)
+						break
+					}
+				}
+			case lx.RouteWord("derive_calls", name) && len(c.Callee) >= 2:
+				var p *graph.RoutePath
+				for _, arg := range c.Args {
+					if p = b.pathOfArg(rf, arg); p != nil {
+						break
+					}
+				}
+				if ds, ok := rf.findDecl(a.Scope, c.Callee[0]); ok {
+					b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: b.varNode(rf, ds, c.Callee[0]), To: b.varNode(rf, a.Scope, a.Name), Prefix: p, Site: rf.site(c.Line)})
+				}
+			default:
+				for _, arg := range c.Args {
+					if p := b.prefixOption(rf, arg); p != nil {
+						n := b.varNode(rf, a.Scope, a.Name)
+						b.m.Nodes[n].Own, b.m.Nodes[n].OwnSite = p, rf.site(c.Line)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// prefixOption reads a prefix passed as an option: `{prefix: '/x'}`, `prefix="/x"`.
+func (b *routeBuilder) prefixOption(rf *routeFile, arg lexis.Arg) *graph.RoutePath {
+	keys := b.lx.Routes.ScopePrefixArgs
+	if arg.Name != "" {
+		for _, k := range keys {
+			if k == arg.Name {
+				return b.pathOfText(rf, arg, arg.Text)
+			}
+		}
+		return nil
+	}
+	t := strings.TrimSpace(arg.Text)
+	if strings.HasPrefix(t, "{") {
+		if v, ex, ok := objectKey(t, keys); ok && !ex && strings.HasPrefix(v, "/") {
+			return &graph.RoutePath{Text: v, File: rf.path, Line: arg.Line}
+		}
+	}
+	return nil
+}
+
+// mountCall makes the region of a mounting call and the mounts of the routers it names.
+func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
+	if len(c.Args) == 0 && !b.hasBlock(rf, c) {
+		return 0, false
+	}
+	if b.lx.RouteWord("verb_arg_calls", c.Name()) && b.verbArgSite(rf, c) {
+		return 0, false
+	}
+	var prefix *graph.RoutePath
+	for _, arg := range c.Args {
+		if p := b.pathOfArg(rf, arg); p != nil && (strings.HasPrefix(p.Text, "/") || p.Text == "" && !p.Expr) {
+			prefix = p
+			break
+		}
+	}
+	if prefix == nil {
+		for _, arg := range c.Args {
+			if p := b.prefixOption(rf, arg); p != nil {
+				prefix = p
+				break
+			}
+		}
+	}
+	if prefix == nil && len(c.Args) > 1 {
+		// an identifier in the prefix position: a constant that reads as a path, else no prefix
+		first := strings.TrimSpace(c.Args[0].Text)
+		if refName(first) != "" && !strings.Contains(first, "(") {
+			prefix = &graph.RoutePath{Text: first, Expr: true, Guess: true, File: rf.path, Line: c.Args[0].Line}
+		}
+	}
+	blk := b.blockScope(rf, c)
+	if prefix == nil && blk < 0 && len(c.Callee) < 2 {
+		return 0, false
+	}
+	from := b.mountFrom(rf, c)
+	node := b.node(rf.path+"#region#"+itoaR(c.Off), graph.RouteNode{File: rf.path, Kind: "region", Name: c.Name()})
+	b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: from, To: node, Prefix: prefix, Site: rf.site(c.Line)})
+	start := c.End
+	if len(c.Args) > 0 {
+		start = c.Args[0].Off
+	}
+	end := c.End
+	reg := routeRegion{node: node, scope: -1, start: start, end: end}
+	rf.regions = append(rf.regions, reg)
+	if blk >= 0 {
+		rf.regions = append(rf.regions, routeRegion{node: node, scope: blk, start: c.Off, end: rf.lineEndOff(rf.f.Scopes[blk].EndLine)})
+	}
+	for ai, arg := range c.Args {
+		if ai == 0 && prefix != nil && prefix.Guess {
+			continue
+		}
+		if name := refName(arg.Text); name != "" {
+			b.pending = append(b.pending, routeRef{file: rf.path, from: node, name: name, site: rf.site(c.Line)})
+		}
+	}
+	return node, true
+}
+
+var requireRe = regexp.MustCompile(`^require\(\s*['"]([^'"]*)['"]\s*\)(?:\s*\.\s*\w+)?$`)
+
+var refRe = regexp.MustCompile(`^(?:new\s+)?([A-Za-z_$][\w$]*)(?:\s*\.\s*[\w$]+)*\s*(?:\(\s*\))?$`)
+
+// refName is the root identifier of an argument that only names something.
+func refName(text string) string {
+	t := strings.TrimSpace(text)
+	if m := refRe.FindStringSubmatch(t); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func (b *routeBuilder) hasBlock(rf *routeFile, c lexis.Call) bool { return b.blockScope(rf, c) >= 0 }
+
+// blockScope finds the trailing block of a call: a function scope named like the
+// call that opens on the call's line, or a block scope that opens on its last line.
+func (b *routeBuilder) blockScope(rf *routeFile, c lexis.Call) int {
+	for _, s := range rf.f.Scopes {
+		if s.Parent != c.Scope || s.Kind != lexis.ScopeFunc && s.Kind != lexis.ScopeBlock {
+			continue
+		}
+		if s.Kind == lexis.ScopeFunc && s.Name == c.Name() && s.Line == c.Line {
+			return s.ID
+		}
+	}
+	return -1
+}
+
+func (b *routeBuilder) mountFrom(rf *routeFile, c lexis.Call) int {
+	if len(c.Callee) >= 2 {
+		if ds, ok := rf.findDecl(c.Scope, c.Callee[0]); ok {
+			return b.varNode(rf, ds, c.Callee[0])
+		}
+	}
+	if r := rf.regionAt(c); r >= 0 {
+		return r
+	}
+	return b.funcCtx(rf, c.Scope)
+}
+
+// verbArgSite reads route('POST', '/x', h): the verb word and the path stand in the arguments.
+func (b *routeBuilder) verbArgSite(rf *routeFile, c lexis.Call) bool {
+	var verb string
+	var p *graph.RoutePath
+	for _, arg := range c.Args {
+		if v, interp, ok := rf.strOf(arg); ok && !interp {
+			if w := b.lx.RouteVerb(strings.ToUpper(v)); w != "" && verb == "" && v != "" && strings.ToUpper(v) == v {
+				verb = w
+				continue
+			}
+		}
+		if p == nil {
+			if q := b.pathOfArg(rf, arg); shapedPath(q, 2) && q.Text != "" {
+				p = q
+			}
+		}
+	}
+	return verb != "" && p != nil
+}
+
+func (b *routeBuilder) addSite(rf *routeFile, c lexis.Call, verbs []string, p *graph.RoutePath, line int) {
+	b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: line, Text: rf.lineText(line), Node: b.ctx(rf, c),
+		Verbs: uniqStrings(verbs), Local: p, Registrar: c.Name()})
+}
+
+// callSite reads a call as a registration site.
+func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
+	lx := b.lx
+	name := c.Name()
+	if len(c.Callee) >= 2 && lx.CallWord("non_client", c.Callee[0]) {
+		return false
+	}
+	// route('POST', '/x', h)
+	if lx.RouteWord("verb_arg_calls", name) {
+		var verb string
+		var p *graph.RoutePath
+		for _, arg := range c.Args {
+			if v, interp, ok := rf.strOf(arg); ok && !interp {
+				if w := lx.RouteVerb(v); w != "" && verb == "" && v != "" && !strings.Contains(v, "/") {
+					verb = w
+					continue
+				}
+			}
+			if p == nil {
+				if q := b.pathOfArg(rf, arg); shapedPath(q, 2) && q.Text != "" {
+					p = q
+				}
+			}
+		}
+		if verb != "" && p != nil {
+			b.addSite(rf, c, []string{verb}, p, c.Line)
+			return true
+		}
+	}
+	// route({ method: 'GET', url: '/x' })
+	if lx.RouteWord("verb_arg_calls", name) || lx.RouteWord("route_head_calls", name) {
+		for _, arg := range c.Args {
+			t := strings.TrimSpace(arg.Text)
+			if !strings.HasPrefix(t, "{") {
+				continue
+			}
+			pv, pe, pok := objectKey(t, lx.Routes.RouteObjectKeys.Path)
+			mv, _, mok := objectKey(t, lx.Routes.RouteObjectKeys.Method)
+			if pok && mok && !pe {
+				var verbs []string
+				for _, w := range wordRe2.FindAllString(mv, -1) {
+					if v := lx.RouteVerb(w); v != "" {
+						verbs = append(verbs, v)
+					}
+				}
+				if len(verbs) > 0 {
+					b.addSite(rf, c, verbs, &graph.RoutePath{Text: pv, File: rf.path, Line: arg.Line}, c.Line)
+					return true
+				}
+			}
+		}
+	}
+	verb := lx.RouteVerb(name)
+	if verb == "" {
+		return false
+	}
+	// a verb call with a path of its own
+	for _, arg := range c.Args[:min(len(c.Args), 1)] {
+		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) {
+			b.addSite(rf, c, []string{verb}, p, c.Line)
+			return true
+		}
+	}
+	// a chained verb of a route head: route('/x').get(h).post(h)
+	if c.Chained {
+		if p, ok := b.headPath(rf, c); ok {
+			b.addSite(rf, c, []string{verb}, p, c.Line)
+			return true
+		}
+	}
+	return false
+}
+
+// headPath finds the route head a chained call hangs on.
+func (b *routeBuilder) headPath(rf *routeFile, c lexis.Call) (*graph.RoutePath, bool) {
+	pos := c.Off - 1
+	for depth := 0; depth < 8; depth++ {
+		for pos >= 0 && (rf.raw[pos] == ' ' || rf.raw[pos] == '\n' || rf.raw[pos] == '\t' || rf.raw[pos] == '\r' || rf.raw[pos] == '.') {
+			pos--
+		}
+		if pos < 0 {
+			return nil, false
+		}
+		var prev *lexis.Call
+		for i := range rf.f.Calls {
+			if rf.f.Calls[i].End == pos+1 {
+				prev = &rf.f.Calls[i]
+			}
+		}
+		if prev == nil {
+			return nil, false
+		}
+		if b.lx.RouteWord("route_head_calls", prev.Name()) && len(prev.Args) > 0 {
+			if p := b.pathOfArg(rf, prev.Args[0]); shapedPath(p, 2) {
+				return p, true
+			}
+			return nil, false
+		}
+		if b.lx.RouteVerb(prev.Name()) == "" {
+			return nil, false
+		}
+		pos = prev.Off - 1
+	}
+	return nil, false
+}
+
+// methodSite reads the annotations of a method as a registration.
+func (b *routeBuilder) methodSite(rf *routeFile, s lexis.Scope, annots []lexis.Annot, typeOf map[int]int) {
+	lx := b.lx
+	ts := rf.enclosing(s.Parent, lexis.ScopeType)
+	node := -1
+	var tscope lexis.Scope
+	if ts >= 0 {
+		node = typeOf[ts]
+		tscope = rf.f.Scopes[ts]
+	}
+	name := rf.funcName(s)
+	if node < 0 {
+		return
+	}
+	var verbs []string
+	var pathAnnot *lexis.Annot
+	var verbAnnot *lexis.Annot
+	var p *graph.RoutePath
+	annotName := ""
+	for i := range annots {
+		a := annots[i]
+		if v := lx.RouteVerbOfAnnot(a.Name); v != "" {
+			verbs = append(verbs, v)
+			if verbAnnot == nil {
+				verbAnnot = &annots[i]
+			}
+			if q := b.annotPath(rf, a); q != nil && p == nil {
+				p = q
+				pathAnnot = &annots[i]
+			}
+			continue
+		}
+		if lx.RouteWord("path_annots", a.Name) {
+			verbs = append(verbs, b.annotVerbs(a)...)
+			if q := b.annotPath(rf, a); q != nil && p == nil {
+				p = q
+				pathAnnot = &annots[i]
+			}
+			annotName = a.Name
+			if verbAnnot == nil && pathAnnot == nil {
+				pathAnnot = &annots[i]
+			}
+		}
+	}
+	for _, a := range rf.f.Annots {
+		if a.Target == ts && lx.RouteWord("path_annots", a.Name) && annotName == "" && a.Name != "Controller" {
+			annotName = a.Name
+		}
+	}
+	line := s.Line
+	if pathAnnot != nil {
+		line = pathAnnot.Line
+	} else if verbAnnot != nil {
+		line = verbAnnot.Line
+	}
+	if len(annots) == 0 || (verbAnnot == nil && pathAnnot == nil) {
+		// a method whose name states the verb: it serves the path of its type
+		if v := lx.RouteVerbMethod(name); v != "" && !tscope.Interface {
+			b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: s.Line, Text: rf.lineText(s.Line), Node: node, Verbs: []string{v}, NeedsMount: true, Registrar: name})
+		}
+		return
+	}
+	if annotName == "" && verbAnnot != nil {
+		annotName = verbAnnot.Name
+	}
+	verbs = uniqStrings(verbs)
+	if len(verbs) == 0 && p == nil {
+		return
+	}
+	site := graph.RouteSite{File: rf.path, Line: line, Text: rf.lineText(line), Node: node, Verbs: verbs, Local: p, Registrar: annotName, Annot: annotName}
+	idx := len(b.m.Sites)
+	b.m.Sites = append(b.m.Sites, site)
+	pm := pendingMethod{site: idx, node: node, name: name, typeNm: tscope.Name, iface: tscope.Interface, body: !s.BodyLess, path: p}
+	if len(verbs) == 0 {
+		pm.locate = true
+		pm.ret = returnType(rf, s)
+		if p != nil {
+			pm.psite = rf.site(line)
+		}
+	}
+	b.methods = append(b.methods, pm)
+	if p != nil && strings.Contains(p.Text, "${") {
+		b.proseSite = nil
+	}
+	// a method of a mapped type: version annotations of methods
+	for _, a := range annots {
+		if a.Name == lx.Routes.UnitPrefix.Versioning.MethodAnnot && lx.Routes.UnitPrefix.Versioning.MethodAnnot != "" {
+			b.ctrlVers = append(b.ctrlVers, ctrlVersion{file: rf.path, hasMethod: true})
+		}
+	}
+}
+
+var modifierSet = map[string]bool{"public": true, "private": true, "protected": true, "static": true, "final": true, "abstract": true, "default": true, "synchronized": true, "suspend": true, "open": true, "override": true}
+
+// returnType is the type a method declares it returns (Java: the word before the
+// name; Kotlin: after the parameter list).
+func returnType(rf *routeFile, s lexis.Scope) string {
+	line := rf.lineText(s.Line)
+	name := rf.funcName(s)
+	i := strings.Index(line, name+"(")
+	if i < 0 {
+		return ""
+	}
+	before := strings.Fields(strings.NewReplacer("<", " <", ">", "> ").Replace(line[:i]))
+	for j := len(before) - 1; j >= 0; j-- {
+		w := before[j]
+		if modifierSet[w] || strings.HasPrefix(w, "@") || w == "fun" {
+			continue
+		}
+		w = strings.Trim(w, "<>,?")
+		if k := strings.LastIndex(w, "<"); k >= 0 {
+			w = w[k+1:]
+		}
+		if k := strings.LastIndex(w, "."); k >= 0 {
+			w = w[k+1:]
+		}
+		return strings.Trim(w, "<>,?[]")
+	}
+	return ""
+}
+
+func (b *routeBuilder) ctrlVersion(rf *routeFile, a lexis.Annot, s lexis.Scope) {
+	v := b.lx.Routes.UnitPrefix.Versioning
+	if v.TypeAnnotKey == "" || !b.lx.RouteWord("path_annots", a.Name) {
+		return
+	}
+	cv := ctrlVersion{file: rf.path, site: rf.site(a.Line)}
+	for _, arg := range a.Args {
+		if val, _, ok := objectKey(arg.Text, []string{v.TypeAnnotKey}); ok {
+			cv.versions = append(cv.versions, val)
+		} else if strings.Contains(arg.Text, v.TypeAnnotKey) && strings.Contains(arg.Text, "[") {
+			cv.versions = append(cv.versions, "[]")
+		}
+	}
+	b.ctrlVers = append(b.ctrlVers, cv)
+}
+
+// resolve joins the references across files.
+func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
+	m := b.m
+	implemented := func(name string) bool { return len(b.impls[name]) > 0 }
+	for _, pm := range b.methods {
+		s := &m.Sites[pm.site]
+		if pm.iface {
+			if !implemented(pm.typeNm) {
+				s.Client = !pm.body
+			} else if ims := b.impls[pm.typeNm]; len(ims) > 0 {
+				var hit []graph.PrefixSite
+				for _, im := range ims {
+					if st, ok := im.methods[pm.name]; ok {
+						hit = append(hit, st)
+					}
+				}
+				if len(hit) == 1 {
+					h := hit[0]
+					s.Serve = &h
+				}
+			}
+		}
+		if pm.locate {
+			if cands := b.typeNodes[pm.ret]; len(cands) == 1 && pm.ret != "" && pm.ret != pm.typeNm {
+				if pm.path != nil || true {
+					m.Mounts = append(m.Mounts, graph.RouteMount{From: pm.node, To: cands[0], Prefix: pm.path, Site: graph.PrefixSite{File: s.File, Line: s.Line, Text: s.Text}})
+				}
+				s.Client = true // a locator is no route of its own
+				s.Verbs = nil
+				s.Registrar = "locator"
+			}
+		}
+	}
+	// references inside mounting calls
+	for _, r := range b.pending {
+		if to, ok := b.refTarget(r); ok && to != r.from {
+			m.Mounts = append(m.Mounts, graph.RouteMount{From: r.from, To: to, Site: r.site})
+		}
+	}
+	// calls of functions that register routes
+	hasSites := map[int]bool{}
+	for _, s := range m.Sites {
+		hasSites[s.Node] = true
+	}
+	for _, mt := range m.Mounts {
+		hasSites[mt.To] = hasSites[mt.To] || false
+	}
+	for _, pc := range b.plain {
+		decls := b.funcDecls[pc.name]
+		if len(decls) != 1 {
+			continue
+		}
+		d := decls[0]
+		rf := b.files[d.file]
+		if rf == nil {
+			continue
+		}
+		key := d.file + "#func#" + itoaR(d.scope)
+		to, ok := b.nodes[key]
+		if !ok || to == pc.from || !(hasSites[to] || b.hasRegionIn(to)) {
+			continue
+		}
+		m.Mounts = append(m.Mounts, graph.RouteMount{From: pc.from, To: to, Site: pc.site})
+	}
+	// a Client type is out: every site of a client scope
+	for i := range m.Sites {
+		if m.Nodes[m.Sites[i].Node].Kind == "type" && false {
+			m.Sites[i].Client = true
+		}
+	}
+}
+
+func (b *routeBuilder) hasRegionIn(node int) bool {
+	for _, mt := range b.m.Mounts {
+		if mt.From == node {
+			return true
+		}
+	}
+	return false
+}
+
+var jsExtsR = []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
+
+func (b *routeBuilder) importFile(from, spec string) string {
+	if !strings.HasPrefix(spec, ".") {
+		return ""
+	}
+	p := path.Clean(path.Join(path.Dir(from), spec))
+	stem := p
+	if e := path.Ext(p); e == ".js" || e == ".mjs" || e == ".cjs" || e == ".jsx" {
+		stem = strings.TrimSuffix(p, e)
+	}
+	cands := []string{p}
+	for _, e := range jsExtsR {
+		cands = append(cands, stem+e)
+	}
+	for _, e := range jsExtsR {
+		cands = append(cands, path.Join(p, "index"+e))
+	}
+	for _, c := range cands {
+		if _, ok := b.files[c]; ok {
+			return c
+		}
+	}
+	return ""
+}
+
+// refTarget finds the scope a name inside a mounting call refers to.
+func (b *routeBuilder) refTarget(r routeRef) (int, bool) {
+	rf := b.files[r.file]
+	if rf == nil {
+		return 0, false
+	}
+	// a variable of the file; one bound to a module is that module's router
+	for _, a := range rf.f.Assigns {
+		if a.Name == r.name && a.Recv == "" && (a.Kind == "decl" || a.Kind == "assign") {
+			if m := requireRe.FindStringSubmatch(strings.TrimSpace(a.Expr)); m != nil {
+				if tf := b.importFile(r.file, m[1]); tf != "" {
+					return b.exportNode(tf, r.name)
+				}
+				return 0, false
+			}
+			if n, ok := b.funcBound(rf, a.Name); ok {
+				return n, true
+			}
+			return b.varNode(rf, a.Scope, a.Name), true
+		}
+	}
+	// an import
+	for _, im := range rf.f.Imports {
+		for _, n := range im.Names {
+			if n != r.name {
+				continue
+			}
+			if tf := b.importFile(r.file, im.Path); tf != "" {
+				return b.exportNode(tf, r.name)
+			}
+		}
+	}
+	if tn := b.typeNodes[r.name]; len(tn) == 1 {
+		return tn[0], true
+	}
+	if d := b.funcDecls[r.name]; len(d) == 1 {
+		key := d[0].file + "#func#" + itoaR(d[0].scope)
+		if id, ok := b.nodes[key]; ok {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// exportNode picks the router scope a file exports.
+func (b *routeBuilder) exportNode(file, local string) (int, bool) {
+	if rf := b.files[file]; rf != nil {
+		if n, ok := b.funcBound(rf, local); ok {
+			return n, true
+		}
+	}
+	vars := b.varsOf[file]
+	var live []int
+	for _, v := range vars {
+		if b.nodeUsed(v) {
+			live = append(live, v)
+		}
+	}
+	if d := b.defaults[file]; d != "" {
+		for _, v := range live {
+			if b.m.Nodes[v].Name == d {
+				return v, true
+			}
+		}
+	}
+	for _, v := range live {
+		if b.m.Nodes[v].Name == local {
+			return v, true
+		}
+	}
+	if len(live) == 1 {
+		return live[0], true
+	}
+	if len(live) > 1 {
+		b.note(file, "the file holds several routers and the import does not say which; no prefix applied")
+	}
+	return 0, false
+}
+
+func (b *routeBuilder) nodeUsed(n int) bool {
+	for _, s := range b.m.Sites {
+		if s.Node == n {
+			return true
+		}
+	}
+	for _, mt := range b.m.Mounts {
+		if mt.From == n {
+			return true
+		}
+	}
+	return false
+}
+
+// blockSites reads `get { ... }` inside a region: a verb word that opens a block and has no path
+// of its own serves the path of the region.
+func (b *routeBuilder) blockSites(rf *routeFile) {
+	toks := rf.f.Toks
+	for i := 1; i+1 < len(toks); i++ {
+		t := toks[i]
+		if t.Kind != lexis.Ident || toks[i+1].Kind != lexis.Punct || toks[i+1].Text != "{" || toks[i+1].Line != t.Line {
+			continue
+		}
+		verb := b.lx.RouteVerb(t.Text)
+		if verb == "" || verb == "ANY" {
+			continue
+		}
+		p := toks[i-1]
+		if p.Line == t.Line && !(p.Kind == lexis.Punct && (p.Text == "{" || p.Text == "}" || p.Text == ";")) {
+			continue
+		}
+		c := lexis.Call{Callee: []string{t.Text}, Scope: scopeAtLine(rf.f, t.Line), Off: t.Off, Line: t.Line}
+		if r := rf.regionAt(c); r < 0 {
+			continue
+		}
+		b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: t.Line, Text: rf.lineText(t.Line), Node: b.ctx(rf, c), Verbs: []string{verb}, Registrar: t.Text})
+	}
+}
+
+func scopeAtLine(f *lexis.File, line int) int {
+	best, span := 0, 1<<30
+	for _, s := range f.Scopes {
+		if s.Line <= line && line <= s.EndLine && s.EndLine-s.Line <= span {
+			best, span = s.ID, s.EndLine-s.Line
+		}
+	}
+	return best
+}
+
+// filesImporting keeps the files that import a module whose path holds one of the markers.
+func (b *routeBuilder) filesImporting(files, markers []string) []string {
+	if len(markers) == 0 {
+		return files
+	}
+	var out []string
+	for _, f := range files {
+		rf := b.files[f]
+		if rf == nil {
+			continue
+		}
+		ok := false
+		for _, im := range rf.f.Imports {
+			for _, mk := range markers {
+				if strings.Contains(im.Path, mk) {
+					ok = true
+				}
+			}
+		}
+		if ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// funcBound finds the function a name is: `function name() {}`, or a name bound to a function expression.
+func (b *routeBuilder) funcBound(rf *routeFile, name string) (int, bool) {
+	if n, ok := b.defaultFunc(rf, name); ok {
+		return n, true
+	}
+	for _, s := range rf.f.Scopes {
+		if s.Kind == lexis.ScopeFunc && s.Parent == 0 && rf.funcName(s) == name {
+			return b.funcNode(rf, s.ID), true
+		}
+	}
+	for _, a := range rf.f.Assigns {
+		if a.Name != name || a.Recv != "" || a.Scope != 0 || a.Kind != "decl" {
+			continue
+		}
+		for _, s := range rf.f.Scopes {
+			if s.Kind == lexis.ScopeFunc && s.Parent == a.Scope && s.Name == "" && s.Line >= a.Line && s.Line <= a.EndLine {
+				return b.funcNode(rf, s.ID), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// defaultFunc finds the function a file exports as its default when the importer's name is the file's own
+// choice: `export default async function (f) {}`.
+func (b *routeBuilder) defaultFunc(rf *routeFile, name string) (int, bool) {
+	for _, s := range rf.f.Scopes {
+		if s.Kind != lexis.ScopeFunc || s.Parent != 0 {
+			continue
+		}
+		lt := strings.TrimSpace(rf.lineText(s.Line))
+		if (strings.HasPrefix(lt, "export default function") || strings.HasPrefix(lt, "export default async function")) && (s.Name == "" || s.Name == name || rf.funcName(s) == name || b.defaults[rf.path] == "") {
+			return b.funcNode(rf, s.ID), true
+		}
+	}
+	return 0, false
+}

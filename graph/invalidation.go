@@ -4,25 +4,25 @@ import "github.com/alexdx2/chronicle-core/store"
 
 // InvalidateResult is returned by InvalidateChanged.
 type InvalidateResult struct {
-	StaleEvidence    int                `json:"stale_evidence"`
-	AffectedEdges    int                `json:"affected_edges"`
-	AffectedNodes    int                `json:"affected_nodes"`
-	FilesToRescan    []string           `json:"files_to_rescan"`
-	AutoVerified     []VerifyFileResult `json:"auto_verified,omitempty"`
-	NeedsClaude      []string           `json:"needs_claude,omitempty"`
+	StaleEvidence int                `json:"stale_evidence"`
+	AffectedEdges int                `json:"affected_edges"`
+	AffectedNodes int                `json:"affected_nodes"`
+	FilesToRescan []string           `json:"files_to_rescan"`
+	AutoVerified  []VerifyFileResult `json:"auto_verified,omitempty"`
+	NeedsClaude   []string           `json:"needs_claude,omitempty"`
 }
 
 // FinalizeResult is returned by FinalizeIncrementalScan.
 type FinalizeResult struct {
-	ScanStatus         string              `json:"scan_status"` // clean, review_required, incomplete
-	Revalidated        int                 `json:"revalidated"`
-	StillStale         int                 `json:"still_stale"`
-	Contradicted       int                 `json:"contradicted"`
-	EdgesStatusChanged int                 `json:"edges_status_changed"`
-	UncoveredFiles     []UncoveredFile     `json:"uncovered_files,omitempty"`
-	NeedsReviewEdges   []NeedsReviewEdge   `json:"needs_review_edges,omitempty"`
-	RejectedEvidence   []RejectedEvidence  `json:"rejected_evidence,omitempty"`
-	Obligations        ObligationSummary   `json:"obligations"`
+	ScanStatus         string             `json:"scan_status"` // clean, review_required, incomplete
+	Revalidated        int                `json:"revalidated"`
+	StillStale         int                `json:"still_stale"`
+	Contradicted       int                `json:"contradicted"`
+	EdgesStatusChanged int                `json:"edges_status_changed"`
+	UncoveredFiles     []UncoveredFile    `json:"uncovered_files,omitempty"`
+	NeedsReviewEdges   []NeedsReviewEdge  `json:"needs_review_edges,omitempty"`
+	RejectedEvidence   []RejectedEvidence `json:"rejected_evidence,omitempty"`
+	Obligations        ObligationSummary  `json:"obligations"`
 }
 
 // RejectedEvidence is evidence that failed verification at creation time.
@@ -46,9 +46,9 @@ type UncoveredFile struct {
 
 // NeedsReviewEdge is an edge that lost all valid evidence.
 type NeedsReviewEdge struct {
-	EdgeKey         string `json:"edge_key"`
-	Reason          string `json:"reason"`
-	LastValidRevision int64 `json:"last_valid_revision,omitempty"`
+	EdgeKey           string `json:"edge_key"`
+	Reason            string `json:"reason"`
+	LastValidRevision int64  `json:"last_valid_revision,omitempty"`
 }
 
 // ObligationSummary counts obligation statuses.

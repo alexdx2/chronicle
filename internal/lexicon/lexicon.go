@@ -145,6 +145,7 @@ type Lexicon struct {
 	Generated       GeneratedMarkers  `yaml:"generated_markers"`
 	Values          Values            `yaml:"values"`
 	Calls           Calls             `yaml:"calls"`
+	Routes          Routes            `yaml:"routes"`
 
 	verbOf                              map[string]string
 	callSet                             map[string]map[string]bool
@@ -233,6 +234,24 @@ func Parse(b []byte) (*Lexicon, error) {
 		"base_keys": set(c.BaseSetters.Keys), "ctor_keys": set(c.BaseSetters.CtorKeys), "base_calls": set(c.BaseSetters.Calls),
 		"base_ctors": set(c.BaseSetters.Constructors), "base_clients": set(c.BaseSetters.Clients),
 		"non_client": set(c.NonClientReceivers),
+	}
+	r := &lx.Routes
+	r.sets = map[string]map[string]bool{
+		"engine_exts": set(r.EngineExts), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),
+		"path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
+		"route_head_calls": set(r.RouteHeadCalls), "mount_callers": set(r.MountCallers), "path_wrappers": set(r.PathWrappers),
+		"scope_prefix_args": set(r.ScopePrefixArgs), "derive_calls": set(r.DeriveCalls), "own_prefix_calls": set(r.OwnPrefixCalls),
+	}
+	r.verbWord, r.verbMeth = map[string]string{}, map[string]string{}
+	for v, ws := range r.VerbWords {
+		for _, w := range ws {
+			r.verbWord[w] = strings.ToUpper(v)
+		}
+	}
+	for v, ws := range r.VerbMethods {
+		for _, w := range ws {
+			r.verbMeth[w] = strings.ToUpper(v)
+		}
 	}
 	return &lx, nil
 }
@@ -422,4 +441,196 @@ func (lx *Lexicon) DottedSuffix(list string, names []string) (row string, ok boo
 		}
 	}
 	return "", false
+}
+
+// BuildCond is a condition on the module's build files: all of Has appear and
+// none of Lacks does (a marker is a whole artifact name: `x` does not match `x-y`).
+type BuildCond struct {
+	Has   []string `yaml:"has"`
+	Lacks []string `yaml:"lacks"`
+}
+
+// ConfigKeyRow is one row of routes.unit_prefix.config_keys.
+type ConfigKeyRow struct {
+	Keys        []string  `yaml:"keys"`
+	Layer       string    `yaml:"layer"`
+	Framework   string    `yaml:"framework"`
+	SkipIfBuild BuildCond `yaml:"skip_if_build"`
+	OnlyAnnots  []string  `yaml:"only_annots"`
+	OnlyFiles   []string  `yaml:"only_files"`
+	Exts        []string  `yaml:"exts"`
+}
+
+// UnitAnnot is an annotation that prefixes every route of its module.
+type UnitAnnot struct {
+	Name      string   `yaml:"name"`
+	Layer     string   `yaml:"layer"`
+	Framework string   `yaml:"framework"`
+	Exts      []string `yaml:"exts"`
+}
+
+// UnitCall is a call whose first argument prefixes every route of its application.
+type UnitCall struct {
+	Name       string   `yaml:"name"`
+	Layer      string   `yaml:"layer"`
+	Framework  string   `yaml:"framework"`
+	ExcludeKey string   `yaml:"exclude_key"`
+	Exts       []string `yaml:"exts"`
+}
+
+// Versioning describes a URI version segment.
+type Versioning struct {
+	Call         string   `yaml:"call"`
+	TypeKey      string   `yaml:"type_key"`
+	TypeValues   []string `yaml:"type_values"`
+	PrefixKey    string   `yaml:"prefix_key"`
+	DefaultKey   string   `yaml:"default_key"`
+	TypeAnnotKey string   `yaml:"type_annot_key"`
+	MethodAnnot  string   `yaml:"method_annot"`
+	Framework    string   `yaml:"framework"`
+	Exts         []string `yaml:"exts"`
+}
+
+// UnitFile is a key of a config file that prefixes the routes beside it.
+type UnitFile struct {
+	FilePrefix string   `yaml:"file_prefix"`
+	Key        string   `yaml:"key"`
+	Layer      string   `yaml:"layer"`
+	Framework  string   `yaml:"framework"`
+	Only       string   `yaml:"only"`
+	Exts       []string `yaml:"exts"`
+}
+
+// ServletTable describes a servlet descriptor.
+type ServletTable struct {
+	File             string   `yaml:"file"`
+	Servlet          string   `yaml:"servlet"`
+	Mapping          string   `yaml:"mapping"`
+	Name             string   `yaml:"name"`
+	Class            string   `yaml:"class"`
+	Pattern          string   `yaml:"pattern"`
+	Containers       []string `yaml:"containers"`
+	ContainerMarkers []string `yaml:"container_markers"`
+}
+
+// ContextRoot describes where a web archive's context root is written.
+type ContextRoot struct {
+	File      string   `yaml:"file"`
+	Element   string   `yaml:"element"`
+	BuildFile string   `yaml:"build_file"`
+	Packaging string   `yaml:"packaging"`
+	FinalName string   `yaml:"final_name"`
+	RootNames []string `yaml:"root_names"`
+}
+
+// UnitPrefix is the routes.unit_prefix section.
+type UnitPrefix struct {
+	ConfigKeys   []ConfigKeyRow `yaml:"config_keys"`
+	Annots       []UnitAnnot    `yaml:"annots"`
+	Calls        []UnitCall     `yaml:"calls"`
+	Versioning   Versioning     `yaml:"versioning"`
+	Files        []UnitFile     `yaml:"files"`
+	ServletTable ServletTable   `yaml:"servlet_table"`
+	ContextRoot  ContextRoot    `yaml:"context_root"`
+	// ContainerImports: an application prefix applies to the files that import one of these module paths.
+	ContainerImports []string `yaml:"container_imports"`
+}
+
+// FSRoute is one row of routes.filesystem_routes.
+type FSRoute struct {
+	Glob             string `yaml:"glob"`
+	Strip            string `yaml:"strip"`
+	VerbsFromExports bool   `yaml:"verbs_from_exports"`
+}
+
+// ParamSyntax spells the segments of a filesystem route.
+type ParamSyntax struct {
+	Open       string `yaml:"open"`
+	Close      string `yaml:"close"`
+	Rest       string `yaml:"rest"`
+	GroupOpen  string `yaml:"group_open"`
+	GroupClose string `yaml:"group_close"`
+}
+
+// ObjectKeys are the keys of a route given as an options object.
+type ObjectKeys struct {
+	Path   []string `yaml:"path"`
+	Method []string `yaml:"method"`
+}
+
+// ImplicitRoute is a route a call registers by itself.
+type ImplicitRoute struct {
+	Call   string `yaml:"call"`
+	Key    string `yaml:"key"`
+	Method string `yaml:"method"`
+}
+
+// Routes is the routes section.
+type Routes struct {
+	EngineExts       []string            `yaml:"engine_exts"`
+	VerbWords        map[string][]string `yaml:"verb_words"`
+	VerbAffixes      []string            `yaml:"verb_affixes"`
+	VerbMethods      map[string][]string `yaml:"verb_methods"`
+	PathAnnots       []string            `yaml:"path_annots"`
+	PathArgs         []string            `yaml:"path_args"`
+	VerbArgs         []string            `yaml:"verb_args"`
+	VerbArgCalls     []string            `yaml:"verb_arg_calls"`
+	RouteHeadCalls   []string            `yaml:"route_head_calls"`
+	MountCallers     []string            `yaml:"mount_callers"`
+	PathWrappers     []string            `yaml:"path_wrappers"`
+	ScopePrefixArgs  []string            `yaml:"scope_prefix_args"`
+	RouteObjectKeys  ObjectKeys          `yaml:"route_object_keys"`
+	DeriveCalls      []string            `yaml:"derive_calls"`
+	OwnPrefixCalls   []string            `yaml:"own_prefix_calls"`
+	FilesystemRoutes []FSRoute           `yaml:"filesystem_routes"`
+	PathParamSyntax  ParamSyntax         `yaml:"path_param_syntax"`
+	ImplicitRoutes   []ImplicitRoute     `yaml:"implicit_routes"`
+	GraphQLEndpoint  struct {
+		DefaultPath string `yaml:"default_path"`
+		Method      string `yaml:"method"`
+	} `yaml:"graphql_endpoint"`
+	UnitPrefix UnitPrefix `yaml:"unit_prefix"`
+
+	sets     map[string]map[string]bool
+	verbWord map[string]string
+	verbMeth map[string]string
+}
+
+// RouteWord says name is a row of a list of the routes section: engine_exts, verb_affixes,
+// path_annots, path_args, verb_args, verb_arg_calls, route_head_calls, mount_callers,
+// path_wrappers, scope_prefix_args, derive_calls, own_prefix_calls.
+func (lx *Lexicon) RouteWord(list, name string) bool { return lx.Routes.sets[list][name] }
+
+// RouteVerb is the verb a word states as a callee or annotation name ("" for none, "ANY" for any).
+func (lx *Lexicon) RouteVerb(name string) string { return lx.Routes.verbWord[name] }
+
+// RouteVerbOfAnnot reads an annotation name against verb_words and verb_affixes.
+func (lx *Lexicon) RouteVerbOfAnnot(name string) string {
+	if v := lx.Routes.verbWord[name]; v != "" && v != "ANY" {
+		return v
+	}
+	for _, a := range lx.Routes.VerbAffixes {
+		for _, pre := range []string{"", a} {
+			if pre == "" {
+				if strings.HasSuffix(name, a) {
+					if v := lx.Routes.verbWord[strings.TrimSuffix(name, a)]; v != "" && v != "ANY" {
+						return v
+					}
+				}
+			} else if strings.HasPrefix(name, a) {
+				if v := lx.Routes.verbWord[strings.TrimPrefix(name, a)]; v != "" && v != "ANY" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// RouteVerbMethod is the verb a method name states by itself (doGet).
+func (lx *Lexicon) RouteVerbMethod(name string) string { return lx.Routes.verbMeth[name] }
+
+// EngineFile says the route engine reads the file (its extension is an engine_exts row).
+func (lx *Lexicon) EngineFile(p string) bool {
+	return lx.Routes.sets["engine_exts"][strings.ToLower(path.Ext(p))]
 }

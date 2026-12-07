@@ -8,40 +8,40 @@ import (
 
 // ExtractionStats aggregates extraction rows by status for scan reporting.
 type ExtractionStats struct {
-	Total                  int `json:"total"`
-	Extracted              int `json:"extracted"`
-	Resolved               int `json:"resolved"`
-	TypeOnly               int `json:"type_only"`
-	NoRuntimeArchitecture  int `json:"no_runtime_architecture"`
-	ConfigOnly             int `json:"config_only"`
-	Generated              int `json:"generated"`
-	Skipped                int `json:"skipped"`
-	Failed                 int `json:"failed"`
+	Total                 int `json:"total"`
+	Extracted             int `json:"extracted"`
+	Resolved              int `json:"resolved"`
+	TypeOnly              int `json:"type_only"`
+	NoRuntimeArchitecture int `json:"no_runtime_architecture"`
+	ConfigOnly            int `json:"config_only"`
+	Generated             int `json:"generated"`
+	Skipped               int `json:"skipped"`
+	Failed                int `json:"failed"`
 }
 
 // GraphStats summarizes active graph nodes and edges for a domain.
 type GraphStats struct {
-	NodesTotal    int            `json:"nodes_total"`
-	EdgesTotal    int            `json:"edges_total"`
-	NodesByLayer  map[string]int `json:"nodes_by_layer"`
-	NodesByType   map[string]int `json:"nodes_by_type"`
-	EdgesByDeriv  map[string]int `json:"edges_by_derivation"`
+	NodesTotal   int            `json:"nodes_total"`
+	EdgesTotal   int            `json:"edges_total"`
+	NodesByLayer map[string]int `json:"nodes_by_layer"`
+	NodesByType  map[string]int `json:"nodes_by_type"`
+	EdgesByDeriv map[string]int `json:"edges_by_derivation"`
 }
 
 // ScanRunStatus is the full scan status payload for pool_status and checkpoints.
 type ScanRunStatus struct {
-	Phase            string           `json:"phase"`
-	ScanMode         string           `json:"scan_mode"`
-	ScanRunID        int64            `json:"scan_run_id"`
-	RevisionID       int64            `json:"revision_id"`
-	VotesNeeded      int              `json:"votes_needed"`
+	Phase            string            `json:"phase"`
+	ScanMode         string            `json:"scan_mode"`
+	ScanRunID        int64             `json:"scan_run_id"`
+	RevisionID       int64             `json:"revision_id"`
+	VotesNeeded      int               `json:"votes_needed"`
 	Obligations      *store.PoolStatus `json:"obligations,omitempty"`
-	Extractions      ExtractionStats  `json:"extractions"`
-	Graph            GraphStats       `json:"graph"`
-	QualityWarnings  []QualityWarning `json:"quality_warnings"`
+	Extractions      ExtractionStats   `json:"extractions"`
+	Graph            GraphStats        `json:"graph"`
+	QualityWarnings  []QualityWarning  `json:"quality_warnings"`
 	ReviewCandidates []ReviewCandidate `json:"review_candidates,omitempty"`
-	ReadyToResolve   bool             `json:"ready_to_resolve"`
-	WaveComplete     bool             `json:"wave_complete"`
+	ReadyToResolve   bool              `json:"ready_to_resolve"`
+	WaveComplete     bool              `json:"wave_complete"`
 }
 
 // BuildExtractionStats counts extraction rows by status.
@@ -196,14 +196,14 @@ func (g *Graph) BuildScanRunStatus(run *store.ScanRunRow, obligationType string)
 	}
 
 	status := &ScanRunStatus{
-		Phase:       run.Phase,
-		ScanMode:    "artifact-pool",
-		ScanRunID:   run.RunID,
-		RevisionID:  run.RevisionID,
-		VotesNeeded: run.VotesNeeded,
-		Obligations: pool,
-		Extractions: BuildExtractionStats(exts),
-		Graph:       g.BuildGraphStats(run.DomainKey),
+		Phase:          run.Phase,
+		ScanMode:       "artifact-pool",
+		ScanRunID:      run.RunID,
+		RevisionID:     run.RevisionID,
+		VotesNeeded:    run.VotesNeeded,
+		Obligations:    pool,
+		Extractions:    BuildExtractionStats(exts),
+		Graph:          g.BuildGraphStats(run.DomainKey),
 		ReadyToResolve: pool.ClaimableNow == 0 && pool.InProgress == 0 && pool.Failed == 0,
 		WaveComplete:   pool.ClaimableNow == 0 && pool.InProgress == 0,
 	}

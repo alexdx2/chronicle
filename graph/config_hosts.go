@@ -41,8 +41,8 @@ type ClientBinding struct {
 	// (`props.bookingUrl`, `cfg.GeoURL`), when it is neither a key the table
 	// knows nor a literal: the resolver reads it like a call base.
 	Expr string
-	File  string // registration file
-	Dir   string
+	File string // registration file
+	Dir  string
 }
 
 // ConfigHosts is the per-repo table of config key -> URL the scan builds
@@ -92,6 +92,8 @@ type ConfigHosts struct {
 	// route (see route_endpoints.go).
 	RouteEndpoints []RouteEndpoint
 	RouteDrops     []RouteDrop
+	// RouteModel is the route engine's model: sites, scopes and mounts (routes_model.go).
+	RouteModel *RouteModel
 	// StringConsts are the string constants whose value looks like a channel
 	// name or a route, read from constants classes and modules, so a topic
 	// imported from another file resolves (see StringConst).

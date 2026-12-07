@@ -103,3 +103,10 @@ const (
 	CodeLinkOutbound    = "W7-LINK-OUTBOUND"     // the call became CALLS_ENDPOINT to a boundary endpoint
 	CodeLinkNoNode      = "W7-LINK-NO-NODE"      // the boundary endpoint node could not be made
 )
+
+// Routes from sites (routes.go; spec W7 B4).
+const (
+	CodeRouteNoSite   = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
+	CodeRouteComposed = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
+	CodeRouteVerbless = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model
+)

@@ -8,10 +8,10 @@ import (
 
 func TestNormalizeContractIdentity(t *testing.T) {
 	cases := map[string]string{
-		"GET /battle-results":     "battle-results",
+		"GET /battle-results":      "battle-results",
 		"get /tom.weapon.equipped": "tom.weapon.equipped",
-		"battle.result":           "battle.result",
-		"/arena/attack":           "arena/attack",
+		"battle.result":            "battle.result",
+		"/arena/attack":            "arena/attack",
 	}
 	for in, want := range cases {
 		if got := normalizeContractIdentity(in); got != want {
@@ -65,13 +65,13 @@ func TestHygiene_ScrubControllerEndpointContains(t *testing.T) {
 		DomainKey: domain, Name: "POST /arena/attack", Status: "active", LastSeenRevisionID: revID,
 	})
 	s.UpsertEdge(store.EdgeRow{
-		EdgeKey: "code:controller:myapp:arena.controller->contract:endpoint:myapp:post:/arena/attack:CONTAINS",
+		EdgeKey:     "code:controller:myapp:arena.controller->contract:endpoint:myapp:post:/arena/attack:CONTAINS",
 		FromNodeKey: "code:controller:myapp:arena.controller", ToNodeKey: "contract:endpoint:myapp:post:/arena/attack",
 		FromNodeID: ctrlID, ToNodeID: epID, EdgeType: "CONTAINS", DerivationKind: "hard", Active: true,
 		LastSeenRevisionID: revID,
 	})
 	s.UpsertEdge(store.EdgeRow{
-		EdgeKey: "code:controller:myapp:arena.controller->contract:endpoint:myapp:post:/arena/attack:EXPOSES_ENDPOINT",
+		EdgeKey:     "code:controller:myapp:arena.controller->contract:endpoint:myapp:post:/arena/attack:EXPOSES_ENDPOINT",
 		FromNodeKey: "code:controller:myapp:arena.controller", ToNodeKey: "contract:endpoint:myapp:post:/arena/attack",
 		FromNodeID: ctrlID, ToNodeID: epID, EdgeType: "EXPOSES_ENDPOINT", DerivationKind: "hard", Active: true,
 		LastSeenRevisionID: revID,
@@ -111,7 +111,7 @@ func TestHygiene_DeduplicateServiceExternalSystem(t *testing.T) {
 		DomainKey: domain, Name: "ArenaService", Status: "active", LastSeenRevisionID: revID,
 	})
 	s.UpsertEdge(store.EdgeRow{
-		EdgeKey: "code:provider:myapp:arena.service->service:external_system:myapp:tom-api:CALLS_SERVICE",
+		EdgeKey:     "code:provider:myapp:arena.service->service:external_system:myapp:tom-api:CALLS_SERVICE",
 		FromNodeKey: "code:provider:myapp:arena.service", ToNodeKey: "service:external_system:myapp:tom-api",
 		FromNodeID: clientID, ToNodeID: extID, EdgeType: "CALLS_SERVICE", DerivationKind: "linked", Active: true,
 		LastSeenRevisionID: revID,

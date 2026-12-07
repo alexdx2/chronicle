@@ -54,7 +54,7 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 	for i := range files {
 		for j := range files[i].facts {
 			f := &files[i].facts[j]
-			if f.Kind != "endpoint" || (f.Origin == configUseOrigin && !f.ComposedRoute) || f.InFilePath != "" || !httpPrefixable(f.Method) {
+			if g.engineFile(files[i].filePath) || f.Kind != "endpoint" || (f.Origin == configUseOrigin && !f.ComposedRoute) || f.InFilePath != "" || !httpPrefixable(f.Method) {
 				continue
 			}
 			inFile := endpointFactPath(*f)

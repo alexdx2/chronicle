@@ -35,14 +35,18 @@ import (
 //
 // Scenario: 4 services each with prisma.service.ts (like tom-and-jerry fixture).
 // tom.module.ts has:
-//   import PrismaService from "../prisma/prisma.service"  (relative — deterministic)
-//   provides PrismaService
+//
+//	import PrismaService from "../prisma/prisma.service"  (relative — deterministic)
+//	provides PrismaService
 //
 // arena.service.ts (processed BEFORE tom.module) also imports PrismaService from
-//   "../prisma/prisma.service" → registers alias "prisma.service" on ARENA's node.
+//
+//	"../prisma/prisma.service" → registers alias "prisma.service" on ARENA's node.
 //
 // Without fix: import handler alias lookup finds arena's prisma.service first
-//   (1 or ambiguous result depending on timing) → creates WRONG edge tom.module→arena's node.
+//
+//	(1 or ambiguous result depending on timing) → creates WRONG edge tom.module→arena's node.
+//
 // With fix: import handler resolves "./x" / "../x" via importMap → always hits tom's node.
 func TestDefectA_ImportHandler_RelativePath_NoCrossServiceEdge(t *testing.T) {
 	g, s, revID := setupTestGraph(t)
@@ -294,9 +298,11 @@ func TestDefectA_TwoServices_NoCrossServiceContains(t *testing.T) {
 //   - tom.module.ts has import("TomController") + provides("TomController")
 //
 // Without fix: provides fact from controller file with from_type="" is NOT blocked
-//   by the guard (fact.FromType = "" before inheritance = passes guard) → creates
-//   self-CONTAINS. OR: the import handler creates a CONTAINS edge from a stem-module
-//   node to the controller → conflict with real module edge.
+//
+//	by the guard (fact.FromType = "" before inheritance = passes guard) → creates
+//	self-CONTAINS. OR: the import handler creates a CONTAINS edge from a stem-module
+//	node to the controller → conflict with real module edge.
+//
 // With fix: all self-CONTAINS are blocked; module→controller stays active.
 func TestDefectB_ModuleControllerCONTAINS_StaysActive_WithSelfEdgeInput(t *testing.T) {
 	g, s, revID := setupTestGraph(t)

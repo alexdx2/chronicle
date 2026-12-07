@@ -284,8 +284,19 @@ func (s *structure) classifyBrace(i int) Scope {
 		}
 		return Scope{Kind: ScopeType, Name: name, Line: line, Interface: iface, nameTok: nameTok}
 	}
-	// 2. a function by keyword
+	// 2. a function by keyword: the last one outside parentheses (an expression-bodied
+	// function before it, `fun a() = x`, is not the one this brace opens)
+	startK := h
 	for k := h; k < i; k++ {
+		if s.is(k, "(") && s.match[k] > k {
+			k = s.match[k]
+			continue
+		}
+		if tk := s.t[k]; tk.Kind == Ident && s.lx.IsFuncKeyword(tk.Text) && !(k > h && (s.is(k-1, ".") || s.is(k-1, "::"))) {
+			startK = k
+		}
+	}
+	for k := startK; k < i; k++ {
 		tk := s.t[k]
 		if tk.Kind != Ident || !s.lx.IsFuncKeyword(tk.Text) || (k > h && (s.is(k-1, ".") || s.is(k-1, "::"))) {
 			continue
@@ -606,7 +617,7 @@ func (s *structure) calls() {
 // opened at lt, 0 when the `<` is no type-argument list.
 func (s *structure) genericEnd(lt int) int {
 	depth := 0
-	for k := lt; k < len(s.t) && k < lt+60; k++ {
+	for k := lt; k < len(s.t) && k < lt+120; k++ {
 		t := s.t[k]
 		switch {
 		case t.Kind == Punct && t.Text == "<":
@@ -621,6 +632,7 @@ func (s *structure) genericEnd(lt int) int {
 			}
 		case t.Kind == Ident, t.Kind == Num:
 		case t.Kind == Punct && strings.Contains(",.?[]&|:", t.Text), t.Kind == Op && (t.Text == "?." || t.Text == "::"):
+		case t.Kind == Punct && s.fam == "clike" && strings.Contains("{};", t.Text): // an object type argument: get<{ Params: {id: string} }>(
 		default:
 			return 0
 		}
