@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
-	"github.com/alexdx2/chronicle-core/truth/extract"
 )
 
 // Route prefixes, config pass. A model that reads one file cannot see a prefix
@@ -20,7 +20,8 @@ import (
 // endpoint facts (graph/route_prefixes*.go).
 //
 // The pass is the repository's own parsers, not the independent reference in
-// truth/extract. The collectors are small and per framework:
+// truth/extract (scan/ and graph/ never import it: scan/independence_test.go).
+// The collectors are small and per framework:
 //
 //	route_prefixes_spring.go  Spring MVC/WebFlux, JAX-RS, Quarkus, Micronaut
 //	route_prefixes_node.go    NestJS, Express/Koa/Fastify/Hono, Next.js
@@ -74,11 +75,13 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 	c := &routeCtx{t: t, root: root, files: files, fileSet: map[string]bool{}, manifestOf: manifestOf, modFiles: map[string][]string{}}
 	for _, f := range files {
 		c.fileSet[f] = true
-		if !extract.IsTestPath(f) {
+		if !lexicon.Default().IsTestPath(f) {
 			m := c.moduleDir(f)
 			c.modFiles[m] = append(c.modFiles[m], f)
 		}
 	}
+	c.t.Code = buildCodeIndex(root, files)
+	c.consts = constsFromIndex(c.t.Code)
 	var gateway []string
 	for _, p := range files {
 		if !isRouteScanned(p) {
@@ -116,7 +119,7 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 // and generated trees are not.
 func isRouteScanned(p string) bool {
 	lower := strings.ToLower(p)
-	if extract.IsTestPath(p) || strings.HasSuffix(lower, ".d.ts") || strings.HasSuffix(lower, ".min.js") {
+	if lexicon.Default().IsTestPath(p) || strings.HasSuffix(lower, ".d.ts") || strings.HasSuffix(lower, ".min.js") {
 		return false
 	}
 	for _, skip := range []string{"node_modules/", "vendor/", "/target/", "/build/", "/dist/", "/.next/", "/venv/", "/.venv/", "/site-packages/", "/bin/", "/obj/"} {
@@ -170,7 +173,6 @@ func (c *routeCtx) scanFile(f routeScanFile) {
 	case ".php":
 		c.scanPHPSource(f)
 	}
-	c.scanConsts(f)
 }
 
 // moduleDir is the directory of the build module that owns file: the nearest

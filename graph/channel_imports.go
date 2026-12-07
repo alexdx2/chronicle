@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/extract/ast"
-	"github.com/alexdx2/chronicle-core/truth/extract/lex"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
 // moduleImports returns the MODULE PATHS a code file imports. How each
@@ -46,11 +46,7 @@ func moduleImports(path string, src []byte) []string {
 	case ".go":
 		return goModuleImports(src)
 	}
-	var lines []string
-	res := lex.Scan(src, lex.FamilyFor(path))
-	for _, l := range res.Lines {
-		lines = append(lines, l.Code)
-	}
+	lines := commentFreeLines(path, src)
 	switch ext {
 	case ".py":
 		return pyModuleImports(lines)
@@ -284,4 +280,31 @@ func rsModuleImports(lines []string) []string {
 		}
 	}
 	return out
+}
+
+// commentFreeLines returns the lines of src with every comment byte blanked
+// (same length, '\r' kept). In a Python file a triple-quoted string is a
+// docstring and is blanked too: an `import x` in it is prose.
+func commentFreeLines(path string, src []byte) []string {
+	f := lexis.ScanLex(path, src, nil)
+	code := f.Masked()
+	if f.Family == "python" {
+		for _, s := range f.Strs {
+			if s.Quote == `"""` || s.Quote == `'''` {
+				for k := s.Off; k < s.End && k < len(code); k++ {
+					if code[k] != '\n' && code[k] != '\r' {
+						code[k] = ' '
+					}
+				}
+			}
+		}
+	}
+	if len(code) == 0 {
+		return nil
+	}
+	lines := strings.Split(string(code), "\n")
+	if code[len(code)-1] == '\n' {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
 }

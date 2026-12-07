@@ -34,7 +34,22 @@ type peerKnowledge struct {
 const (
 	peerHTTPCall     = "http_call"
 	peerCallsService = "calls_service"
+	// peerComputedHost is the host pattern of a call whose host has computed
+	// parts ("{tenant.region}.sensors.acme.internal"): a peer when the literal
+	// suffix after the last computed part is a host of at least three labels
+	// ending in a known domain.
+	peerComputedHost = "computed_host"
 )
+
+// peerComputedHostOK says a host pattern has such a suffix.
+func peerComputedHostOK(pattern string) bool {
+	i := strings.LastIndex(pattern, "}")
+	if i < 0 {
+		return false
+	}
+	suffix := strings.TrimLeft(pattern[i+1:], ".")
+	return strings.Count(suffix, ".") >= 2 && peerLowerDNS(suffix) && peerKnownDomain(suffix)
+}
 
 // peerNotAFile lists the extensions that make a name a source or asset file.
 var peerFileExt = map[string]bool{
@@ -121,6 +136,12 @@ var (
 // that does not end in an address word (MAX_RETRY_PORT, QA_API_SH), and any
 // unknown env-like name in a calls_service; a bare word in an http_call.
 func networkPeer(kind, target string, k peerKnowledge) (ok bool, why string) {
+	if kind == peerComputedHost {
+		if peerComputedHostOK(target) {
+			return true, ""
+		}
+		return false, "a computed host with no host name as its literal suffix"
+	}
 	t := stripCallMethod(target)
 	if kind == peerHTTPCall {
 		t = cleanCallTarget(t)

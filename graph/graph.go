@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
@@ -112,13 +113,28 @@ type Graph struct {
 	// precision collects what the precision pass dropped or renamed (see
 	// PrecisionDrops); a pointer, because a resolve runs on a copy of the Graph.
 	precision *precisionSink
+	// ledger records every decision about a fact (ledger.go); a pointer, shared by the copies.
+	ledger *Ledger
+	// rc is the fact resolveOneFact is working on, for the ledger.
+	rc *resolveCtx
 	// srcCache holds the source files hostFromConfigSymbol read during one
 	// ResolveExtractions, by repo-relative path.
 	srcCache map[string]string
-	// callClaims are the source lines already cited as the call site of a
-	// call fact in this resolve, per file, so two calls of one file never
-	// share one line when the file has several that fit.
-	callClaims map[string]map[int]bool
+	// liveCache holds the lexical model (comments, strings) of the files the
+	// call anchor read, for one resolve.
+	liveCache map[string]*lexis.File
+	// codeCache and valRes serve the value resolver (values.go): the full
+	// lexical model of the files it follows, and the resolver of the domain.
+	codeCache map[string]*lexis.File
+	valRes    *Resolver
+	// siteCache holds the request sinks of each file read this resolve (calls.go).
+	siteCache   map[string]*fileSites
+	siteDone    bool
+	derived     map[string][]*CallSite
+	resolveRole string          // the extraction role the resolve in progress is scoped to ("" = every row)
+	baseServed  map[string]bool // file:line of a client base that some request sink uses
+	coveredSet  map[string]bool
+	valRetry    bool // classifyHTTPTargetRaw is re-reading a target the resolver rewrote
 
 	// domainOwnPackages maps flattenName(package) → the canonical
 	// service:service node key for every package THIS domain publishes:
@@ -179,7 +195,7 @@ func defaultEvidenceConfidence(explicit float64) float64 {
 
 // New creates a new Graph.
 func New(s *store.Store, r *registry.Registry) *Graph {
-	return &Graph{store: s, reg: r, emitter: noopEmitter{}, resolveInFlight: &sync.Map{}, precision: &precisionSink{}}
+	return &Graph{store: s, reg: r, emitter: noopEmitter{}, resolveInFlight: &sync.Map{}, precision: &precisionSink{}, ledger: NewLedger()}
 }
 
 // SetEventEmitter attaches a listener for scan events.
@@ -492,6 +508,10 @@ func (g *Graph) addEdgeEvidence(edgeKey string, input validate.EvidenceInput) (i
 	id, err := g.store.AddEvidence(row)
 	if err != nil {
 		return 0, fmt.Errorf("AddEdgeEvidence: %w", err)
+	}
+	if verificationStatus == "rejected" {
+		// the fact's evidence is not in the file: its edge stays inactive
+		g.noteResolve(OutcomeDropped, CodeEvidenceRejected, edgeKey+": "+verificationReason)
 	}
 	if err := g.RecalculateEdgeTrust(edge.EdgeID); err != nil {
 		return id, fmt.Errorf("AddEdgeEvidence recalc: %w", err)

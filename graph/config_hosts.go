@@ -96,6 +96,10 @@ type ConfigHosts struct {
 	// name or a route, read from constants classes and modules, so a topic
 	// imported from another file resolves (see StringConst).
 	StringConsts []StringConst
+	// Code is the repository's code index (definitions, functions, imports,
+	// call sites) the value resolver follows across files; nil when the scan
+	// did not build one.
+	Code *CodeIndex
 	// DeclaredCalls are the route-annotated methods of declarative HTTP
 	// clients (OpenFeign, @HttpExchange, Retrofit, Refit): each is a call.
 	DeclaredCalls []DeclaredCall
@@ -760,9 +764,6 @@ func ChannelEnvDefault(expr string) (key, def string, ok bool) {
 // definitions of the name agree); a lower-case unqualified word is a literal
 // name, never a constant.
 func (c *ConfigHosts) ChannelConst(expr string) (StringConst, bool) {
-	if c == nil || len(c.StringConsts) == 0 {
-		return StringConst{}, false
-	}
 	expr = strings.TrimSuffix(strings.TrimSpace(expr), "()")
 	if expr == "" || !constExprRe.MatchString(expr) {
 		return StringConst{}, false
@@ -772,22 +773,10 @@ func (c *ConfigHosts) ChannelConst(expr string) (StringConst, bool) {
 	if len(parts) > 1 {
 		class = parts[len(parts)-2]
 	}
-	upper := constUpperRe.MatchString(name)
-	if !upper && (class == "" || !unicode.IsUpper(rune(class[0]))) {
+	if !constUpperRe.MatchString(name) && (class == "" || !unicode.IsUpper(rune(class[0]))) {
 		return StringConst{}, false
 	}
-	var hit StringConst
-	n := 0
-	for _, k := range c.StringConsts {
-		if k.Name != name || class != "" && !strings.EqualFold(k.Class, class) || !channelNameRe.MatchString(k.Value) {
-			continue
-		}
-		if n > 0 && k.Value != hit.Value {
-			return StringConst{}, false
-		}
-		hit, n = k, n+1
-	}
-	return hit, n > 0
+	return c.ConstNamed(expr, func(k StringConst) bool { return channelNameRe.MatchString(k.Value) })
 }
 
 var (

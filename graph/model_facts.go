@@ -134,6 +134,15 @@ func settleFactTarget(f map[string]json.RawMessage) map[string]json.RawMessage {
 // Empty input stays empty; an empty object and null are no facts ("[]");
 // other input that cannot be read as facts is ErrNotFacts.
 func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped int, err error) {
+	return CleanModelFactsNoted(factsJSON, allowFlow, nil)
+}
+
+// CleanModelFactsNoted is CleanModelFacts that says each dropped fact to note
+// (raw is the element as it came; code is a Code* of the ledger).
+func CleanModelFactsNoted(factsJSON string, allowFlow bool, note func(raw json.RawMessage, code, detail string)) (clean string, dropped int, err error) {
+	if note == nil {
+		note = func(json.RawMessage, string, string) {}
+	}
 	t := strings.TrimSpace(factsJSON)
 	if t == "" {
 		return "", 0, nil
@@ -160,6 +169,7 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 	for _, raw := range facts {
 		var f map[string]json.RawMessage
 		if json.Unmarshal(raw, &f) != nil {
+			note(raw, CodeCleanNotObject, "not a JSON object")
 			dropped++
 			continue
 		}
@@ -190,6 +200,11 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 			f = inner
 		}
 		if tooDeep || rejected {
+			if rejected {
+				note(raw, CodeCleanRejected, "the model rejected the candidate")
+			} else {
+				note(raw, CodeCleanWrapperDeep, "candidate wrappers nested past the bound")
+			}
 			dropped++
 			continue
 		}
@@ -204,15 +219,18 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 		_ = json.Unmarshal(f["kind"], &kind)
 		_, alias := factKindAliases[kind]
 		if !(modelFactKinds[kind] || alias || (allowFlow && kind == "flow")) {
+			note(raw, CodeCleanKind, "kind "+kind)
 			dropped++
 			continue
 		}
 		f["kind"], _ = json.Marshal(kind)
 		if !decodesAsFact(f) {
+			note(raw, CodeCleanFieldType, "a field of a JSON type the fact cannot decode")
 			dropped++
 			continue
 		}
 		if f = settleFactTarget(f); f == nil {
+			note(raw, CodeCleanTwoTargets, "two spellings of the target disagree")
 			dropped++
 			continue
 		}
@@ -224,6 +242,7 @@ func CleanModelFacts(factsJSON string, allowFlow bool) (clean string, dropped in
 				_ = json.Unmarshal(f["to"], &target)
 			}
 			if IsStaticAssetEndpointPath(strings.TrimSpace(method + " " + target)) {
+				note(raw, CodeCleanStaticAsset, "a static asset path")
 				dropped++
 				continue
 			}

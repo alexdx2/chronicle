@@ -118,6 +118,9 @@ type BuildResult struct {
 	// by the model although 10 or more of its files were read by it; the
 	// snapshot has known gaps.
 	Partial bool
+	// Ledger holds what the build did with every fact (graph/ledger.go); the
+	// caller writes ledger.jsonl from it.
+	Ledger *graph.Ledger `json:"-"`
 	// ModelCoverage and QualityWarnings are the extraction report's.
 	ModelCoverage   ModelCoverage `json:"model_coverage"`
 	QualityWarnings []string      `json:"quality_warnings"`
@@ -350,6 +353,7 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	}
 	// The journal is for the live working copy; this database is a build artifact.
 	g.Store().SetJournaling(false)
+	res.Ledger = g.Ledger()
 
 	// The build state is saved after each wave and once more on the way out,
 	// whatever the outcome. This defer runs before the database is closed and

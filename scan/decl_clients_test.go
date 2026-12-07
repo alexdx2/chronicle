@@ -111,6 +111,14 @@ public interface IInvoicesApi
 			{"IInvoicesApi", "GET", "/billing/api/v1/invoices/{id}", "", `[Get("/billing/api/v1/invoices/{id}")]`, 5},
 			{"IInvoicesApi", "POST", "/billing/api/v1/invoices", "", `[Post("/billing/api/v1/invoices")]`, 8},
 		}},
+		{"a declaration implemented in the repository is a server, not a client", map[string]string{
+			"Api.java":  "@FeignClient(name = \"x\", url = \"http://x\")\ninterface Api {\n  @GetMapping(\"/y\")\n  Y y();\n}\n",
+			"Impl.java": "class ApiImpl implements Api {\n  public Y y() { return null; }\n}\n",
+		}, nil},
+		{"a Kotlin interface implemented by an object is a server", map[string]string{
+			"BookingApi.kt":  "interface BookingApi {\n    @GET(\"booking/x\")\n    suspend fun x(): Unit\n}\n",
+			"BookingImpl.kt": "class BookingImpl : BookingApi {\n    override suspend fun x() {}\n}\n",
+		}, nil},
 		{"not a client: a plain MVC interface and a test", map[string]string{
 			"Svc.java":                     "public interface Svc {\n  @GetMapping(\"/x\")\n  X get();\n}\n",
 			"src/test/java/a/ApiTest.java": "@FeignClient(name=\"x\", url=\"http://x\")\ninterface Api {\n  @GetMapping(\"/y\")\n  Y y();\n}\n",

@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
-	"github.com/alexdx2/chronicle-core/truth/extract"
 )
 
 // Precision collectors (spec W4). What the resolver needs to drop a fact on
@@ -63,7 +63,7 @@ func isPrecisionSource(p string) bool {
 	default:
 		return false
 	}
-	if extract.IsTestPath(p) || graph.IsNonCallSiteFile(p) {
+	if lexicon.Default().IsTestPath(p) || graph.IsNonCallSiteFile(p) {
 		return false
 	}
 	lower := strings.ToLower(p)
@@ -337,7 +337,7 @@ func collectCelery(t *graph.ConfigHosts, root string, pys []string) {
 	defQ := ""
 	celery := false
 	for _, p := range pys {
-		if extract.IsTestPath(p) {
+		if lexicon.Default().IsTestPath(p) {
 			continue
 		}
 		raw, ok := readSmall(root, p)
@@ -479,7 +479,7 @@ func collectEndpointFormatters(t *graph.ConfigHosts, root string, css []string) 
 	kind, site, siteLn := "", "", 0
 	var files []string
 	for _, p := range css {
-		if extract.IsTestPath(p) {
+		if lexicon.Default().IsTestPath(p) {
 			continue
 		}
 		raw, ok := readSmall(root, p)
@@ -528,7 +528,7 @@ var (
 // whose attribute names a channel (damage_reported_topic: str = "fleet.…"), so
 // settings.damage_reported_topic in code names that channel.
 func collectPySettingsDefaults(t *graph.ConfigHosts, root, p string) {
-	if extract.IsTestPath(p) {
+	if lexicon.Default().IsTestPath(p) {
 		return
 	}
 	raw, ok := readSmall(root, p)

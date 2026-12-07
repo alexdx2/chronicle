@@ -1025,7 +1025,7 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 			return errorResult(fmt.Errorf("file_path, status, revision_id, and domain are required")), nil
 		}
 
-		factsJSON, dropped, cerr := cleanModelFacts(newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
+		factsJSON, dropped, cerr := cleanModelFacts(g, newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
 		if cerr != nil {
 			return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), nil
 		}
@@ -1033,7 +1033,7 @@ func fileExtractedHandler(g *graph.Graph) server.ToolHandlerFunc {
 		// The parser's facts join the answer here too, as on the batch and
 		// outbox paths.
 		if mergesASTFacts[status] {
-			factsJSON, fromType, status = mergeParserFacts(filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
+			factsJSON, fromType, status = mergeParserFacts(g, filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
 		}
 
 		// Both voting and normal mode: write to DB.
@@ -1193,7 +1193,7 @@ func importExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 				fg = newFlowGate(g, rev)
 				gates[rev] = fg
 			}
-			cleanFacts, _, cerr := cleanModelFacts(fg, ext.FilePath, 0, ext.Facts)
+			cleanFacts, _, cerr := cleanModelFacts(g, fg, ext.FilePath, 0, ext.Facts)
 			if cerr != nil {
 				errors++
 				if errors <= 3 {

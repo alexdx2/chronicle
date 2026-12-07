@@ -1,0 +1,105 @@
+package graph
+
+// Reason codes of the fact ledger (ledger.go). One constant per code, one line
+// of meaning each. "W7-" is the spec the ledger belongs to; a code never changes
+// meaning, a new meaning is a new code.
+const (
+	// Sanitize stage (headless): schema rules applied to the model's answer.
+	CodeSanDepsOwned     = "W7-SAN-DEPS-OWNED"       // dependency / publishes_package of a manifest the deps pass owns
+	CodeSanNotManifest   = "W7-SAN-NOT-MANIFEST"     // declares_service / dependency in a file that is no manifest
+	CodeSanStaticAsset   = "W7-SAN-STATIC-ASSET"     // an endpoint that is a static asset path
+	CodeSanAbsURLRewrite = "W7-SAN-ABS-URL"          // endpoint / calls_endpoint with an absolute URL becomes http_call
+	CodeSanHandlerLoop   = "W7-SAN-HANDLER-LOOPBACK" // a call to a route the same file serves
+	CodeSanTypeDecl      = "W7-SAN-TYPE-DECL"        // a fact about a name that is a type declaration of the file
+	CodeSanInjectLower   = "W7-SAN-INJECT-LOWERCASE" // injects of a lower-case name
+	CodeSanSelfMethod    = "W7-SAN-SELF-METHOD"      // calls_service whose target equals its method
+	CodeSanCommented     = "W7-SAN-COMMENTED"        // the fact points only at commented-out code
+
+	// Clean stage (the commit's cleaner, CleanModelFacts).
+	CodeCleanNotObject   = "W7-CLEAN-NOT-OBJECT"   // an array element that is not a JSON object
+	CodeCleanWrapperDeep = "W7-CLEAN-WRAPPER-DEEP" // candidate wrappers nested past the bound
+	CodeCleanRejected    = "W7-CLEAN-REJECTED"     // a candidate the model itself rejected
+	CodeCleanKind        = "W7-CLEAN-KIND"         // a kind that is neither a schema kind nor an alias
+	CodeCleanFieldType   = "W7-CLEAN-FIELD-TYPE"   // a field of a JSON type Fact cannot decode
+	CodeCleanTwoTargets  = "W7-CLEAN-TWO-TARGETS"  // two different targets in one fact
+	CodeCleanStaticAsset = "W7-CLEAN-STATIC-ASSET" // an endpoint that is a static asset path
+
+	// Merge stage: parser facts and model facts.
+	CodeMergeASTDup   = "W7-MERGE-AST-DUP"   // a parser fact the model also stated; the model's fact stands, marked ast+llm
+	CodeMergeASTAdded = "W7-MERGE-AST-ADDED" // a parser fact the model did not state, added to the answer
+
+	// Precision stage (the resolver's precision pass).
+	CodeEpFileNotServer    = "W7-EP-FILE-NOT-SERVER"    // endpoint in a test/fixture/spec/declarative-client file
+	CodeEpGRPCNoServer     = "W7-EP-GRPC-NO-SERVER"     // gRPC endpoint in a file with no server registration
+	CodeEpGRPCKey          = "W7-EP-GRPC-KEY"           // gRPC key the .proto does not declare
+	CodeEpGRPCRespelled    = "W7-EP-GRPC-RESPELLED"     // gRPC key respelled as the .proto declares it
+	CodeEpNoServerEvidence = "W7-EP-NO-SERVER-EVIDENCE" // no server route evidence in the file
+	CodeEpPathHygiene      = "W7-EP-PATH-HYGIENE"       // path that is no route (a URL, a file, a placeholder)
+	CodeEpPathRespelled    = "W7-EP-PATH-RESPELLED"     // path respelled by the hygiene rules
+	CodeEpBrokenPath       = "W7-EP-BROKEN-PATH"        // path with an unresolved piece of the program
+	CodeEpNameAsPath       = "W7-EP-NAME-AS-PATH"       // the path is a name the file does not use as a route
+	CodeEpConstUnresolved  = "W7-EP-CONST-UNRESOLVED"   // a constant in the path defined nowhere
+	CodeEpConstResolved    = "W7-EP-CONST-RESOLVED"     // a constant in the path replaced by its value
+	CodeRouteDrop          = "W7-ROUTE-DROP"            // a route collector showed the fact to be no route
+	CodePrefixApplied      = "W7-PREFIX-APPLIED"        // a route prefix joined to the endpoint path
+	CodePrefixRefused      = "W7-PREFIX-REFUSED"        // a route prefix not applied (would put a program variable in the path)
+	CodeChRenameDrop       = "W7-CH-RENAME-DROP"        // channel a rename table says is no channel
+	CodeChRenamed          = "W7-CH-RENAMED"            // channel renamed by the table
+	CodeChSettingsAttr     = "W7-CH-SETTINGS-ATTR"      // channel name that is a settings attribute nothing defines
+	CodeChMessageType      = "W7-CH-MESSAGE-TYPE"       // channel name that is a message type
+	CodeModelNotPersisted  = "W7-MODEL-NOT-PERSISTED"   // a model class that persists nothing
+
+	// Inject stage: facts the deterministic passes add or fail to add.
+	CodeAddRoute          = "W7-ADD-ROUTE"            // an endpoint fact added from route declarations
+	CodeAddCall           = "W7-ADD-CALL"             // a call fact added from config, declarations or routing
+	CodeAddChannel        = "W7-ADD-CHANNEL"          // a channel fact added from a binding
+	CodeAddOther          = "W7-ADD-OTHER"            // another config-origin fact added
+	CodeAddFileNotScanned = "W7-ADD-FILE-NOT-SCANNED" // a deterministic fact not added: the model has no reading of its file
+
+	// Resolve stage (resolveOneFact).
+	CodeEvidenceRejected     = "W7-EVIDENCE-REJECTED"      // the fact's assertion is not in its file: the edge is written inactive
+	CodeKept                 = "W7-KEPT"                   // the fact wrote rows
+	CodeNoNewRows            = "W7-NO-NEW-ROWS"            // the fact wrote nothing new: it restated rows already there
+	CodeSkipUncoded          = "W7-SKIP-UNCODED"           // a resolver branch returned without a write or a reason; Detail names the branch
+	CodeKindUnknown          = "W7-KIND-UNKNOWN"           // a fact kind the resolver has no case for
+	CodeUnresolved           = "W7-UNRESOLVED"             // an UnresolvedRef without a code of its own
+	CodeDetUnresolved        = "W7-DET-UNRESOLVED"         // deterministic resolve: no unique target for the name
+	CodeImportUntracked      = "W7-IMPORT-UNTRACKED"       // an import of infrastructure or architectural dependency
+	CodeImportNonCode        = "W7-IMPORT-NON-CODE"        // an import of an asset
+	CodeDepDevSection        = "W7-DEP-DEV-SECTION"        // dependency in a dev-like section while include_dev_deps is off
+	CodeDepInfrastructure    = "W7-DEP-INFRASTRUCTURE"     // dependency classified as infrastructure noise
+	CodeCallNoObject         = "W7-CALL-NO-OBJECT"         // deterministic call fact with no callee object
+	CodeFactNoTarget         = "W7-FACT-NO-TARGET"         // a fact that names no source or no target
+	CodeProvidesNotModule    = "W7-PROVIDES-NOT-MODULE"    // provides from a file that is not a module
+	CodeSelfContains         = "W7-SELF-CONTAINS"          // a provides that would make a node contain itself
+	CodeInjectsPlumbing      = "W7-INJECTS-PLUMBING"       // injects of a framework plumbing token
+	CodeInjectsNotClass      = "W7-INJECTS-NOT-CLASS"      // injects of a name that is no plausible class
+	CodeParentSelf           = "W7-PARENT-SELF"            // a file declared as its own parent
+	CodeCallNotCallSite      = "W7-CALL-NOT-CALL-SITE"     // a call in a test, fixture, mock or config file
+	CodeCallNotPeer          = "W7-CALL-NOT-PEER"          // the call target names no network peer
+	CodeCallTemplateHost     = "W7-CALL-TEMPLATE-HOST"     // a variable with text glued to it stands as the host
+	CodeCallConfigUnresolved = "W7-CALL-CONFIG-UNRESOLVED" // an address that is a config key or symbol with no value
+	CodeCallNotQueueable     = "W7-CALL-NOT-QUEUEABLE"     // a path with no host that cannot name an endpoint (template, instance value)
+	CodeCallViaEntry         = "W7-CALL-VIA-ENTRY"         // a page's relative call: already an edge to the service that serves the page
+	CodeAnchorComment        = "W7-ANCHOR-COMMENT"         // the line cited as the call site is a comment; the anchor moved to live code or was cleared
+	CodeCallForeignEndpoint  = "W7-CALL-FOREIGN-ENDPOINT"  // the endpoint exists under another service's name
+
+	// Value resolver (values.go).
+	CodeValAmbiguous   = "W7-VAL-AMBIGUOUS"    // a name bound to different values: unknown, never guessed
+	CodeValDepth       = "W7-VAL-DEPTH"        // the value follows more definitions than the depth cap
+	CodeValCycle       = "W7-VAL-CYCLE"        // a definition that is defined in terms of itself
+	CodeValUnknownName = "W7-VAL-UNKNOWN-NAME" // a name defined nowhere the resolver reads
+	CodeValKeyName     = "W7-VAL-KEY-NAME"     // a config key's own name is not its value
+	CodeValResolved    = "W7-VAL-RESOLVED"     // a target the model wrote as an expression, read from the code
+	CodeValHostPattern = "W7-VAL-HOST-PATTERN" // a computed host kept as a pattern named by its literal suffix
+	CodeCallLink       = "W7-CALL-LINK"        // an address built and handed to a redirect, a link or a URL object: never requested
+	CodeCallBaseOnly   = "W7-CALL-BASE-ONLY"   // an address that only gives a client its base: no sink sends to it
+	CodeCallNoSink     = "W7-CALL-NO-SINK"     // a claim about a call no request sink of the file sends
+	CodeCallPartial    = "W7-CALL-PARTIAL"     // a call whose path has an unknown piece: the edge stands, the pattern is in metadata
+
+	// Link stage (linkPendingCalls).
+	CodeLinkOwnEndpoint = "W7-LINK-OWN-ENDPOINT" // the call became CALLS_ENDPOINT to an endpoint of this repository
+	CodeLinkGateway     = "W7-LINK-GATEWAY"      // the call became CALLS_ENDPOINT to a gateway route
+	CodeLinkOutbound    = "W7-LINK-OUTBOUND"     // the call became CALLS_ENDPOINT to a boundary endpoint
+	CodeLinkNoNode      = "W7-LINK-NO-NODE"      // the boundary endpoint node could not be made
+)

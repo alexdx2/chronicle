@@ -221,8 +221,10 @@ func (c *ConfigHosts) rewriteRoute(file, p string) (string, []PrefixSite) {
 
 // resolvePlaceholders replaces ${key} and ${key:default} with the value the
 // module's configuration holds; a key it does not hold falls back to the
-// default written in the placeholder, else the path keeps it.
+// default written in the placeholder, else the path keeps it. The value rule
+// is the value resolver's (Resolver.Placeholder).
 func (c *ConfigHosts) resolvePlaceholders(file, p string, sites []PrefixSite) (string, []PrefixSite) {
+	r := &Resolver{Cfg: c}
 	var b strings.Builder
 	for {
 		i := strings.Index(p, "${")
@@ -236,13 +238,11 @@ func (c *ConfigHosts) resolvePlaceholders(file, p string, sites []PrefixSite) (s
 			break
 		}
 		b.WriteString(p[:i])
-		inner := p[i+2 : i+j]
-		key, def, hasDef := strings.Cut(inner, ":")
-		if v, ok := c.routeProp(file, strings.TrimSpace(key)); ok {
-			b.WriteString(v.Value)
-			sites = append(sites, v.Site)
-		} else if hasDef {
-			b.WriteString(def)
+		if val, site, ok := r.Placeholder(file, p[i+2:i+j]); ok {
+			b.WriteString(val)
+			if site != nil {
+				sites = append(sites, *site)
+			}
 		} else {
 			b.WriteString(p[i : i+j+1])
 		}

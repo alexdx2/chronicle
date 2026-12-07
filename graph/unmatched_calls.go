@@ -46,6 +46,8 @@ type pendingCall struct {
 	// viaEntry: the call is already an edge to the service that serves the
 	// page (the web entry point); it is not an outbound call.
 	viaEntry bool
+	// fact is the fact the call came from (ledger).
+	fact Fact
 }
 
 var (
@@ -71,18 +73,14 @@ func pathHasInstanceValue(p string) bool {
 	return false
 }
 
-// queueableCallPath says the path of a call can name an endpoint.
-func queueableCallPath(p string) bool {
-	p = strings.TrimSpace(p)
-	if strings.Trim(p, "/") == "" || strings.ContainsAny(p, "$`") {
-		return false
-	}
-	return !pathHasInstanceValue(p)
-}
-
 // queueCall holds a call until the batch is resolved.
 func (g *Graph) queueCall(c pendingCall) {
 	g.pendingCalls = append(g.pendingCalls, c)
+	if g.rc != nil {
+		c.fact = g.rc.fact
+		g.pendingCalls[len(g.pendingCalls)-1] = c
+		g.rc.queued = true
+	}
 }
 
 // routeSegments splits a route path into segments, the parameters of every
@@ -317,6 +315,7 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 			result.EdgesCreated += e
 			result.EvidenceCreated += ev
 			g.touchEndpoint(target.key)
+			g.noteCall(c, OutcomeKept, CodeLinkOwnEndpoint, target.key)
 			continue
 		}
 
@@ -345,6 +344,7 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 					result.EdgesCreated += e
 					result.EvidenceCreated += ev
 					g.touchEndpoint(hit.key)
+					g.noteCall(c, OutcomeKept, CodeLinkGateway, hit.key)
 					continue
 				}
 			}
@@ -353,10 +353,12 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 		// 3. an outbound call. A relative call from a page already is an edge
 		// to the service that serves the page.
 		if c.viaEntry {
+			g.noteCall(c, OutcomeMerged, CodeCallViaEntry, "")
 			continue
 		}
 		epID := g.ensureNodeID(domainKey, revisionID, epKey, epName, "")
 		if epID == 0 {
+			g.noteCall(c, OutcomeDropped, CodeLinkNoNode, epKey)
 			continue
 		}
 		g.mergeBraceEndpointTwin(domainKey, method, c.path, epKey, epID)
@@ -371,8 +373,17 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 		}
 		result.EdgesCreated += e
 		result.EvidenceCreated += ev
+		g.noteCall(c, OutcomeKept, CodeLinkOutbound, epKey)
 	}
 	return nil
+}
+
+// noteCall records what became of a queued call.
+func (g *Graph) noteCall(c pendingCall, outcome, code, result string) {
+	g.note(Disposition{
+		File: c.file, Line: c.line, Kind: c.fact.Kind, Origin: originOf(c.fact), Stage: StageLink,
+		Raw: rawFact(c.fact), Outcome: outcome, Code: code, Result: result,
+	})
 }
 
 type unmatchedCall struct {

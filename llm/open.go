@@ -9,7 +9,8 @@ import "strings"
 //	openai:<model>       OPENAI_API_KEY, optional OPENAI_BASE_URL (any OpenAI-compatible server)
 //	openrouter:<model>   OPENROUTER_API_KEY (model ids like "qwen/qwen3.5-35b-a3b")
 //	ollama:<model>       no key; OLLAMA_HOST (default localhost:11434), tags like "qwen3.5:4b"
-//	fake:<dir>           fixture replies
+//	fake:<dir>           fixture replies (a directory made by record: replays its run exactly)
+//	record:<dir>:<spec>  the backend <spec> with every request and answer saved under <dir>
 //
 // The first colon splits provider from model, so Ollama tags keep their own colon.
 func Open(spec string, env func(string) string) (Backend, error) {
@@ -18,6 +19,16 @@ func Open(spec string, env func(string) string) (Backend, error) {
 		return nil, ErrBadSpec
 	}
 	switch provider {
+	case "record":
+		dir, inner, ok := strings.Cut(arg, ":")
+		if !ok || dir == "" || inner == "" || strings.HasPrefix(inner, "record:") {
+			return nil, ErrBadSpec
+		}
+		b, err := Open(inner, env)
+		if err != nil {
+			return nil, err
+		}
+		return NewRecorder(dir, b)
 	case "fake":
 		return NewFake(arg), nil
 	case "anthropic":

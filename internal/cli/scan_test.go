@@ -251,3 +251,48 @@ func TestScanCmd_OutReportCarriesModelCoverage(t *testing.T) {
 		t.Errorf("quality_warnings = %s, want a list (err %v)", rep["quality_warnings"], err)
 	}
 }
+
+// W7 S0: scan --full --out writes the fact ledger beside the snapshot, and
+// --ledger-out puts it elsewhere (also for a local-database scan).
+func TestScanCmd_WritesTheFactLedger(t *testing.T) {
+	check := func(path string) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("no ledger: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) < 3 {
+			t.Fatalf("ledger has %d rows:\n%s", len(lines), raw)
+		}
+		for _, l := range lines {
+			var row struct {
+				File, Stage, Outcome, Code string
+			}
+			if err := json.Unmarshal([]byte(l), &row); err != nil || row.File == "" || row.Stage == "" || row.Outcome == "" || row.Code == "" {
+				t.Fatalf("bad row %q: %v", l, err)
+			}
+		}
+	}
+	e := scanRepoEnv(t)
+	out := t.TempDir()
+	var buf bytes.Buffer
+	code, err := runScanFull(context.Background(), &buf, nil, e.root, scanCLIOptions{
+		Full: true, NoProfile: true, Out: out, Model: "fake:" + filepath.Join("testdata", "extract-fake"), Concurrency: 1,
+	}, noEnv)
+	if code != 0 || err != nil {
+		t.Fatalf("code=%d err=%v\n%s", code, err, buf.String())
+	}
+	check(filepath.Join(out, "ledger.jsonl"))
+
+	e2 := scanRepoEnv(t)
+	elsewhere := filepath.Join(t.TempDir(), "sub", "l.jsonl")
+	buf.Reset()
+	code, err = runScanFull(context.Background(), &buf, e2.g, e2.root, scanCLIOptions{
+		Full: true, Model: "fake:" + filepath.Join("testdata", "extract-fake"), Concurrency: 1, LedgerOut: elsewhere,
+	}, noEnv)
+	if code != 0 || err != nil {
+		t.Fatalf("code=%d err=%v\n%s", code, err, buf.String())
+	}
+	check(elsewhere)
+}

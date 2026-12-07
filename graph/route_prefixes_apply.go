@@ -71,11 +71,14 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 			}
 			if hasBadPathSegment(res.Path, isJVMFile(files[i].filePath)) && !hasBadPathSegment(inFile, isJVMFile(files[i].filePath)) {
 				log.Printf("route prefix: %s: the prefix would put a variable of the program in the path (%s); the path is left as the file shows it", files[i].filePath, res.Path)
+				g.noteFact(StagePrecision, files[i].filePath, *f, OutcomeKept, CodePrefixRefused, "the prefix would put a variable of the program in the path: "+res.Path)
 				continue
 			}
+			before := *f
 			f.InFilePath = inFile
 			f.Target = res.Path
 			f.PrefixSites = append(f.PrefixSites, res.Sites...)
+			g.noteFact(StagePrecision, files[i].filePath, before, OutcomeRewritten, CodePrefixApplied, inFile+" -> "+res.Path)
 		}
 	}
 }

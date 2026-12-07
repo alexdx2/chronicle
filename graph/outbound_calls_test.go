@@ -233,8 +233,17 @@ func TestOutbound_RelativePathThroughConfiguredClient(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			writeTree(t, map[string]string{c.file: c.src, c.cfgSrc: c.key + "=" + c.addr + "\n"})
-			cfg := &ConfigHosts{}
+			files := map[string]string{c.file: c.src}
+			if c.file == "src/clients/pricing.ts" {
+				// the wrapper the client calls; its sink takes the base and the path from the caller
+				files["src/clients/http.ts"] = "export async function apiFetch(base: string, path: string) {\n  return fetch(`${base}${path}`);\n}\n"
+			}
+			all := map[string]string{c.cfgSrc: c.key + "=" + c.addr + "\n"}
+			for p, b := range files {
+				all[p] = b
+			}
+			writeTree(t, all)
+			cfg := &ConfigHosts{Code: indexFiles(files)}
 			cfg.Add(c.key, c.addr, c.cfgSrc)
 			cfg.Add("telemetry.url", c.addr, c.cfgSrc)
 			g, s, res := resolveFiles(t, cfg, srcFacts{c.file, []Fact{
@@ -244,6 +253,9 @@ func TestOutbound_RelativePathThroughConfiguredClient(t *testing.T) {
 				t.Fatalf("unresolved: %+v", res.Unresolved)
 			}
 			rows := edgeRows(t, s, "CALLS_SERVICE")
+			for _, r := range g.Ledger().Rows() {
+				t.Logf("LEDGER %s %s %s %s:%d %s | %s", r.Stage, r.Outcome, r.Code, r.File, r.Line, r.Kind, r.Detail)
+			}
 			want := "service:external_system:demo:" + c.host
 			ev, ok := rows[want]
 			if !ok {

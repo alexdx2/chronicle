@@ -11,7 +11,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/alexdx2/chronicle-core/graph"
-	"github.com/alexdx2/chronicle-core/truth/extract"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
 
 // Spring Cloud Gateway routes and application names, read from application*
@@ -23,7 +23,7 @@ import (
 // parseGatewayConfig reads the gateway routes and the application name of one
 // config file. manifestOf names the manifest of the module that owns a file.
 func parseGatewayConfig(t *graph.ConfigHosts, file string, body []byte, manifestOf func(string) string) {
-	if extract.IsTestPath(file) {
+	if lexicon.Default().IsTestPath(file) {
 		// Test resources (src/test/resources/application.yml) describe a fixture,
 		// not the deployed service; the reference reader skips them too.
 		return

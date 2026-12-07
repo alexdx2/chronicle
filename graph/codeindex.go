@@ -1,0 +1,433 @@
+package graph
+
+import (
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/alexdx2/chronicle-core/internal/lexis"
+)
+
+// The code index is the repository-wide table of definitions the value
+// resolver (values.go) follows across files: constants and assignments outside
+// function bodies, functions with their parameters, imports, and the call
+// sites of every callee name. scan/codeindex.go builds it with internal/lexis,
+// one lexer for every language family; nothing here knows a language or a
+// framework. A file that is being resolved is read again with lexis for its
+// local names; the index answers only what lives in another file.
+
+// CodeDef is a name bound to an expression: a constant, a class attribute, a
+// member of an object literal (Class names the owner), `this.x = …`.
+type CodeDef struct {
+	File  string
+	Class string // enclosing type, or the constant that holds the object literal
+	Name  string
+	Recv  string // `this`, `self` for a member assignment
+	Kind  string // decl | assign | member
+	Expr  string // the right-hand side as written (capped)
+	Line  int
+	Text  string // the declaring line
+	Scope int    // scope id in the file's lexis model
+	Local bool   // defined inside a function body
+	// Value is the literal text when Expr is exactly one literal without
+	// interpolation, HasValue says it is one.
+	Value    string
+	HasValue bool
+}
+
+// CodeFunc is a function, method or constructor with its parameter names.
+type CodeFunc struct {
+	File   string
+	Class  string
+	Name   string
+	Params []string
+	Scope  int
+	Line   int
+}
+
+// CodeCall is one call of a callee name: where it stands and what it passes.
+type CodeCall struct {
+	File  string
+	Line  int
+	Scope int
+	Args  []CodeArg
+}
+
+// CodeArg is one argument of a call site.
+type CodeArg struct{ Name, Text string }
+
+// CodeImport is one import of a file.
+type CodeImport struct {
+	File  string
+	Path  string
+	Names []string
+	Line  int
+}
+
+// CodeIndex is the repository's code index.
+type CodeIndex struct {
+	Defs    []CodeDef
+	Funcs   []CodeFunc
+	Imports []CodeImport
+	Calls   map[string][]CodeCall
+	// Files lists every indexed source file (repo-relative, slash separated).
+	Files []string
+
+	once        sync.Once
+	defsByName  map[string][]int
+	funcsByName map[string][]int
+	importsOf   map[string][]int
+	fileSet     map[string]bool
+}
+
+func (x *CodeIndex) build() {
+	x.once.Do(func() {
+		x.defsByName = map[string][]int{}
+		x.funcsByName = map[string][]int{}
+		x.importsOf = map[string][]int{}
+		x.fileSet = map[string]bool{}
+		for i, d := range x.Defs {
+			x.defsByName[d.Name] = append(x.defsByName[d.Name], i)
+		}
+		for i, f := range x.Funcs {
+			x.funcsByName[f.Name] = append(x.funcsByName[f.Name], i)
+		}
+		for i, im := range x.Imports {
+			x.importsOf[im.File] = append(x.importsOf[im.File], i)
+		}
+		for _, f := range x.Files {
+			x.fileSet[f] = true
+		}
+	})
+}
+
+// DefsNamed lists the definitions called name.
+func (x *CodeIndex) DefsNamed(name string) []CodeDef {
+	if x == nil {
+		return nil
+	}
+	x.build()
+	var out []CodeDef
+	for _, i := range x.defsByName[name] {
+		out = append(out, x.Defs[i])
+	}
+	return out
+}
+
+// FuncsNamed lists the functions called name.
+func (x *CodeIndex) FuncsNamed(name string) []CodeFunc {
+	if x == nil {
+		return nil
+	}
+	x.build()
+	var out []CodeFunc
+	for _, i := range x.funcsByName[name] {
+		out = append(out, x.Funcs[i])
+	}
+	return out
+}
+
+// ImportsOf lists the imports of one file.
+func (x *CodeIndex) ImportsOf(file string) []CodeImport {
+	if x == nil {
+		return nil
+	}
+	x.build()
+	var out []CodeImport
+	for _, i := range x.importsOf[file] {
+		out = append(out, x.Imports[i])
+	}
+	return out
+}
+
+// importExts are the extensions an import specifier may omit, in the order a
+// module system tries them.
+var importExts = []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".php", ".go", ".kt", ".java", ".cs", ".rs",
+	"/index.ts", "/index.tsx", "/index.js", "/__init__.py", "/mod.rs"}
+
+// ResolveImport maps an import specifier written in file to the repository
+// files it names: a relative path (`./x`, `../x.js`, `.x`), a dotted module or
+// class (`a.b.C`, `a::b`), a package path whose tail is a repository
+// directory (a Go import). Empty when nothing in the repository matches.
+func (x *CodeIndex) ResolveImport(from, spec string) []string {
+	if x == nil || spec == "" {
+		return nil
+	}
+	x.build()
+	spec = strings.TrimSpace(spec)
+	var cands []string
+	switch {
+	case strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../"):
+		cands = append(cands, path.Join(path.Dir(from), spec))
+	case strings.HasPrefix(spec, ".") && !strings.Contains(spec, "/"):
+		// python relative: .x / ..x.y
+		dots := len(spec) - len(strings.TrimLeft(spec, "."))
+		dir := path.Dir(from)
+		for i := 1; i < dots; i++ {
+			dir = path.Dir(dir)
+		}
+		cands = append(cands, path.Join(dir, strings.ReplaceAll(strings.TrimLeft(spec, "."), ".", "/")))
+	default:
+		cands = append(cands, strings.ReplaceAll(strings.ReplaceAll(spec, "::", "/"), ".", "/"))
+		if strings.Contains(spec, "/") {
+			cands = append(cands, spec)
+		}
+	}
+	rel := strings.HasPrefix(spec, ".")
+	var out []string
+	seen := map[string]bool{}
+	add := func(f string) {
+		if !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	for _, c := range cands {
+		c = strings.TrimSuffix(c, "/")
+		// `./x.js` names x.ts in a TypeScript project
+		stem := c
+		if e := path.Ext(c); e == ".js" || e == ".jsx" || e == ".mjs" || e == ".cjs" {
+			stem = strings.TrimSuffix(c, e)
+		}
+		for _, base := range []string{c, stem} {
+			for _, e := range importExts {
+				if f := base + e; x.fileSet[f] {
+					add(f)
+				}
+			}
+		}
+		if len(out) > 0 && rel {
+			continue
+		}
+		if !rel {
+			// the import names a module by a path from some source root: the
+			// repository file whose path ends with it
+			for _, f := range x.Files {
+				for _, e := range importExts {
+					if strings.HasSuffix(f, "/"+c+e) || f == c+e {
+						add(f)
+					}
+				}
+			}
+			if len(out) == 0 {
+				// a package directory (Go): every file of the directory
+				for _, f := range x.Files {
+					if d := path.Dir(f); d == c || strings.HasSuffix(d, "/"+c) {
+						add(f)
+					}
+				}
+			}
+			if len(out) == 0 {
+				// a class imported by its fully qualified name: a.b.C -> the file C.*
+				// under a/b/, found by the last two path elements
+				parts := strings.Split(c, "/")
+				if n := len(parts); n >= 1 {
+					var one []string
+					for _, f := range x.Files {
+						if strings.TrimSuffix(path.Base(f), path.Ext(f)) == parts[n-1] {
+							one = append(one, f)
+						}
+					}
+					if len(one) == 1 {
+						add(one[0])
+					}
+				}
+				if n := len(parts); n >= 2 && len(out) == 0 {
+					tail := strings.Join(parts[n-2:], "/")
+					for _, f := range x.Files {
+						stemF := strings.TrimSuffix(f, path.Ext(f))
+						if strings.HasSuffix(stemF, "/"+tail) {
+							add(f)
+						}
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ImportedFiles returns the repository files a name of file's imports comes
+// from: the files of every import statement that lists name (or, for a
+// whole-module import, whose module stem is name).
+func (x *CodeIndex) ImportedFiles(file, name string) []string {
+	var out []string
+	for _, im := range x.ImportsOf(file) {
+		hit := false
+		for _, n := range im.Names {
+			if n == name {
+				hit = true
+			}
+		}
+		if !hit {
+			stem := path.Base(strings.TrimRight(im.Path, "/"))
+			stem = strings.TrimSuffix(stem, path.Ext(stem))
+			if i := strings.LastIndexAny(im.Path, "./:"); i >= 0 && i < len(im.Path)-1 {
+				if tail := im.Path[i+1:]; tail == name {
+					hit = true
+				}
+			}
+			if stem == name {
+				hit = true
+			}
+		}
+		if hit {
+			fs := x.ResolveImport(file, im.Path)
+			// a member import (`import a.b.Paths.TRIPS`, `use a::b::C`): the file is the parent
+			for p := im.Path; len(fs) == 0 && strings.ContainsAny(p, ".:/"); {
+				i := strings.LastIndexAny(p, ".:/")
+				p = strings.TrimRight(p[:i], ".:/")
+				if p == "" {
+					break
+				}
+				fs = x.ResolveImport(file, p)
+			}
+			out = append(out, fs...)
+		}
+	}
+	return out
+}
+
+var (
+	enumTailRe  = regexp.MustCompile(`,\s*([A-Za-z_]\w*)\s*=\s*('[^'\n]*'|"[^"\n]*"|` + "`[^`\\n]*`" + `)`)
+	blockLineRe = regexp.MustCompile(`^\s*([A-Za-z_]\w*)\s*(?:[\w.*\[\]]+\s*)?=\s*(.+?)\s*$`)
+)
+
+const maxDefExpr = 400
+
+// indexTypes names the type scopes seen (a call of one is a constructor call).
+type indexTypes map[string]bool
+
+// AddFile records what one lexed file defines. It keeps no reference to the
+// lexical model: the index holds only the compact tables.
+func (x *CodeIndex) AddFile(f *lexis.File, types indexTypes) {
+	if f == nil || !f.Known() {
+		return
+	}
+	x.Files = append(x.Files, f.Path)
+	if x.Calls == nil {
+		x.Calls = map[string][]CodeCall{}
+	}
+	typeName := func(scope int) string {
+		if ts := typeScopeOf(f, scope); ts >= 0 {
+			return f.Scopes[ts].Name
+		}
+		return ""
+	}
+	for _, s := range f.Scopes {
+		switch {
+		case s.Kind == lexis.ScopeFunc && s.Name != "":
+			x.Funcs = append(x.Funcs, CodeFunc{File: f.Path, Class: typeName(s.ID), Name: s.Name, Params: s.Params, Scope: s.ID, Line: s.Line})
+		case s.Kind == lexis.ScopeType && s.Name != "" && types != nil:
+			types[s.Name] = true
+		}
+	}
+	for _, im := range f.Imports {
+		x.Imports = append(x.Imports, CodeImport{File: f.Path, Path: im.Path, Names: im.Names, Line: im.Line})
+	}
+	add := func(a lexis.Assign, class, expr string, line int, str int) {
+		d := CodeDef{File: f.Path, Class: class, Name: a.Name, Recv: a.Recv, Kind: a.Kind, Line: line, Scope: a.Scope,
+			Local: a.Scope >= 0 && a.Scope < len(f.Scopes) && (f.Scopes[a.Scope].Kind == lexis.ScopeFunc || f.Scopes[a.Scope].Kind == lexis.ScopeBlock)}
+		if len(expr) > maxDefExpr {
+			expr = expr[:maxDefExpr]
+		}
+		d.Expr = expr
+		d.Text = lineText(f, line)
+		if str >= 0 && str < len(f.Strs) && !f.Strs[str].HasInterp() {
+			d.Value, d.HasValue = f.Strs[str].Value(), true
+		}
+		if !d.HasValue {
+			if q := strings.TrimSpace(expr); len(q) >= 2 && (q[0] == '\'' || q[0] == '"') && q[len(q)-1] == q[0] && !strings.ContainsAny(q[1:len(q)-1], "'\"\\") {
+				d.Value, d.HasValue = q[1:len(q)-1], true
+			}
+		}
+		x.Defs = append(x.Defs, d)
+	}
+	for _, a := range f.Assigns {
+		local := a.Scope >= 0 && a.Scope < len(f.Scopes) && (f.Scopes[a.Scope].Kind == lexis.ScopeFunc || f.Scopes[a.Scope].Kind == lexis.ScopeBlock)
+		literal := a.Str >= 0 && a.Str < len(f.Strs) && !f.Strs[a.Str].HasInterp()
+		if local && !isRecv(a.Recv) && !literal {
+			continue
+		}
+		class := ownerOf(f, a)
+		if a.Kind == "member" && class == "" {
+			continue
+		}
+		if local {
+			class = ""
+		}
+		expr := a.Expr
+		if a.Str < 0 && a.Scope >= 0 && a.Scope < len(f.Scopes) && f.Scopes[a.Scope].Kind == lexis.ScopeType {
+			// an enum written on one line: `A = 'q.a', B = 'q.b'`
+			if tails := enumTailRe.FindAllStringSubmatchIndex(expr, -1); len(tails) > 0 {
+				for _, m := range tails {
+					b := a
+					b.Name = expr[m[2]:m[3]]
+					add(b, class, expr[m[4]:m[5]], a.Line, -2)
+					x.Defs[len(x.Defs)-1].Value, x.Defs[len(x.Defs)-1].HasValue = strings.Trim(expr[m[4]:m[5]], "'\"`"), true
+				}
+				expr = expr[:tails[0][0]]
+			}
+		}
+		add(a, class, expr, a.Line, a.Str)
+	}
+	for _, c := range f.Calls {
+		name := c.Name()
+		if (name == "const" || name == "var") && c.Off >= 0 && c.End <= len(f.Src) && !c.Decl {
+			// a const/var block: one definition per line
+			for i, ln := range strings.Split(string(f.Src[c.Off:c.End]), "\n") {
+				if m := blockLineRe.FindStringSubmatch(strings.TrimPrefix(strings.TrimSpace(ln), name+"(")); m != nil {
+					a := lexis.Assign{Name: m[1], Kind: "decl", Scope: c.Scope, Str: -1}
+					add(a, "", strings.TrimRight(m[2], ")"), c.Line+i, -2)
+					v := &x.Defs[len(x.Defs)-1]
+					if q := strings.TrimRight(m[2], ")"); len(q) >= 2 && (q[0] == '"' || q[0] == '`') && q[len(q)-1] == q[0] && !strings.ContainsAny(q[1:len(q)-1], "\"`") {
+						v.Value, v.HasValue = q[1:len(q)-1], true
+					}
+				}
+			}
+			continue
+		}
+		if c.Decl || name == "" || len(c.Args) == 0 && !types[name] && !(name[0] >= 'A' && name[0] <= 'Z') {
+			continue
+		}
+		cc := CodeCall{File: f.Path, Line: c.Line, Scope: c.Scope}
+		for _, a := range c.Args {
+			t := a.Text
+			if len(t) > 240 {
+				t = t[:240]
+			}
+			cc.Args = append(cc.Args, CodeArg{Name: a.Name, Text: t})
+		}
+		x.Calls[name] = append(x.Calls[name], cc)
+	}
+}
+
+// Finish drops the call sites of names that no function or type of the
+// repository declares (nothing can follow a parameter into them) and caps the
+// rest.
+func (x *CodeIndex) Finish(types indexTypes) {
+	declared := map[string]bool{}
+	for _, f := range x.Funcs {
+		declared[f.Name] = true
+		if f.Class != "" && ctorNames[f.Name] {
+			declared[f.Class] = true
+		}
+	}
+	for t := range types {
+		declared[t] = true
+	}
+	for n, cs := range x.Calls {
+		if !declared[n] {
+			delete(x.Calls, n)
+		} else if len(cs) > 24 {
+			x.Calls[n] = cs[:24]
+		}
+	}
+	sort.Strings(x.Files)
+}
+
+// NewIndexTypes returns the scratch set AddFile and Finish share.
+func NewIndexTypes() indexTypes { return indexTypes{} }

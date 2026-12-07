@@ -167,10 +167,10 @@ func (g *Graph) precisionChannel(filePath, raw, name string, fromConfig bool, or
 				continue
 			}
 			if r.To == "" {
-				g.precisionNote(filePath, "channel "+name, r.Reason+" ("+r.SiteFile+":"+r.SiteLn+")")
+				g.precisionResolve(filePath, OutcomeDropped, CodeChRenameDrop, "channel "+name, r.Reason+" ("+r.SiteFile+":"+r.SiteLn+")")
 				return name, true
 			}
-			g.precisionNote(filePath, "channel "+name, fmt.Sprintf("is called %s: %s (%s:%s)", r.To, r.Reason, r.SiteFile, r.SiteLn))
+			g.precisionResolve(filePath, OutcomeRewritten, CodeChRenamed, "channel "+name, fmt.Sprintf("is called %s: %s (%s:%s)", r.To, r.Reason, r.SiteFile, r.SiteLn))
 			return r.To, false
 		}
 	}
@@ -178,7 +178,7 @@ func (g *Graph) precisionChannel(filePath, raw, name string, fromConfig bool, or
 		return name, false
 	}
 	if isSettingsAttr(name) {
-		g.precisionNote(filePath, "channel "+name, "an attribute of a settings object that no settings default or env file defines")
+		g.precisionResolve(filePath, OutcomeDropped, CodeChSettingsAttr, "channel "+name, "an attribute of a settings object that no settings default or env file defines")
 		return name, true
 	}
 	if !pascalTypeRe.MatchString(name) || len(name) < 3 {
@@ -200,6 +200,6 @@ func (g *Graph) precisionChannel(filePath, raw, name string, fromConfig bool, or
 	if !regexp.MustCompile(`\b` + regexp.QuoteMeta(last) + `\b`).MatchString(bare) {
 		return name, false
 	}
-	g.precisionNote(filePath, "channel "+name, "a message type used in this file (never written as a name in quotes), not a channel name")
+	g.precisionResolve(filePath, OutcomeDropped, CodeChMessageType, "channel "+name, "a message type used in this file (never written as a name in quotes), not a channel name")
 	return name, true
 }

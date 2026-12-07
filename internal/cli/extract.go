@@ -130,6 +130,10 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 			} else if err := os.WriteFile(opts.UsageOut, append(data, '\n'), 0o644); err != nil {
 				return 1, fmt.Errorf("chronicle extract: write usage: %w", err)
 			}
+			// the fact ledger goes beside it
+			if err := writeLedger(filepath.Join(filepath.Dir(opts.UsageOut), "ledger.jsonl"), g.Ledger()); err != nil {
+				return 1, fmt.Errorf("chronicle extract: %w", err)
+			}
 		}
 	}
 	if runErr != nil {

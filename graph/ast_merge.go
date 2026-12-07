@@ -22,8 +22,22 @@ import (
 //
 // tech is the manifest tech list; nil/empty falls back to DefaultRulesets (NestJS+GraphQL+WebSocket).
 func MergeASTFacts(filePath string, llmFacts []map[string]any, llmFromType string, tech []string) (mergedFacts []map[string]any, fromType string) {
-	fromType = llmFromType
+	return MergeASTFactsNoted(filePath, llmFacts, llmFromType, tech, nil)
+}
 
+// MergeASTFactsNoted is MergeASTFacts that records, in led, every parser fact
+// the merge added to the answer and every one the model's fact absorbed.
+func MergeASTFactsNoted(filePath string, llmFacts []map[string]any, llmFromType string, tech []string, led *Ledger) (mergedFacts []map[string]any, fromType string) {
+	fromType = llmFromType
+	union := func(parser, model []map[string]any) []map[string]any {
+		return unionFactsNoted(parser, model, func(f map[string]any, outcome, code, detail string) {
+			raw, _ := json.Marshal(f)
+			kind, _ := f["kind"].(string)
+			line, _ := f["line"].(float64)
+			led.Add(Disposition{File: filePath, Line: int(line), Kind: kind, Origin: OriginAST, Stage: StageMerge,
+				Raw: raw, Outcome: outcome, Code: code, Detail: detail})
+		})
+	}
 	// --- TypeScript ---
 	if isTypeScriptFile(filePath) {
 		content := readFileContent(filePath)
@@ -42,7 +56,7 @@ func MergeASTFacts(filePath string, llmFacts []map[string]any, llmFromType strin
 				fromType = semantic.FromType
 			}
 
-			mergedFacts = unionFacts(astFacts, llmFacts)
+			mergedFacts = union(astFacts, llmFacts)
 			return mergedFacts, fromType
 		}
 	}
@@ -82,7 +96,7 @@ func MergeASTFacts(filePath string, llmFacts []map[string]any, llmFromType strin
 			if len(astFacts) > 0 && fromType == "" {
 				fromType = "schema"
 			}
-			mergedFacts = unionFacts(astFacts, llmFacts)
+			mergedFacts = union(astFacts, llmFacts)
 			return mergedFacts, fromType
 		}
 	}
@@ -161,7 +175,7 @@ func MergeASTFacts(filePath string, llmFacts []map[string]any, llmFromType strin
 					fromType = "model"
 				}
 			}
-			mergedFacts = unionFacts(detFacts, llmFacts)
+			mergedFacts = union(detFacts, llmFacts)
 			return mergedFacts, fromType
 		}
 	}
@@ -174,8 +188,13 @@ func MergeASTFacts(filePath string, llmFacts []map[string]any, llmFromType strin
 // llmFactsJSON is the raw JSON string from the artifact ("[]" or valid JSON array).
 // Returns merged facts as a JSON string and the resolved from_type.
 func MergeASTFactsJSON(filePath, llmFactsJSON, llmFromType string, tech []string) (string, string) {
+	return MergeASTFactsJSONNoted(filePath, llmFactsJSON, llmFromType, tech, nil)
+}
+
+// MergeASTFactsJSONNoted is MergeASTFactsJSON recording the merge in led.
+func MergeASTFactsJSONNoted(filePath, llmFactsJSON, llmFromType string, tech []string, led *Ledger) (string, string) {
 	llmFacts := parseFacts(llmFactsJSON)
-	merged, fromType := MergeASTFacts(filePath, llmFacts, llmFromType, tech)
+	merged, fromType := MergeASTFactsNoted(filePath, llmFacts, llmFromType, tech, led)
 	if len(merged) == 0 {
 		return llmFactsJSON, fromType
 	}
@@ -256,6 +275,12 @@ func factKey(f map[string]any) string {
 // LLM "consumes battle.result" (no transport) would beat an AST "consumes
 // battle.result [transport=local]", and the local-skip guard would never fire.
 func unionFacts(astFacts, llmFacts []map[string]any) []map[string]any {
+	return unionFactsNoted(astFacts, llmFacts, nil)
+}
+
+// unionFactsNoted is unionFacts that says, for every parser fact, whether it
+// was added to the answer or absorbed by the model's fact of the same key.
+func unionFactsNoted(astFacts, llmFacts []map[string]any, note func(f map[string]any, outcome, code, detail string)) []map[string]any {
 	// Index LLM facts by dedup key for fast lookup.
 	llmByKey := make(map[string]int, len(llmFacts)) // key → index in llmFacts
 	for i, f := range llmFacts {
@@ -303,6 +328,11 @@ func unionFacts(astFacts, llmFacts []map[string]any) []map[string]any {
 		if !corroborated[i] {
 			f["origin"] = "ast"
 			result = append(result, f)
+			if note != nil {
+				note(f, OutcomeAdded, CodeMergeASTAdded, "")
+			}
+		} else if note != nil {
+			note(f, OutcomeMerged, CodeMergeASTDup, "the model stated the same fact")
 		}
 	}
 	// Append all LLM facts (they always win on overlap, now enriched with AST-only fields).

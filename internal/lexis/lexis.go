@@ -1,0 +1,280 @@
+// Package lexis is the one lexical layer of the scan: it reads a source file
+// once and says where the comments are, what the string literals hold (with
+// their interpolations split out), and what the calls, annotations, scopes,
+// assignments and imports of the file are. It is a lexer plus a token-level
+// structure pass, not a parser: it knows the SHAPE of code per syntax family
+// and nothing about any framework. Words (declaration keywords, modifiers,
+// comment openers) come from the lexicon (scan/builtin/lexicon.yaml).
+//
+// Tokens inside comments never produce strings, calls, annotations or
+// definitions: this is the single comment- and string-awareness layer.
+//
+// Known limits, kept on purpose: JS regex literals are lexed as division and
+// strings (a quote inside a regex can open a false string, which then needs a
+// closing quote on the same line to count); here-documents are not lexed;
+// Python/Go parameter lists are read by a shape rule (name before `:` or `=`,
+// else the last identifier).
+package lexis
+
+import (
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
+)
+
+// TokKind classifies a token.
+type TokKind int
+
+const (
+	Ident TokKind = iota
+	Str           // a string literal; Tok.Str indexes File.Strs
+	Num
+	Punct // one punctuation byte
+	Op    // a multi-byte operator: :: -> => := ?. == != <= >= && || ++
+)
+
+// Tok is one token. Off/End are byte offsets, Line is 1-based.
+type Tok struct {
+	Kind           TokKind
+	Off, End, Line int
+	Text           string
+	Str            int // index into File.Strs for a Str token, else -1
+}
+
+// StrPart is a run of literal text or one interpolated expression.
+type StrPart struct {
+	Lit     string
+	Expr    string
+	ExprOff int // byte offset of Expr in the file; 0 for a literal part
+	IsExpr  bool
+}
+
+// StrLit is a string literal.
+type StrLit struct {
+	Tok   int // index of its token in File.Toks
+	Off   int // offset of the opening quote or prefix
+	End   int
+	Line  int
+	Quote string // the delimiter: ", ', `, """, '''
+	Parts []StrPart
+}
+
+// Value is the literal text with every interpolation removed.
+func (s StrLit) Value() string {
+	var b []byte
+	for _, p := range s.Parts {
+		if !p.IsExpr {
+			b = append(b, p.Lit...)
+		}
+	}
+	return string(b)
+}
+
+// HasInterp says the literal holds at least one interpolated expression.
+func (s StrLit) HasInterp() bool {
+	for _, p := range s.Parts {
+		if p.IsExpr {
+			return true
+		}
+	}
+	return false
+}
+
+// Arg is one top-level argument of a call or annotation.
+type Arg struct {
+	Off, End int
+	Line     int
+	Text     string
+	Name     string // keyword / named argument: `name=v`, `name: v`
+	Str      int    // index into File.Strs when the value is exactly one literal, else -1
+}
+
+// Call is a call expression `callee(args)`.
+type Call struct {
+	Callee  []string // receiver chain, last = name: ["this","client","get"]
+	Args    []Arg
+	Line    int  // line of the callee's first identifier
+	EndLine int  // line of the closing parenthesis
+	Off     int  // offset of the callee's first identifier
+	End     int  // offset after the closing parenthesis
+	Scope   int  // innermost scope id
+	Chained bool // the receiver is itself a call or an index: `a(x).b(y)`
+	Decl    bool // a declaration that looks like a call: `fun get(id: Int)`, `String get(int id) {`
+}
+
+// Name is the last element of the callee chain.
+func (c Call) Name() string {
+	if len(c.Callee) == 0 {
+		return ""
+	}
+	return c.Callee[len(c.Callee)-1]
+}
+
+// Annot is an annotation, decorator or attribute: `@Name(args)`, `#[Name(args)]`, `[Name(args)]`.
+type Annot struct {
+	Name   string
+	Args   []Arg
+	Line   int
+	Off    int
+	Target int // index in File.Scopes of the declaration it decorates, -1 when none
+}
+
+// ScopeKind classifies a scope.
+type ScopeKind int
+
+const (
+	ScopeFile ScopeKind = iota
+	ScopeType
+	ScopeFunc
+	ScopeBlock
+	ScopeObject
+)
+
+// Scope is a region of the file with a name: the file, a type, a function, a block.
+type Scope struct {
+	ID, Parent int
+	Kind       ScopeKind
+	Name       string
+	Params     []string
+	Line       int // line of the declaration's name (or opener)
+	EndLine    int
+	BodyLess   bool // a method declaration with no body (interface member, abstract method)
+	Interface  bool // a type scope that holds only declarations (interface, protocol, trait, abstract class)
+
+	nameTok int
+}
+
+// Assign is an assignment or a declaration with an initializer.
+type Assign struct {
+	Name    string
+	Recv    string // `self`, `this` or another receiver of `a.b = x`
+	Kind    string // decl | assign | member
+	Expr    string // the right-hand side as written
+	ExprOff int
+	Str     int // index into File.Strs when Expr is exactly one literal, else -1
+	Line    int
+	EndLine int
+	Scope   int
+}
+
+// Import is a module import with the names it brings in.
+type Import struct {
+	Path  string
+	Names []string
+	Line  int
+	Off   int
+}
+
+// File is the lexical model of one source file.
+type File struct {
+	Path    string
+	Family  string // "" when the lexicon does not know the file type
+	Src     []byte
+	Toks    []Tok
+	Strs    []StrLit
+	Calls   []Call
+	Annots  []Annot
+	Scopes  []Scope // Scopes[0] is the file
+	Assigns []Assign
+	Imports []Import
+	Mask    []bool // per byte: inside a comment
+
+	lineStart []int
+}
+
+// Known says the lexicon knows the file's family.
+func (f *File) Known() bool { return f.Family != "" }
+
+// LineOf returns the 1-based line of a byte offset.
+func (f *File) LineOf(off int) int {
+	lo, hi := 0, len(f.lineStart)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if f.lineStart[m] <= off {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+// Masked returns the source with every comment byte replaced by a space
+// (newlines kept), so a pattern over the result sees live code only.
+func (f *File) Masked() []byte {
+	out := make([]byte, len(f.Src))
+	for i, c := range f.Src {
+		if i < len(f.Mask) && f.Mask[i] && c != '\n' && c != '\r' {
+			out[i] = ' '
+		} else {
+			out[i] = c
+		}
+	}
+	return out
+}
+
+// CommentLine says every non-blank byte of the 1-based line is comment.
+func (f *File) CommentLine(line int) bool {
+	if line < 1 || line > len(f.lineStart) {
+		return false
+	}
+	a := f.lineStart[line-1]
+	b := len(f.Src)
+	if line < len(f.lineStart) {
+		b = f.lineStart[line]
+	}
+	seen := false
+	for i := a; i < b; i++ {
+		c := f.Src[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			continue
+		}
+		if i >= len(f.Mask) || !f.Mask[i] {
+			return false
+		}
+		seen = true
+	}
+	return seen
+}
+
+// StrsOnLine returns the literals that start on a 1-based line.
+func (f *File) StrsOnLine(line int) []StrLit {
+	var out []StrLit
+	for _, s := range f.Strs {
+		if s.Line == line {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Scan lexes one file. lx nil means the embedded lexicon. A file whose type the
+// lexicon does not know gets a File with Family "" and no tokens.
+func Scan(path string, src []byte, lx *lexicon.Lexicon) *File { return scanFile(path, src, lx, true) }
+
+// ScanLex lexes one file without the structure pass: tokens, strings and the
+// comment mask only. It is what a caller that needs comment awareness pays for.
+func ScanLex(path string, src []byte, lx *lexicon.Lexicon) *File { return scanFile(path, src, lx, false) }
+
+func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure bool) *File {
+	if lx == nil {
+		lx = lexicon.Default()
+	}
+	f := &File{Path: path, Src: src, Family: lx.FamilyOf(path)}
+	f.lineStart = []int{0}
+	for i, c := range src {
+		if c == '\n' {
+			f.lineStart = append(f.lineStart, i+1)
+		}
+	}
+	f.Mask = make([]bool, len(src))
+	f.Scopes = []Scope{{ID: 0, Parent: -1, Kind: ScopeFile, Line: 1, EndLine: len(f.lineStart), nameTok: -1}}
+	if f.Family == "" {
+		return f
+	}
+	syn, _ := lx.Syntax(f.Family)
+	l := &lexer{f: f, src: src, n: len(src), syn: syn, fam: f.Family}
+	l.run()
+	if structure && f.Family != "xml" {
+		newStructure(f, lx).run()
+	}
+	return f
+}

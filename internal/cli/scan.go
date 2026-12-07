@@ -35,6 +35,9 @@ type scanCLIOptions struct {
 	// extraction model. NoProfile takes the deterministic seed instead.
 	ProfileModel string
 	NoProfile    bool
+	// LedgerOut is where the fact ledger (ledger.jsonl) goes; "" = <Out>/ledger.jsonl
+	// for a snapshot build, none otherwise.
+	LedgerOut string
 	// Out, when set, builds a layered snapshot (inventory, dependencies,
 	// profile, packs, extraction) and writes its files under <Out>/.depbot/
 	// instead of filling the local database.
@@ -86,6 +89,9 @@ func runScanFull(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot stri
 		NoExtract: opts.StructuralOnly,
 	})
 	if rep != nil {
+		if err := writeLedger(opts.LedgerOut, rep.Ledger); err != nil {
+			return 1, fmt.Errorf("chronicle scan: %w", err)
+		}
 		if err := writeJSON(w, rep); err != nil {
 			return 1, fmt.Errorf("chronicle scan: write report: %w", err)
 		}
@@ -207,6 +213,15 @@ func runScanSnapshot(ctx context.Context, w io.Writer, repoRoot string, opts sca
 		Backend: backend, Concurrency: opts.Concurrency, ContextWindow: opts.ContextWindow,
 		FileTimeout: opts.FileTimeout, Profile: prof,
 	})
+	if res != nil && res.Ledger != nil {
+		path := opts.LedgerOut
+		if path == "" {
+			path = filepath.Join(opts.Out, "ledger.jsonl")
+		}
+		if err := writeLedger(path, res.Ledger); err != nil {
+			return 1, fmt.Errorf("chronicle scan: %w", err)
+		}
+	}
 	if berr != nil {
 		return 1, fmt.Errorf("chronicle scan: %w", berr)
 	}
@@ -317,6 +332,30 @@ Exit code 0: complete. 1: error. 2: flags that do not go together. 3: no API key
 	f.StringVar(&o.ProfileModel, "profile-model", "", "Model spec for the repository profile (default: the extraction model); used with --out")
 	f.BoolVar(&o.NoProfile, "no-profile", false, "Skip the profile request and take the deterministic seed profile; used with --out")
 	f.StringVar(&o.Out, "out", "", "Build a layered snapshot of HEAD and write graph.jsonl, the manifest and profile.json under <dir>/.depbot/")
+	f.StringVar(&o.LedgerOut, "ledger-out", "", "Write the fact ledger (one JSON row per decision about a fact) to this file; with --out the default is <out>/ledger.jsonl")
 	f.StringVar(&o.UsageOut, "usage-out", "", "Write the full report JSON (per-file metrics included) to this file; with --out too")
 	return cmd
+}
+
+// writeLedger writes the fact ledger as JSON lines to path ("" or a nil ledger
+// writes nothing). The parent directory is created.
+func writeLedger(path string, l *graph.Ledger) error {
+	if path == "" || l == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("ledger: %w", err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("ledger: %w", err)
+	}
+	if err := graph.WriteLedgerJSONL(f, l.Rows()); err != nil {
+		f.Close()
+		return fmt.Errorf("ledger: write %s: %w", path, err)
+	}
+	if n := l.Overflow(); n > 0 {
+		fmt.Fprintf(os.Stderr, "ledger: %d rows over the cap were not kept\n", n)
+	}
+	return f.Close()
 }

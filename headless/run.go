@@ -871,7 +871,9 @@ func extractItem(ctx context.Context, in RunInput, b graph.CheckoutBatch, item g
 		if len(answers) == parts && fu.Status == "" {
 			parsed = mergeAnswers(answers)
 			// The run's own catalog: sanitize rules of a project .pack.yaml apply.
-			parsed.Facts, fu.Dropped = SanitizeFactsWithCatalog(guide.cat, item.FilePath, content, parsed.Facts)
+			parsed.Facts, fu.Dropped = sanitizeFactsNoted(guide.cat, item.FilePath, content, parsed.Facts, func(raw json.RawMessage, outcome, code, detail string) {
+				in.G.Ledger().Add(ledgerRow(item.FilePath, graph.StageSanitize, raw, outcome, code, detail))
+			})
 			fu.Facts = countFacts(parsed.Facts)
 		}
 		if parsed != nil {

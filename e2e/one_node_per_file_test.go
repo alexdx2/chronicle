@@ -285,9 +285,9 @@ func TestOneNodePerFile_TwoFilesSharingAStemKeepTwoNodes(t *testing.T) {
 		name, a, b, srcA, srcB string
 	}{
 		{"ts+js", "src/handler.ts", "src/handler.js",
-			"export class Handler {\n  run() { return 1; }\n}\n", "class Handler {\n  run() { return 2; }\n}\nmodule.exports = Handler;\n"},
+			"export class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\n", "class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\nmodule.exports = Handler;\n"},
 		{"cs+ts", "src/Orders.cs", "src/Orders.ts",
-			"namespace Shop {\n  public class Orders {\n    public int Count() { return 1; }\n  }\n}\n", "export class Orders {\n  count() { return 1; }\n}\n"},
+			"namespace Shop {\n  public class Orders {\n    public object Count() { return http.GetAsync(\"https://stock.example.com/items\"); }\n  }\n}\n", "export class Orders {\n  count() { return fetch('https://stock.example.com/items'); }\n}\n"},
 	}
 	for _, c := range cases {
 		for _, path := range []string{"U", "F"} {
@@ -365,8 +365,8 @@ func TestOneNodePerFile_PlainKeyOwnerIsFixed(t *testing.T) {
 	const (
 		tsFile   = "src/handler.ts"
 		jsFile   = "src/handler.js"
-		tsSrc    = "export class Handler {\n  run() { return 1; }\n}\n"
-		jsSrc    = "class Handler {\n  run() { return 2; }\n}\nmodule.exports = Handler;\n"
+		tsSrc    = "export class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\n"
+		jsSrc    = "class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\nmodule.exports = Handler;\n"
 		mainFile = "src/main.ts"
 		mainSrc  = "import { Handler } from './handler';\n\nexport class Main {\n  constructor(private readonly h: Handler) {}\n}\n"
 		plainKey = "code:provider:" + tjDomain + ":src/handler"

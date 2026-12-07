@@ -113,6 +113,9 @@ type FullReport struct {
 	Metrics         []FileMetric   `json:"metrics"`
 	Limitations     []string       `json:"limitations"`
 	Checks          []LayerCheck   `json:"checks,omitempty"`
+	// Ledger holds what the scan did with every fact (graph/ledger.go); the
+	// caller writes ledger.jsonl from it.
+	Ledger *graph.Ledger `json:"-"`
 	// ModelCoverage says how much the model found; QualityWarnings are the
 	// limitations that are about answer quality (they are also in Limitations).
 	ModelCoverage        ModelCoverage `json:"model_coverage"`
@@ -286,6 +289,7 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 	if g == nil {
 		return rep, errors.New("scan: FullScan needs a graph")
 	}
+	rep.Ledger = g.Ledger()
 	if o.Backend == nil && !o.NoExtract && !o.planOnly {
 		return rep, errors.New("scan: FullScan needs a backend unless NoExtract is set")
 	}

@@ -75,6 +75,9 @@ func LoadScanConfigErr(root string) (*scancfg.Config, error) {
 	var layers []*scancfg.Config
 	entries, _ := builtinScanConfigs.ReadDir("builtin")
 	for _, e := range entries {
+		if e.Name() == "lexicon.yaml" { // the lexical layer's data, not a scan-config layer
+			continue
+		}
 		b, _ := builtinScanConfigs.ReadFile("builtin/" + e.Name())
 		if c, err := scancfg.Parse(b, scancfg.SourceBuiltin); err == nil {
 			layers = append(layers, c)

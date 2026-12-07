@@ -59,11 +59,13 @@ type Fact struct {
 	// declarations (route_endpoints.go): the file's own prefixes (context path,
 	// application path) still apply to the in-file path it states.
 	ComposedRoute bool `json:"-"`
-	Reason       string `json:"reason,omitempty"`    // reason for relationship (e.g. parent container justification)
-	Section      string `json:"section,omitempty"`   // manifest section for "dependency" facts: dependencies|optionalDependencies|peerDependencies|devDependencies (default "dependencies")
-	Version      string `json:"version,omitempty"`   // dependency version as written in the manifest
-	Ecosystem    string `json:"ecosystem,omitempty"` // npm | nuget | go | python | maven | gradle
-	Line         int    `json:"line,omitempty"`      // line cited by the model or the dependencies pass
+	// site is the request sink the fact was matched to or made from (calls.go).
+	site      *CallSite
+	Reason    string `json:"reason,omitempty"`    // reason for relationship (e.g. parent container justification)
+	Section   string `json:"section,omitempty"`   // manifest section for "dependency" facts: dependencies|optionalDependencies|peerDependencies|devDependencies (default "dependencies")
+	Version   string `json:"version,omitempty"`   // dependency version as written in the manifest
+	Ecosystem string `json:"ecosystem,omitempty"` // npm | nuget | go | python | maven | gradle
+	Line      int    `json:"line,omitempty"`      // line cited by the model or the dependencies pass
 	// UnitKind is, on a deps-pass declares_service of a workspace unit, what
 	// the unit is: "app", "worker" or "library".
 	UnitKind string `json:"unit_kind,omitempty"`
@@ -215,6 +217,8 @@ type UnresolvedRef struct {
 	Kind     string `json:"kind"`
 	Target   string `json:"target"`
 	Reason   string `json:"reason"`
+	// Code is the ledger reason code of the refusal ("" = the generic one).
+	Code string `json:"-"`
 }
 
 // UnmatchedHTTPCall represents an http_call that created a CALLS_SERVICE edge
@@ -865,8 +869,18 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.domainConfig = g.configHosts[domainKey]
 	g.currentDomain = domainKey
 	g.srcCache = map[string]string{}
-	g.callClaims = map[string]map[int]bool{}
-	defer func() { g.domainConfig = nil; g.srcCache = nil; g.callClaims = nil; g.currentDomain = "" }()
+	g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
+	g.resolveRole = opts.ExtractionRole
+	defer func() {
+		g.resolveRole = ""
+		g.domainConfig = nil
+		g.srcCache = nil
+		g.liveCache = nil
+		g.codeCache = nil
+		g.valRes = nil
+		g.currentDomain = ""
+		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
+	}()
 	g.precisionEndpoints(allFiles)
 	allFiles = g.injectConfigUses(allFiles, domainKey)
 
@@ -1187,6 +1201,18 @@ func (g *Graph) stampModel(extractorID, metadata string) string {
 }
 
 func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath string, fact Fact, known map[string]bool, includeDevDeps bool) (createdCounts, *UnresolvedRef, error) {
+	prev := g.rc
+	rc := &resolveCtx{file: filePath, fact: fact}
+	g.rc = rc
+	counts, unresolved, err := g.resolveOneFactInner(domainKey, revisionID, filePath, fact, known, includeDevDeps)
+	g.rc = prev
+	if err == nil {
+		g.noteResolved(rc, counts, unresolved)
+	}
+	return counts, unresolved, err
+}
+
+func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath string, fact Fact, known map[string]bool, includeDevDeps bool) (createdCounts, *UnresolvedRef, error) {
 	var counts createdCounts
 	g.currentModel = g.fileModels[filePath]
 	// Evidence extractor identity follows the fact's provenance: AST-derived or
@@ -1196,14 +1222,15 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	// Deterministic mode resolves names only against a complete structural
 	// base — see detDefer.
 	if g.detDefer(filePath, fact) {
-		return counts, nil, nil
+		g.rc.deferred = true // the second pass resolves it and says what became of it
+		return g.skip(counts, "")
 	}
 
 	switch fact.Kind {
 	case "import":
 		// Filter: skip infrastructure and architectural deps
 		if !ShouldTrackDependency(fact.To) {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeImportUntracked, "infrastructure or architectural dependency")
 		}
 		// An asset is a real dependency and not a module: a stylesheet or an
 		// icon has no behaviour to ask about, and a code:provider node for it
@@ -1211,7 +1238,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// it is not an unresolved NAME either, and the unresolved list is the
 		// rescan queue's input.
 		if g.detOn() && structural.IsNonCodeImport(fact.To) {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeImportNonCode, "an asset, not a module")
 		}
 
 		// Create evidence for an import relationship
@@ -1339,7 +1366,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 		// Guard: never create a self-edge via the import handler.
 		if fromID != 0 && toID != 0 && fromID == toID {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		// Determine edge type based on from/to node types
@@ -1363,7 +1390,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		})
 		if err != nil {
 			// Edge might already exist — that's fine
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		counts.edges++
 
@@ -1396,7 +1423,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 		// "indirect" is a Go transitive requirement: dev-like, opt-in.
 		if (IsDevDepSection(fact.Section) || fact.Section == "indirect") && !includeDevDeps {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeDepDevSection, "a dev-like dependency section (devDependencies, indirect) with include_dev_deps off")
 		}
 
 		// Filter: skip infrastructure and architectural deps
@@ -1407,10 +1434,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// Only infrastructure is noise to the manifest pass: frameworks
 			// and drivers (@nestjs/*, kafkajs, Confluent.Kafka) are facts.
 			if fact.Section != "project" && ClassifyDependencyIn(fact.Ecosystem, fact.To) == DepInfrastructure {
-				return counts, nil, nil
+				return g.skipCode(counts, CodeDepInfrastructure, "a dependency the manifest pass classifies as infrastructure noise")
 			}
 		} else if !ShouldTrackDependency(fact.To) {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		depConfidence := 0.95
 		if fromDeps {
@@ -1530,7 +1557,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// mock, an .env / .example file or a config file holds addresses (the
 		// config evidence row), never a call.
 		if fact.Origin != configUseOrigin && isNonCallSiteFile(filePath) {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeCallNotCallSite, "a test, fixture, mock or config file is no call site")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -1543,22 +1570,46 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			}
 			fact.Target = bare
 		}
-		tgt := g.classifyHTTPTarget(filePath, fact)
-		if tgt.unresolved != nil {
-			return counts, tgt.unresolved, nil
+		// What the claim's target says, then, when that names no peer and the claim is matched to a
+		// request sink, what the sink says: the code's own reading of the address.
+		evalTarget := func(f Fact) (httpTarget, Fact, *UnresolvedRef) {
+			t := g.classifyHTTPTarget(filePath, f)
+			if t.unresolved != nil {
+				return t, f, t.unresolved
+			}
+			// A config default that is a loopback or development host names no
+			// service: the callee is named after the config key.
+			t = nameLoopbackDefault(t)
+			f.Target = t.target
+			if !t.pathOnly {
+				// What is left must name a network peer: a function name, a member
+				// access or a file name the model put in the target is no host.
+				peerKind, peerTarget := peerHTTPCall, f.Target
+				if t.hostPattern != "" {
+					peerKind, peerTarget = peerComputedHost, t.hostPattern
+				}
+				if ok, why := networkPeer(peerKind, peerTarget, g.peerKnowledge(domainKey, filePath)); !ok {
+					return t, f, g.unresolvedCall(filePath, strings.TrimSpace(f.Target), why, CodeCallNotPeer)
+				}
+			}
+			return t, f, nil
 		}
-		// A config default that is a loopback or development host names no
-		// service: the callee is named after the config key.
-		tgt = nameLoopbackDefault(tgt)
-		fact.Target = tgt.target
-		pathOnly := tgt.pathOnly
-		if !pathOnly {
-			// What is left must name a network peer: a function name, a member
-			// access or a file name the model put in the target is no host.
-			if ok, why := networkPeer(peerHTTPCall, fact.Target, g.peerKnowledge(domainKey, filePath)); !ok {
-				return counts, g.unresolvedCall(filePath, strings.TrimSpace(fact.Target), why), nil
+		tgt, fact2, unres := evalTarget(fact)
+		if unres != nil && fact.site != nil && fact.Origin != callSiteOrigin {
+			if st := fact.site.Target(); st != "" && st != strings.TrimSpace(fact.Target) && fact.site.URL.Bound() {
+				re := fact
+				re.Target = st
+				if t2, f2, u2 := evalTarget(re); u2 == nil {
+					g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, CodeValResolved, strings.TrimSpace(fact.Target)+" -> "+st+" (the request sink's address)")
+					tgt, fact2, unres = t2, f2, nil
+				}
 			}
 		}
+		if unres != nil {
+			return counts, unres, nil
+		}
+		fact = fact2
+		pathOnly := tgt.pathOnly
 
 		targetName := inferExternalSystemName(fact.Target)
 		// gRPC targets ("grpc://host/pkg.Service/Method") are endpoints too —
@@ -1613,16 +1664,20 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			}
 		}
 		// The text the caller file holds for this call, and the line it stands
-		// on. A config key that lives in application.yml is no text of the
-		// caller; the path, or the call expression that spends a constant, is.
+		// on: the request sink the claim was matched to (calls.go).
 		callLine := fact.Line
 		if fact.Origin != configUseOrigin {
-			assertSubstring, assertCtx, callLine = g.anchorCall(filePath, fact, callMethod, extractPathFromURL(fact.Target), assertSubstring, assertCtx)
+			assertSubstring, assertCtx, callLine = g.siteAnchor(filePath, fact, callMethod, extractPathFromURL(fact.Target), assertSubstring, assertCtx)
 		}
 		assertionMap := map[string]any{
 			"substring": assertSubstring,
 			"url":       fact.Target,
 			"method":    fact.Method,
+		}
+		if callLine > 0 && fact.Origin != configUseOrigin {
+			// one call, one evidence row: two calls of a file to one service
+			// are two rows, whatever the text they cite
+			assertionMap["line"] = callLine
 		}
 		if assertCtx != "" {
 			assertionMap["context"] = assertCtx
@@ -1702,7 +1757,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				ToNodeID:   toID,
 				EdgeType:   "CALLS_SERVICE", DerivationKind: callDerivation, Active: true,
 				LastSeenRevisionID: revisionID, Confidence: callConfidence, Freshness: 1.0, TrustScore: callConfidence,
-				Metadata: "{}", ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
+				Metadata: callEdgeMeta(tgt), ValidFromRevisionID: 0, // legacy mode: update in place, don't close+reopen on duplicate
 			})
 			if err == nil {
 				counts.edges++
@@ -1764,7 +1819,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// service (an alias to one of its nodes, or a declared own host) keeps the
 		// local match; a path with no host is matched only to an endpoint that has
 		// an owner.
-		if endpointPath := extractPathFromURL(fact.Target); endpointPath != "" && !external {
+		if endpointPath := extractPathFromURL(fact.Target); endpointPath != "" && !external && tgt.pathPattern == "" {
 			epNodeKey, epDisplayName := normalizeEndpointKey(domainKey, callMethod, endpointPath)
 			// Only create edge if the endpoint node already exists (was exposed by another file)
 			epID, err2 := g.store.GetNodeIDByKey(epNodeKey)
@@ -1776,24 +1831,24 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				// in this batch, a gateway route or nobody of this repository
 				// serves the path: the call is settled once the batch is resolved
 				// (linkPendingCalls) and is never dropped for want of a target.
-				if queueableCallPath(endpointPath) {
+				if strings.Trim(endpointPath, "/") != "" && !pathHasInstanceValue(endpointPath) {
 					g.queueCall(pendingCall{
 						kind: "http_call", fromNodeKey: fromNodeKey, fromID: fromID,
 						file: filePath, line: callLine, method: callMethod, path: endpointPath,
 						assertion: string(assertion), extractorID: extractorID, viaEntry: viaEntry,
 					})
-					return counts, nil, nil
+					return g.skip(counts, "")
 				}
 				if viaEntry {
-					return counts, nil, nil // linked to the web entry point; no endpoint of its own to name
+					return g.skipCode(counts, CodeCallViaEntry, "linked to the web entry point; no endpoint of its own to name")
 				}
-				return counts, g.unresolvedCall(filePath, epDisplayName, "a path with no host and no owning endpoint"), nil
+				return counts, g.unresolvedCall(filePath, epDisplayName, "a path with no host and no owning endpoint", CodeCallNotQueueable), nil
 			}
 			if err2 == nil && !pathOnly && !aliasLocal && !g.hostIsOwn(targetName) && !g.endpointHasOwner(epID, targetName) {
 				// The endpoint exists here, but under another service's name.
 				err2 = store.ErrNotFound
 				if !g.detOn() {
-					return counts, nil, nil
+					return g.skipCode(counts, CodeCallForeignEndpoint, "the endpoint exists under another service's name")
 				}
 			}
 			if err2 != nil && g.detOn() {
@@ -1836,7 +1891,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "call":
 		// Method call — evidence for the call expression
 		if fact.Method == "" && fact.Object == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		if err := g.ensureNode(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath); err != nil {
@@ -1854,7 +1909,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// name is recorded on the extraction row instead.
 		if g.detOn() {
 			if fact.Object == "" {
-				return counts, nil, nil
+				return g.skipCode(counts, CodeCallNoObject, "a deterministic call fact with no callee object")
 			}
 			cands, target, err := g.detUniqueTarget(domainKey, fact.Object, "code", []string{"provider", "controller", "module"})
 			if err != nil {
@@ -1865,7 +1920,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			}
 			fromID, err := g.store.GetNodeIDByKey(fromNodeKey)
 			if err != nil || fromID == target.NodeID {
-				return counts, nil, nil
+				return g.skip(counts, "")
 			}
 			edgeKey := fromNodeKey + "->" + target.NodeKey + ":INJECTS"
 			if g.detUpsertInferredEdge(store.EdgeRow{
@@ -1887,7 +1942,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				AssertionKind: "call_expression", Assertion: string(assertion),
 			})
 			counts.evidence++
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		// Add evidence to existing edge — don't create edges from call facts alone
@@ -1907,7 +1962,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "member_call":
 		// 3-level member chain: this.X.Y.method() — promote Y to USES_MODEL if it matches a known model
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// Deterministic: the member is a NAME matched against the model nodes
 		// the domain holds. Exactly one match links; anything else is recorded.
@@ -1942,7 +1997,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				return counts, nil, err
 			}
 			counts.evidence++
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// Capitalize first letter to match model node naming
 		candidateName := strings.ToUpper(fact.To[:1]) + fact.To[1:]
@@ -1980,7 +2035,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// this is a local intra-service call — skip the edge entirely. Only truly external
 		// or unresolvable targets get a CALLS_SERVICE edge.
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -2005,7 +2060,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			}
 			target := cands[0]
 			if target.NodeID == fromID {
-				return counts, nil, nil
+				return g.skip(counts, "")
 			}
 			edgeType := "CALLS_SERVICE"
 			if target.Layer == "code" {
@@ -2034,7 +2089,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				return counts, nil, err
 			}
 			counts.evidence++
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		toName := fact.To
@@ -2085,7 +2140,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				}
 				counts.evidence++
 			}
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		// The target must name something a service talks to over the network:
@@ -2164,7 +2219,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "uses_model":
 		// Explicit model usage — creates USES_MODEL edge
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -2203,10 +2258,10 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "calls_endpoint":
 		// Internal API call — creates CALLS_ENDPOINT edge
 		if fact.Target == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		if fact.Origin != configUseOrigin && isNonCallSiteFile(filePath) {
-			return counts, nil, nil // a test, fixture, mock or config file is no call site
+			return g.skipCode(counts, CodeCallNotCallSite, "a test, fixture, mock or config file is no call site")
 		}
 		// An absolute address is an outbound call to a host, not a route of
 		// this domain (the headless sanitizer rewrites it the same way; a fact
@@ -2222,7 +2277,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 
 		epKey, epName := normalizeEndpointKey(domainKey, fact.Method, fact.Target)
 		// The path as this file writes it, and the line it stands on.
-		ceSub, _, ceLine := g.anchorCall(filePath, fact, fact.Method, fact.Target, fact.Target, "")
+		ceSub, _, ceLine := g.siteAnchor(filePath, fact, fact.Method, fact.Target, fact.Target, "")
 		// Deterministic: link to an endpoint the graph already exposes. A call
 		// to an endpoint nobody declares is a name with no target — recorded,
 		// never minted (minting it is how a client's guess becomes a contract).
@@ -2254,7 +2309,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				return counts, nil, err
 			}
 			counts.evidence++
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// An endpoint something of this repository serves is the target. Any
 		// other path waits for the batch: a controller read later may serve it,
@@ -2266,7 +2321,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				file: filePath, line: ceLine, method: fact.Method, path: fact.Target,
 				assertion: string(ceAssertion(ceSub)), extractorID: extractorID,
 			})
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		epID := g.ensureNodeID(domainKey, revisionID, epKey, epName, "")
 		g.mergeBraceEndpointTwin(domainKey, fact.Method, fact.Target, epKey, epID)
@@ -2297,13 +2352,13 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "provides":
 		// Module registration — module CONTAINS controller/provider (fact schema contract).
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeFactNoTarget, "the fact names no target")
 		}
 		// Only @Module files declare containment. LLMs sometimes emit a spurious
 		// self-provides in controller/provider files — those would create
 		// self-CONTAINS edges that poison conflict/cycle detection.
 		if fact.FromType != "" && fact.FromType != "module" {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeProvidesNotModule, "provides from a file that is not a module: only a module registers what it provides")
 		}
 		moduleType := fact.FromType
 		if moduleType == "" {
@@ -2312,7 +2367,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		fromNodeKey := g.ownFileKey(domainKey, filePath, moduleType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
 		if fromID == 0 {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		g.registerNodeAlias(fromID, inferNameFromPath(filePath), "file_stem")
 
@@ -2354,7 +2409,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 
 		if toID == fromID {
-			return counts, nil, nil // self-CONTAINS is never meaningful
+			return g.skipCode(counts, CodeSelfContains, "a provides that would make a node contain itself") // self-CONTAINS is never meaningful
 		}
 		edgeKey := fromNodeKey + "->" + toNodeKey + ":CONTAINS"
 		row := store.EdgeRow{
@@ -2386,14 +2441,14 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "injects":
 		// Constructor DI — creates INJECTS edge (stronger than import)
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// R5: skip framework plumbing tokens that are never real application nodes.
 		if frameworkInjectDenylist[strings.ToLower(fact.To)] {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeInjectsPlumbing, "a framework plumbing token, never an application node")
 		}
 		if !isPlausibleClassName(fact.To) {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeInjectsNotClass, "the injected name is not a plausible class name")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -2421,11 +2476,11 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		} else {
 			toNodeKey, toID = g.resolveViaImportMapThenClassName(domainKey, revisionID, fact.To, g.currentFileImportMap)
 			if toID == 0 {
-				return counts, nil, nil
+				return g.skip(counts, "")
 			}
 		}
 		if toID == fromID {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		edgeKey := fromNodeKey + "->" + toNodeKey + ":INJECTS"
@@ -2458,7 +2513,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "decorator":
 		// Decorator — evidence for decorator on class/method
 		if fact.Decorator == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		assertion, _ := json.Marshal(map[string]any{
 			"decorator_name": fact.Decorator,
@@ -2479,7 +2534,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// Produces to topic/queue.
 		// transport=local means in-process EventEmitter calls — no broker node, no graph edge.
 		if strings.ToLower(fact.Transport) == "local" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// A decorator whose argument is an imported constant — @Processor(MAIL_QUEUE)
 		// rather than @Processor('mail') — yields a fact with no target. Carrying
@@ -2499,7 +2554,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// WebSocket pushes (SignalR Clients.*.SendAsync, socket.io emit) are
 		// client fan-out, not broker topics — no topic node.
 		if strings.ToLower(fact.Transport) == "websocket" || strings.EqualFold(fact.Method, "SendAsync") {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -2510,7 +2565,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
 		var dropChan bool
 		if fact.To, dropChan = g.precisionChannel(filePath, rawTo, fact.To, chanSrc != nil, fact.Origin); dropChan {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
 		// is a config symbol that resolves to a real channel name above; what
@@ -2554,7 +2609,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// Consumes from topic/queue.
 		// transport=local means in-process EventEmitter calls — no broker node, no graph edge.
 		if strings.ToLower(fact.Transport) == "local" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// A decorator whose argument is an imported constant — @Processor(MAIL_QUEUE)
 		// rather than @Processor('mail') — yields a fact with no target. Carrying
@@ -2580,7 +2635,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		fact.To, chanSrc = g.channelNameAndSource(filePath, fact.To)
 		var dropChan bool
 		if fact.To, dropChan = g.precisionChannel(filePath, rawTo, fact.To, chanSrc != nil, fact.Origin); dropChan {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// Guard AFTER config resolution: a target like cfg["Kafka:Topics:Payments"]
 		// is a config symbol that resolves to a real channel name above; what
@@ -2682,7 +2737,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// the contract node exists although nothing in this repository produces
 		// to it or consumes from it.
 		if strings.TrimSpace(fact.To) == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		nodeKey := g.resolveTopicKey(domainKey, fact.To, revisionID)
 		g.ensureNodeID(domainKey, revisionID, nodeKey, fact.To, "")
@@ -2701,8 +2756,8 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// @MappedSuperclass, an abstract or proxy Django model, a DTO record
 		// persist nothing: no data model.
 		if why := g.precisionModel(filePath, fact.To); why != "" {
-			g.precisionNote(filePath, "model "+fact.To, why)
-			return counts, nil, nil
+			g.precisionResolve(filePath, OutcomeDropped, CodeModelNotPersisted, "model "+fact.To, why)
+			return g.skip(counts, "")
 		}
 		// Data model — node + USES_MODEL edge from source file
 		nodeKey := canonicalNodeKey("data:model:" + domainKey + ":" + fact.To)
@@ -2755,7 +2810,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "model_relation":
 		// Relationship between models, or model→enum field reference
 		if fact.From == "" || fact.To == "" {
-			return counts, nil, nil
+			return g.skipCode(counts, CodeFactNoTarget, "the fact names no source or no target")
 		}
 		fromNodeKey := canonicalNodeKey("data:model:" + domainKey + ":" + fact.From)
 		// Determine target type: check if To is an enum (by fact.ToType or existing node)
@@ -2801,7 +2856,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		// model and field: NormalizeNodeKey preserves slashes, so the key is
 		// stable however the agent later spells it.
 		if fact.From == "" || fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		modelKey := canonicalNodeKey("data:model:" + domainKey + ":" + fact.From)
 		fieldKey := canonicalNodeKey("data:field:" + domainKey + ":" + validate.NormalizeName(fact.From) + "/" + validate.NormalizeName(fact.To))
@@ -2858,12 +2913,12 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			fieldOwner, fieldName = parts[0], parts[1]
 		}
 		if fieldOwner == "" || fieldName == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		ownerKey := canonicalNodeKey("data:model:" + domainKey + ":" + fieldOwner)
 		if _, err := g.store.GetNodeIDByKey(ownerKey); err != nil {
 			// Unknown model — skip silently (agent hallucination guard).
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		usageFromKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		usageFromID := g.ensureNodeID(domainKey, revisionID, usageFromKey, inferNameFromPath(filePath), filePath)
@@ -2902,7 +2957,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "flow":
 		// Business flow / use case — creates flow node + edges to triggers and requirements
 		if fact.FlowName == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		triggerKind, triggerKey, triggerName, triggerSubstr, flowKey := g.classifyFlowTrigger(domainKey, revisionID, fact.Trigger, fact.FlowName)
 		metaJSON := mergeFlowMetadata("", fact, triggerKind)
@@ -3033,7 +3088,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "delegates":
 		// Record delegation — creates obligation for delegated file if not already scanned
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		delegatedFile := fact.To
 		if !strings.HasPrefix(delegatedFile, "/") {
@@ -3053,12 +3108,12 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "parent":
 		// Parent container relationship — creates CONTAINS edge from parent to child
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		// Entity/schema files live in the data layer — their models are graph
 		// nodes already; a code-layer CONTAINS for the defining file is noise.
 		if fact.FromType == "model" || fact.FromType == "schema" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		// Child = the file being scanned
@@ -3103,7 +3158,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				Source:      "system",
 				Confidence:  0.3,
 			})
-			return counts, nil, nil
+			return g.skipCode(counts, CodeParentSelf, "a file declared as its own parent")
 		}
 
 		// Create CONTAINS edge: parent → child
@@ -3143,7 +3198,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 	case "declares_service":
 		// Create a service-layer node for a deployable service (from package.json, Dockerfile, etc.)
 		if fact.To == "" {
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 		nodeKey := declaredServiceKey(domainKey, fact)
 		g.ownServices = nil // whatever this declares, the table is read again
@@ -3162,7 +3217,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if deploy {
 			if infraType := InfraTypeForDeployName(fact.To); infraType != "" {
 				counts.nodes += g.ensureDeployInfra(domainKey, revisionID, fact.To, infraType, filePath)
-				return counts, nil, nil
+				return g.skip(counts, "")
 			}
 			if g.findServiceByFlatName(domainKey, fact.To) == nil {
 				if owner := g.packageServiceForDeployFile(domainKey, filePath); owner != nil {
@@ -3170,7 +3225,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 					g.noteEvidenceErr(g.addCreationEvidence(owner.NodeKey, revisionID, fact.To, filePath,
 						"chronicle:resolve:declares_service", "service_declaration"))
 					counts.evidence++
-					return counts, nil, nil
+					return g.skip(counts, "")
 				}
 			}
 		}
@@ -3192,7 +3247,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			counts.evidence++
 			counts.evidence += g.addDepsServiceEvidence(nodeKey, revisionID, filePath, extractorID, fact)
 			g.markWorkspaceUnit(nodeKey, fact)
-			return counts, nil, nil
+			return g.skip(counts, "")
 		}
 
 		id, err := g.UpsertNode(validate.NodeInput{
@@ -6913,15 +6968,22 @@ type httpTarget struct {
 	// host is written in the code.
 	cfg      *ConfigEntry
 	codeText string
+
+	// hostPattern is a computed host ("{tenant.region}.sensors.acme.internal"):
+	// target then carries the host's literal suffix. pathPattern is the path
+	// with its unknown pieces as ** ("" when every piece is known).
+	hostPattern string
+	pathPattern string
 }
 
 // unresolvedCall records a call the resolver refuses to link, deterministic
 // pass or not.
-func (g *Graph) unresolvedCall(filePath, name, why string) *UnresolvedRef {
+func (g *Graph) unresolvedCall(filePath, name, why, code string) *UnresolvedRef {
 	if ref := g.detNoteUnresolved(filePath, "http_call", name, nil); ref != nil {
+		ref.Code = code
 		return ref
 	}
-	return &UnresolvedRef{FromFile: filePath, Kind: "http_call", Target: name, Reason: why}
+	return &UnresolvedRef{FromFile: filePath, Kind: "http_call", Target: name, Reason: why, Code: code}
 }
 
 // classifyHTTPTarget gives an http_call target a host where the config table
@@ -6953,7 +7015,85 @@ func (g *Graph) classifyHTTPTarget(filePath string, fact Fact) httpTarget {
 	return t
 }
 
+// classifyHTTPTargetRaw reads the target the way the config pass always did
+// (classifyHTTPTargetOld); a target that pass cannot place is read again by the
+// value resolver, which says what the code makes of the pieces the model wrote
+// as an expression. A host with computed parts is a pattern, never dropped.
 func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
+	if fact.Origin == configUseOrigin || fact.Origin == callSiteOrigin || g.valRetry {
+		return g.classifyHTTPTargetOld(filePath, fact)
+	}
+	if t, ok := g.hostPatternTarget(filePath, fact); ok {
+		return t
+	}
+	t := g.classifyHTTPTargetOld(filePath, fact)
+	exprTarget := strings.Contains(fact.Target, "${") || strings.Contains(fact.Target, "#{")
+	if t.unresolved == nil && exprTarget && !t.pathOnly {
+		// the old reading placed a host; it stands when that host is a peer
+		if ok, _ := networkPeer(peerHTTPCall, t.target, g.peerKnowledge(g.currentDomain, filePath)); !ok {
+			t.unresolved = nil
+		} else {
+			return t
+		}
+	} else if t.unresolved == nil && !(t.pathOnly && exprTarget) {
+		return t
+	}
+	res := g.resolver()
+	v := res.ResolveTarget(filePath, fact.Target, fact.Line)
+	canon := v.Canonical()
+	if !v.Bound() || canon == strings.TrimSpace(fact.Target) {
+		for _, n := range v.Notes {
+			g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, n.Code, n.Detail)
+		}
+		return t
+	}
+	re := fact
+	re.Target = strings.ReplaceAll(canon, "{?}", "{_}")
+	g.valRetry = true
+	t2 := g.classifyHTTPTargetOld(filePath, re)
+	g.valRetry = false
+	if t2.unresolved != nil || t2.pathOnly {
+		return t
+	}
+	for _, n := range v.Notes {
+		g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, n.Code, n.Detail)
+	}
+	g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, CodeValResolved, strings.TrimSpace(fact.Target)+" -> "+canon)
+	if strings.Contains(canon, "{?}") {
+		t2.pathPattern = v.Address().PathPattern()
+		g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, CodeCallPartial, "path pattern "+t2.pathPattern)
+	}
+	if t2.cfg == nil {
+		t2.cfg = v.Entry
+	}
+	return t2
+}
+
+// hostPatternTarget handles an address whose host has computed parts
+// (https://{tenant.region}.sensors.acme.internal/v3/x): the call is to the
+// host's literal suffix, kept as a pattern.
+func (g *Graph) hostPatternTarget(filePath string, fact Fact) (httpTarget, bool) {
+	raw := strings.TrimSpace(stripCallMethod(fact.Target))
+	m := peerURLSchemeRe.FindStringSubmatch(raw)
+	if m == nil {
+		return httpTarget{}, false
+	}
+	v := litValue(raw)
+	if strings.Contains(raw, "${") {
+		v = g.resolver().ResolveTarget(filePath, raw, fact.Line)
+	}
+	a := v.Address()
+	if a.HostPattern == "" || !peerComputedHostOK(a.HostPattern) {
+		return httpTarget{}, false
+	}
+	suffix := strings.TrimLeft(a.HostPattern[strings.LastIndex(a.HostPattern, "}")+1:], ".")
+	path := strings.TrimPrefix(v.Canonical(), a.Scheme+"://"+a.HostPattern)
+	t := httpTarget{target: a.Scheme + "://" + suffix + path, hostPattern: a.HostPattern}
+	g.noteFact(StageResolve, filePath, fact, OutcomeRewritten, CodeValHostPattern, a.HostPattern+" -> "+suffix)
+	return t, true
+}
+
+func (g *Graph) classifyHTTPTargetOld(filePath string, fact Fact) httpTarget {
 	raw := fact.Target
 	// The address is read once, by the parser the gate, the name, the path and
 	// the external-host test read it with. What the config pass knows beyond
@@ -6964,7 +7104,7 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 	case a.template:
 		// A variable with more text glued to it: no value of the variable is
 		// the host of this address, whether the config table has one or not.
-		return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw), a.bad)}
+		return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw), a.bad, CodeCallTemplateHost)}
 	case a.env != "" && fact.Origin != configUseOrigin:
 		// One variable is the whole host, with or without scheme and port. A
 		// value the config pass has wins: the call goes where it points.
@@ -7006,12 +7146,6 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		if e, ok := g.domainConfig.ClientBase(filePath, fact.From, inferNameFromPath(filePath)); ok {
 			return httpTarget{target: e.URL + rest, cfg: &e, codeText: rest}
 		}
-		// The file builds its client with a base of its own (axios.create,
-		// a Session with base_url, resty SetBaseURL, Http::baseUrl, a wrapper
-		// called with the base before the path): the call is to that host.
-		if fb, ok := g.fileClientBase(filePath, rest); ok {
-			return httpTarget{target: fb.target + rest, cfg: fb.cfg}
-		}
 		return httpTarget{target: rest, pathOnly: true}
 	}
 	kind, key, e, ok := g.domainConfig.ResolveSymbol(filePath, base)
@@ -7023,7 +7157,7 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		}
 		if isConfigKeyShaped(base) && !declaredCallKeyNamed(fact, base) {
 			return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw),
-				"the call address is a configuration key with no value in the repository's config files")}
+				"the call address is a configuration key with no value in the repository's config files", CodeCallConfigUnresolved)}
 		}
 	}
 	if kind == SymNone {
@@ -7057,7 +7191,7 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 		return httpTarget{target: "http://" + name + rest}
 	}
 	return httpTarget{unresolved: g.unresolvedCall(filePath, strings.TrimSpace(raw),
-		"the call address is a configuration symbol with no value in the repository's config files")}
+		"the call address is a configuration symbol with no value in the repository's config files", CodeCallConfigUnresolved)}
 }
 
 // maxConfigSourceRead caps how much of a source file hostFromConfigSymbol reads.
@@ -7305,6 +7439,13 @@ const configUseOrigin = "config-use"
 // service even though the file never issues a request itself. Only a value the
 // config table holds a host for becomes a fact.
 func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFacts {
+	before := configFactSet(files)
+	files = g.injectConfigUsesInner(files, domainKey)
+	g.noteAdded(files, before)
+	return files
+}
+
+func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fileFacts {
 	if g.domainConfig == nil {
 		return files
 	}
@@ -7318,6 +7459,7 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	files = g.injectDeclaredCalls(files, idx, seen, domainKey)
+	files = g.matchCallSites(files, idx, seen, domainKey)
 	g.dropRouteEndpoints(files)
 	files = g.injectRouteEndpoints(files, idx, seen, domainKey)
 	g.applyRoutePrefixes(files)
@@ -7332,15 +7474,12 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 			// extraction facts, yet it builds a client from a configured
 			// address: the use is the fact.
 			if scanned == nil {
-				scanned = map[string]bool{}
-				rows, _ := g.store.ListCoverage(domainKey)
-				for _, r := range rows {
-					if r.Status == "no_runtime_architecture" || r.Status == "extracted" {
-						scanned[r.FilePath] = true
-					}
-				}
+				scanned = g.coveredFiles(domainKey)
 			}
 			if !scanned[u.File] {
+				g.note(Disposition{File: u.File, Line: u.Line, Kind: "http_call", Origin: OriginConfig, Stage: StageInject,
+					Outcome: OutcomeDropped, Code: CodeAddFileNotScanned,
+					Detail: "the scan has no coverage row for the file: " + u.Text})
 				continue
 			}
 			files = append(files, fileFacts{filePath: u.File})
@@ -7349,6 +7488,13 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 		}
 		_, _, e, ok := g.domainConfig.ResolveSymbol(u.File, u.Symbol)
 		if !ok {
+			continue
+		}
+		if g.baseServed[u.File+":"+itoa(u.Line)] {
+			// the line gives a client its base; the sinks that use the client are the calls
+			g.note(Disposition{File: u.File, Line: u.Line, Kind: "http_call", Origin: OriginConfig, Stage: StageInject,
+				Outcome: OutcomeDropped, Code: CodeCallBaseOnly,
+				Detail: "client setup: request sinks of the repository send through this base: " + u.Text})
 			continue
 		}
 		base := e.URL
@@ -8007,4 +8153,31 @@ func (g *Graph) retireStemImports(displaced []displacedNode, importers map[strin
 			g.noteEvidenceErr(g.store.DeactivateEdge(e.EdgeID, "extension-less import now resolves to the file that holds the plain key"))
 		}
 	}
+}
+
+// callEdgeMeta is the metadata of a CALLS_SERVICE edge written for a call whose
+// host or path the value resolver left as a pattern.
+func callEdgeMeta(t httpTarget) string {
+	if t.hostPattern == "" && t.pathPattern == "" {
+		return "{}"
+	}
+	m := map[string]any{}
+	if t.hostPattern != "" {
+		m["host_pattern"] = t.hostPattern
+	}
+	if t.pathPattern != "" {
+		m["unmatched_calls"] = map[string]string{"path_pattern": t.pathPattern}
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// lineHolds says the live code of the 1-based line holds text.
+func (g *Graph) lineHolds(filePath string, line int, text string) bool {
+	lf := g.liveFile(filePath)
+	if lf == nil || line < 1 {
+		return false
+	}
+	ls := strings.Split(string(lf.Masked()), "\n")
+	return line <= len(ls) && strings.Contains(ls[line-1], text)
 }

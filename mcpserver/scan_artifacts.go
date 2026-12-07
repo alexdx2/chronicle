@@ -156,8 +156,16 @@ func (fg flowGate) allows(filePath string, obligationID int64) bool {
 // cleanModelFacts is the one gate between a model's answer and the store:
 // origin is stripped, unknown kinds dropped, the count capped. Flow facts
 // survive only for a file with a trace_flow obligation (phase 2).
-func cleanModelFacts(fg flowGate, filePath string, obligationID int64, factsJSON string) (string, int, error) {
-	return graph.CleanModelFacts(factsJSON, fg.allows(filePath, obligationID))
+func cleanModelFacts(g *graph.Graph, fg flowGate, filePath string, obligationID int64, factsJSON string) (string, int, error) {
+	return graph.CleanModelFactsNoted(factsJSON, fg.allows(filePath, obligationID), func(raw json.RawMessage, code, detail string) {
+		var head struct {
+			Kind string `json:"kind"`
+			Line int    `json:"line"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		g.Ledger().Add(graph.Disposition{File: filePath, Line: head.Line, Kind: head.Kind, Origin: graph.OriginModel, Stage: graph.StageClean,
+			Raw: raw, Outcome: graph.OutcomeDropped, Code: code, Detail: detail})
+	})
 }
 
 func commitScanOutboxTool() mcp.Tool {
@@ -279,7 +287,7 @@ func commitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		// An answer over the cap closes the file as failed (row, obligations,
 		// artifact) so the run goes on and the next run reads it again.
 		var overCap error
-		factsJSON, dropped, err := cleanModelFacts(fg, ext.FilePath, ext.ObligationID, factsJSON)
+		factsJSON, dropped, err := cleanModelFacts(g, fg, ext.FilePath, ext.ObligationID, factsJSON)
 		if err != nil {
 			overCap = err
 			ext.Status, ext.FromType, factsJSON = "failed", "", ""
@@ -312,7 +320,7 @@ func commitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 		}
 		if mergesASTFacts[ext.Status] && !isFlow {
 			modelFacts := countFactsJSON(factsJSON)
-			factsJSON, ext.FromType, ext.Status = mergeParserFacts(ext.FilePath, ext.Status, factsJSON, ext.FromType, manifestTech)
+			factsJSON, ext.FromType, ext.Status = mergeParserFacts(g, ext.FilePath, ext.Status, factsJSON, ext.FromType, manifestTech)
 			// An import alone is not something the model missed: the parser
 			// states every import of every file.
 			if modelFacts == 0 && hasNonImportFact(factsJSON) {
@@ -438,11 +446,11 @@ func commitScanOutbox(g *graph.Graph, chronicleDir, domain string, revisionID in
 // (no_runtime_architecture, config_only, type_only) does not erase what the
 // parser found, and a file that then holds facts is "extracted". Flow answers
 // and other statuses come back as they are.
-func mergeParserFacts(filePath, status, factsJSON, fromType string, manifestTech []string) (string, string, string) {
+func mergeParserFacts(g *graph.Graph, filePath, status, factsJSON, fromType string, manifestTech []string) (string, string, string) {
 	if !mergesASTFacts[status] || hasFlowFacts(factsJSON) {
 		return factsJSON, fromType, status
 	}
-	factsJSON, fromType = graph.MergeASTFactsJSON(filePath, factsJSON, fromType, manifestTech)
+	factsJSON, fromType = graph.MergeASTFactsJSONNoted(filePath, factsJSON, fromType, manifestTech, g.Ledger())
 	if status != "extracted" && countFactsJSON(factsJSON) > 0 {
 		status = "extracted"
 	}
@@ -687,7 +695,7 @@ func commitOneFileExtractedCounting(g *graph.Graph, ctx context.Context, item ma
 	voteIndex := int(int64Param(item, "vote_index"))
 	obligationID := int64Param(item, "obligation_id")
 
-	factsJSON, dropped, cerr := cleanModelFacts(newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
+	factsJSON, dropped, cerr := cleanModelFacts(g, newFlowGate(g, revisionID), filePath, obligationID, factsJSON)
 	if cerr != nil {
 		return errorResult(fmt.Errorf("%s: %w", filePath, cerr)), 0, nil
 	}
@@ -696,7 +704,7 @@ func commitOneFileExtractedCounting(g *graph.Graph, ctx context.Context, item ma
 	// via batch (read-only sandboxes) must not get systematically worse graphs.
 	// Flow artifacts skip the merge for the same reason the outbox path does.
 	if mergesASTFacts[status] {
-		factsJSON, fromType, status = mergeParserFacts(filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
+		factsJSON, fromType, status = mergeParserFacts(g, filePath, status, factsJSON, fromType, loadManifestTech(paths.Dir()))
 	}
 
 	var id int64

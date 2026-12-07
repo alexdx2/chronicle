@@ -86,15 +86,12 @@ func (g *Graph) injectRouteEndpoints(files []fileFacts, idx map[string]int, seen
 		i, ok := idx[e.File]
 		if !ok {
 			if scanned == nil {
-				scanned = map[string]bool{}
-				rows, _ := g.store.ListCoverage(domainKey)
-				for _, r := range rows {
-					if r.Status == "no_runtime_architecture" || r.Status == "extracted" {
-						scanned[r.FilePath] = true
-					}
-				}
+				scanned = g.coveredFiles(domainKey)
 			}
 			if !scanned[e.File] {
+				g.note(Disposition{File: e.File, Line: e.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
+					Raw: routeEndpointRaw(e), Outcome: OutcomeDropped, Code: CodeAddFileNotScanned,
+					Detail: "the scan has no coverage row for the file"})
 				continue
 			}
 			files = append(files, fileFacts{filePath: e.File})
@@ -138,6 +135,7 @@ func (g *Graph) dropRouteEndpoints(files []fileFacts) {
 		kept := files[i].facts[:0]
 		for _, f := range files[i].facts {
 			if f.Kind == "endpoint" && f.Origin != configUseOrigin && dropMatches(drops, f) {
+				g.noteFact(StagePrecision, files[i].filePath, f, OutcomeDropped, CodeRouteDrop, "a route collector showed the fact to be no route")
 				continue
 			}
 			kept = append(kept, f)

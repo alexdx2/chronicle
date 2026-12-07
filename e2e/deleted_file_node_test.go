@@ -51,8 +51,8 @@ func TestUpdatePaths_DeletedFileRetiresItsNode(t *testing.T) {
 				s := newRepoStand(t, map[string]string{
 					"package.json": shopPackage,
 					"src/util.js":  "module.exports = {};\n", // keeps .js in the scan's scope
-					tsFile:         "export class Handler {\n  run() { return 1; }\n}\n",
-					jsFile:         "class Handler {\n  run() { return 2; }\n}\nmodule.exports = Handler;\n",
+					tsFile:         "export class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\n",
+					jsFile:         "class Handler {\n  run() { return fetch('https://stock.example.com/items'); }\n}\nmodule.exports = Handler;\n",
 				}, map[string]map[string]any{tsFile: answer, jsFile: answer})
 				s.fullScan()
 				before := s.active()

@@ -66,6 +66,12 @@ type precisionSink struct {
 	lines []string
 }
 
+// precisionFact is precisionNote plus a ledger row about the fact f.
+func (g *Graph) precisionFact(file string, f Fact, outcome, code, what, why string) {
+	g.precisionNote(file, what, why)
+	g.noteFact(StagePrecision, file, f, outcome, code, why)
+}
+
 func (g *Graph) precisionNote(file, what, why string) {
 	line := fmt.Sprintf("%s: %s: %s", file, what, why)
 	if g.precision != nil {
@@ -155,32 +161,10 @@ func isConstSegment(seg string) bool {
 
 // PathConst resolves a constant reference written in a route (ApiPaths.BY_ID,
 // BASE_PATH) to its path value. The constant must be defined once, or by every
-// definition with the same value.
+// definition with the same value (the value resolver's constant rule).
 func (c *ConfigHosts) PathConst(expr string) (StringConst, bool) {
-	if c == nil || len(c.StringConsts) == 0 {
-		return StringConst{}, false
-	}
-	expr = strings.TrimSpace(expr)
-	if !constExprRe.MatchString(expr) {
-		return StringConst{}, false
-	}
-	parts := strings.Split(expr, ".")
-	name, class := parts[len(parts)-1], ""
-	if len(parts) > 1 {
-		class = parts[len(parts)-2]
-	}
-	var hit StringConst
-	n := 0
-	for _, k := range c.StringConsts {
-		if k.Name != name || (class != "" && !strings.EqualFold(k.Class, class)) {
-			continue
-		}
-		if n > 0 && k.Value != hit.Value {
-			return StringConst{}, false
-		}
-		hit, n = k, n+1
-	}
-	return hit, n > 0 && hit.Value != ""
+	k, ok := c.ConstNamed(strings.TrimSpace(expr), nil)
+	return k, ok && k.Value != ""
 }
 
 // brokenPath says why a route path is structurally broken ("" when it is not):
@@ -497,24 +481,24 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 			}
 			label := strings.TrimSpace(f.Method + " " + endpointFactPath(f))
 			if fileWhy != "" {
-				g.precisionNote(fp, "endpoint "+label, fileWhy)
+				g.precisionFact(fp, f, OutcomeDropped, CodeEpFileNotServer, "endpoint "+label, fileWhy)
 				continue
 			}
 			if isGRPCFact(f) {
 				if s, ok := readSrc(); ok && len(s) < maxConfigSourceRead && !GRPCServerEvidence(fp, s) {
-					g.precisionNote(fp, "endpoint "+label, "a gRPC endpoint comes from a gRPC server registration (Register*Server, @GrpcService, MapGrpcService, add_*Servicer_to_server, @GrpcMethod); this file has none")
+					g.precisionFact(fp, f, OutcomeDropped, CodeEpGRPCNoServer, "endpoint "+label, "a gRPC endpoint comes from a gRPC server registration (Register*Server, @GrpcService, MapGrpcService, add_*Servicer_to_server, @GrpcMethod); this file has none")
 					continue
 				}
 				key, site, why := g.fixGRPC(fp, f)
 				if why != "" {
-					g.precisionNote(fp, "endpoint "+label, why)
+					g.precisionFact(fp, f, OutcomeDropped, CodeEpGRPCKey, "endpoint "+label, why)
 					continue
 				}
 				written := endpointFactPath(f)
 				if strings.Trim(written, "/") != key && site.Line > 0 {
 					// the file shows the route as it wrote it; the .proto line
 					// vouches for the spelling
-					g.precisionNote(fp, "endpoint "+label, "gRPC key spelled "+key+" as the .proto declares it")
+					g.precisionFact(fp, f, OutcomeRewritten, CodeEpGRPCRespelled, "endpoint "+label, "gRPC key spelled "+key+" as the .proto declares it")
 					f.InFilePath = written
 					f.PrefixSites = append(f.PrefixSites, site)
 				}
@@ -530,32 +514,32 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				verdictSet = true
 			}
 			if verdict == ServerNo {
-				g.precisionNote(fp, "endpoint "+label, "no server route evidence in the file ("+verdictWhy+"): a client, script or page router calls or names routes, it serves none")
+				g.precisionFact(fp, f, OutcomeDropped, CodeEpNoServerEvidence, "endpoint "+label, "no server route evidence in the file ("+verdictWhy+"): a client, script or page router calls or names routes, it serves none")
 				continue
 			}
 			p := endpointFactPath(f)
 			if np, note, why := endpointPathHygiene(fp, p); why != "" {
-				g.precisionNote(fp, "endpoint "+label, why)
+				g.precisionFact(fp, f, OutcomeDropped, CodeEpPathHygiene, "endpoint "+label, why)
 				continue
 			} else if np != p {
-				g.precisionNote(fp, "endpoint "+label, note+": "+np)
+				g.precisionFact(fp, f, OutcomeRewritten, CodeEpPathRespelled, "endpoint "+label, note+": "+np)
 				*endpointPathField(&f) = np
 				p = np
 			}
 			if why := brokenPath(p); why != "" {
-				g.precisionNote(fp, "endpoint "+label, why)
+				g.precisionFact(fp, f, OutcomeDropped, CodeEpBrokenPath, "endpoint "+label, why)
 				continue
 			}
 			if s, ok := readSrc(); ok {
 				if why := nameAsPath(s, p); why != "" {
-					g.precisionNote(fp, "endpoint "+label, why)
+					g.precisionFact(fp, f, OutcomeDropped, CodeEpNameAsPath, "endpoint "+label, why)
 					continue
 				}
 			}
 			if c != nil && hasConstSegment(p) {
 				nf, why := g.resolveConstEndpoint(fp, f, p, readSrc)
 				if why != "" {
-					g.precisionNote(fp, "endpoint "+label, why)
+					g.precisionFact(fp, f, OutcomeDropped, CodeEpConstUnresolved, "endpoint "+label, why)
 					continue
 				}
 				f = nf
@@ -619,7 +603,7 @@ func (g *Graph) resolveConstEndpoint(fp string, f Fact, p string, readSrc func()
 			}
 		}
 	}
-	g.precisionNote(fp, "endpoint "+strings.TrimSpace(f.Method+" "+p), "constant resolved: "+out)
+	g.precisionFact(fp, f, OutcomeRewritten, CodeEpConstResolved, "endpoint "+strings.TrimSpace(f.Method+" "+p), "constant resolved: "+out)
 	*endpointPathField(&f) = out
 	f.Origin, f.Line, f.Text, f.EvidenceText = configUseOrigin, line, text, text
 	f.ComposedRoute = true

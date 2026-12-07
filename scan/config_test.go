@@ -145,8 +145,8 @@ func (b *capturingBackend) Complete(ctx context.Context, req llm.Request) (llm.R
 func TestBuildSnapshot_ConfigHostsReachPromptResolverAndCoverage(t *testing.T) {
 	repo, head := newCodeRepoT(t, map[string]string{
 		"src/environments/environment.ts": webEnvironment,
-		"src/app/orders.service.ts":       "const u = `${environment.apiUrl}/orders`;\n",
-		"src/app/health.service.ts":       "const h = `${environment.missing}/health`;\n",
+		"src/app/orders.service.ts":       "const u = `${environment.apiUrl}/orders`;\nhttp.get(u);\n",
+		"src/app/health.service.ts":       "const h = `${environment.missing}/health`;\nhttp.get(h);\n",
 		"package.json":                    `{"name":"portal-web","dependencies":{}}`,
 	})
 	call := func(target string) string {

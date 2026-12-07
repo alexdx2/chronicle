@@ -231,6 +231,15 @@ func builtinSanitizeCatalog() *prompts.Catalog {
 // SanitizeFactsWithCatalog enforces universal fact_schema invariants together
 // with declarative PackSanitizeV2 rules from cat matching path.
 func SanitizeFactsWithCatalog(cat *prompts.Catalog, path string, content []byte, facts json.RawMessage) (json.RawMessage, int) {
+	return sanitizeFactsNoted(cat, path, content, facts, nil)
+}
+
+// sanitizeFactsNoted is SanitizeFactsWithCatalog that says each drop and
+// rewrite to note (the fact ledger), when note is set.
+func sanitizeFactsNoted(cat *prompts.Catalog, path string, content []byte, facts json.RawMessage, note func(raw json.RawMessage, outcome, code, detail string)) (json.RawMessage, int) {
+	if note == nil {
+		note = func(json.RawMessage, string, string, string) {}
+	}
 	var items []json.RawMessage
 	if json.Unmarshal(facts, &items) != nil {
 		return facts, 0
@@ -273,43 +282,53 @@ func SanitizeFactsWithCatalog(cat *prompts.Catalog, path string, content []byte,
 		case (kind == "dependency" || kind == "publishes_package") && depsOwned:
 			// The deterministic deps pass owns what these manifests say about
 			// dependencies and publications; a model fact would only duplicate it.
+			note(raw, graph.OutcomeDropped, graph.CodeSanDepsOwned, "the deterministic deps pass owns what this manifest says")
 			dropped++
 			changed = true
 			continue
 		case (kind == "declares_service" || kind == "dependency") && !manifest:
+			note(raw, graph.OutcomeDropped, graph.CodeSanNotManifest, "the file is no manifest")
 			dropped++
 			changed = true
 			continue
 		case kind == "endpoint" && graph.IsStaticAssetEndpointPath(strings.TrimSpace(str("method")+" "+firstNonEmpty(str("target"), str("to"), str("name")))):
+			note(raw, graph.OutcomeDropped, graph.CodeSanStaticAsset, "a static asset path")
 			dropped++
 			changed = true
 			continue
 		case (kind == "endpoint" || kind == "calls_endpoint") && absoluteURL(str("target")):
 			// An absolute URL is an outbound call, never a route: rewritten, not
 			// dropped, loopback or not (as before the loopback rule existed).
+			orig := raw
 			f["kind"] = "http_call"
 			b, err := json.Marshal(f)
 			if err == nil {
 				raw = b
 				changed = true
+				note(orig, graph.OutcomeRewritten, graph.CodeSanAbsURLRewrite, kind+" with an absolute URL became http_call")
 			}
 		case kind == "http_call" && rules.StripHandlerLoopback && selfLoopback(firstNonEmpty(str("target"), str("to"), str("name")), routes):
+			note(raw, graph.OutcomeDropped, graph.CodeSanHandlerLoop, "a call to a route this file serves")
 			dropped++
 			changed = true
 			continue
 		case types != nil && typeFact(kind, f, types):
+			note(raw, graph.OutcomeDropped, graph.CodeSanTypeDecl, "a type declaration of the file")
 			dropped++
 			changed = true
 			continue
 		case kind == "injects" && rules.RejectLowercaseInjects && startsLower(str("to")):
+			note(raw, graph.OutcomeDropped, graph.CodeSanInjectLower, "a lower-case injected name")
 			dropped++
 			changed = true
 			continue
 		case kind == "calls_service" && str("method") != "" && strings.EqualFold(str("to"), str("method")):
+			note(raw, graph.OutcomeDropped, graph.CodeSanSelfMethod, "the target equals the method")
 			dropped++
 			changed = true
 			continue
 		case commented != nil && commentedOut(path, content, commented, kind, f):
+			note(raw, graph.OutcomeDropped, graph.CodeSanCommented, "the fact points only at commented-out code")
 			dropped++
 			changed = true
 			continue
@@ -503,4 +522,15 @@ func ValidateTrialAnswer(path string, content []byte, answer string) (int, error
 		return 0, err
 	}
 	return countFacts(json.RawMessage(raw)), nil
+}
+
+// ledgerRow is a Disposition of a model fact as the answer's JSON shows it.
+func ledgerRow(file, stage string, raw json.RawMessage, outcome, code, detail string) graph.Disposition {
+	var head struct {
+		Kind string `json:"kind"`
+		Line int    `json:"line"`
+	}
+	_ = json.Unmarshal(raw, &head)
+	return graph.Disposition{File: file, Line: head.Line, Kind: head.Kind, Origin: graph.OriginModel, Stage: stage,
+		Raw: raw, Outcome: outcome, Code: code, Detail: detail}
 }
