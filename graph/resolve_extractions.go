@@ -55,6 +55,10 @@ type Fact struct {
 	// PrefixSites the places that declare the prefix (route_prefixes.go).
 	InFilePath  string       `json:"-"`
 	PrefixSites []PrefixSite `json:"-"`
+	// ComposedRoute marks an endpoint the config pass composed from several
+	// declarations (route_endpoints.go): the file's own prefixes (context path,
+	// application path) still apply to the in-file path it states.
+	ComposedRoute bool `json:"-"`
 	Reason       string `json:"reason,omitempty"`    // reason for relationship (e.g. parent container justification)
 	Section      string `json:"section,omitempty"`   // manifest section for "dependency" facts: dependencies|optionalDependencies|peerDependencies|devDependencies (default "dependencies")
 	Version      string `json:"version,omitempty"`   // dependency version as written in the manifest
@@ -2607,6 +2611,12 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if unsupported {
 			counts.unsupportedEndpoints++
 		}
+		composed := fact.Origin == configUseOrigin && fact.EvidenceText != ""
+		if composed {
+			// A route the config pass composed from declarations: the line
+			// that declares it is what this file shows.
+			assertion, _ = json.Marshal(verify.TextAssertion{Substring: fact.EvidenceText})
+		}
 
 		// Endpoint — contract node + evidence
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
@@ -2636,7 +2646,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			Confidence: 0.90, RevisionID: revisionID,
 			AssertionKind: "text_contains", Assertion: string(assertion),
 		}
-		if modelOnly {
+		if modelOnly || composed {
 			input.LineStart, input.LineEnd = fact.Line, fact.Line
 		}
 		_, _ = g.resolverEdgeEvidence(edgeKey, input)
@@ -7265,6 +7275,8 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	files = g.injectDeclaredCalls(files, idx, seen, domainKey)
+	g.dropRouteEndpoints(files)
+	files = g.injectRouteEndpoints(files, idx, seen, domainKey)
 	g.applyRoutePrefixes(files)
 	if len(g.domainConfig.Uses) == 0 {
 		return files

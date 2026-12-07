@@ -81,6 +81,7 @@ type jaxrsState struct {
 	servletM []string // module of each servlets entry
 	roots    map[string][]valued
 	wars     map[string]valued // module -> finalName of a war build
+	classes  []jaxClass        // resource classes of every module (route_endpoints_jaxrs.go)
 }
 
 var (
@@ -319,6 +320,10 @@ var (
 // the ${placeholders} of mapping annotations.
 func (c *routeCtx) scanJVMSource(f routeScanFile) {
 	module := c.moduleDir(f.path)
+	if ext := strings.ToLower(path.Ext(f.path)); ext == ".java" || ext == ".kt" {
+		c.scanJaxrsSource(f)
+		c.scanIfaceSource(f)
+	}
 	if strings.Contains(f.src, "Mapping") && strings.Contains(f.src, "${") {
 		seen := map[string]bool{}
 		for _, m := range mappingAnnotationRe.FindAllStringSubmatch(f.src, -1) {

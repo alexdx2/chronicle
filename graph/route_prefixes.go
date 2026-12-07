@@ -23,6 +23,7 @@ const (
 	RouteLayerApp            // application / servlet path inside the context
 	RouteLayerMount          // routers mounted from another file
 	RouteLayerVersion        // API version segment of a controller
+	RouteLayerClass          // class-level path of a resource class (JAX-RS @Path)
 	routeLayerCount
 )
 
@@ -141,6 +142,17 @@ type RouteResult struct {
 // It is idempotent: a path that already starts with the prefix is unchanged,
 // and a part of the prefix the path already starts with is not doubled.
 func (c *ConfigHosts) ApplyRoutePrefix(file, inFile string) RouteResult {
+	return c.applyRoutePrefix(file, inFile, true)
+}
+
+// ApplyRoutePrefixExact is ApplyRoutePrefix for a path the scan composed itself
+// from declarations: it states exactly what the file shows, so a segment that
+// merely equals one of the prefix is no sign the prefix was already joined.
+func (c *ConfigHosts) ApplyRoutePrefixExact(file, inFile string) RouteResult {
+	return c.applyRoutePrefix(file, inFile, false)
+}
+
+func (c *ConfigHosts) applyRoutePrefix(file, inFile string, idempotent bool) RouteResult {
 	res := RouteResult{Path: inFile}
 	if c == nil || (len(c.RoutePrefixes) == 0 && len(c.RouteRewrites) == 0 && len(c.RouteProps) == 0) {
 		return res
@@ -164,7 +176,11 @@ func (c *ConfigHosts) ApplyRoutePrefix(file, inFile string) RouteResult {
 		chain = append(chain, splitRoute(rp.Prefix)...)
 		res.Sites = append(res.Sites, rp.Sites...)
 	}
-	res.Path = joinChain(chain, p)
+	if idempotent {
+		res.Path = joinChain(chain, p)
+	} else if len(chain) > 0 {
+		res.Path = "/" + strings.Join(append(append([]string{}, chain...), splitRoute(p)...), "/")
+	}
 	if res.Path == inFile {
 		res.Sites = nil
 	}

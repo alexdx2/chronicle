@@ -48,15 +48,21 @@ type routeCtx struct {
 	manifestOf func(string) string
 	modFiles   map[string][]string // module dir -> files
 
-	props    []routeProp // Spring-style properties of application config files
-	spring   springState
-	jaxrs    jaxrsState
-	node     nodeState
-	py       pyState
-	gos      goState
-	net      netState
-	consts   []graph.StringConst
-	constIdx map[string][]graph.StringConst
+	props  []routeProp // Spring-style properties of application config files
+	spring springState
+	jaxrs  jaxrsState
+	node   nodeState
+	py     pyState
+	gos    goState
+	net    netState
+	ktor   ktorState
+	drf    drfState
+	iface  ifaceState
+	// ktorPending are the Kotlin files whose route blocks wait for the whole
+	// repository's Route functions to be known.
+	ktorPending []ktorFile
+	consts      []graph.StringConst
+	constIdx    map[string][]graph.StringConst
 	// nginxUps are the upstream blocks of every nginx file: name -> first server
 	nginxUps map[string]string
 }
@@ -90,10 +96,14 @@ func collectRoutePrefixes(t *graph.ConfigHosts, root string, files []string, man
 	}
 	c.resolveSpring()
 	c.resolveJaxrs()
+	c.resolveJaxrsResources()
 	c.resolveNode()
 	c.resolvePy()
 	c.resolveGo()
 	c.resolveNet()
+	c.resolveKtor()
+	c.resolveDRF()
+	c.resolveIface()
 	c.t.StringConsts = append(c.t.StringConsts, c.consts...)
 	c.resolveNginxUpstreams()
 	for _, n := range c.t.RouteNotes {
@@ -143,10 +153,16 @@ func (c *routeCtx) scanFile(f routeScanFile) {
 		c.scanXML(f)
 	case ".java", ".kt", ".kts", ".scala", ".groovy":
 		c.scanJVMSource(f)
+		if ext == ".kt" {
+			c.scanKtorSource(f)
+		}
+	case ".conf":
+		c.scanKtorConf(f)
 	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts":
 		c.scanNodeSource(f)
 	case ".py":
 		c.scanPySource(f)
+		c.scanDRFSource(f)
 	case ".go":
 		c.scanGoSource(f)
 	case ".cs":

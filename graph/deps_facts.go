@@ -160,7 +160,10 @@ func packageNodeKey(domainKey, ecosystem, name string) string {
 // depsOwnLookupName is the name a deps-pass fact is looked up under among the
 // domain's own packages: a project reference is known by its file stem.
 func depsOwnLookupName(fact Fact) string {
-	if fact.Origin == depsOrigin && fact.Section == "project" && fact.Ecosystem == "nuget" {
+	// A project reference to a unit already carries the unit's package name;
+	// one that names a project file (a project outside any unit) is known by
+	// its file stem.
+	if fact.Origin == depsOrigin && fact.Section == "project" && fact.Ecosystem == "nuget" && strings.HasSuffix(strings.ToLower(fact.To), "proj") {
 		return projectFileStem(fact.To)
 	}
 	return fact.To

@@ -86,6 +86,12 @@ type ConfigHosts struct {
 	RouteRewrites []RouteRewrite
 	RouteProps    []RouteProp
 	RouteNotes    []RouteNote
+	// RouteEndpoints are endpoints composed from several declarations (a
+	// sub-resource locator, a DRF router registration, an interface mapping)
+	// and RouteDrops the model endpoint facts those declarations show to be no
+	// route (see route_endpoints.go).
+	RouteEndpoints []RouteEndpoint
+	RouteDrops     []RouteDrop
 	// StringConsts are the string constants whose value looks like a channel
 	// name or a route, read from constants classes and modules, so a topic
 	// imported from another file resolves (see StringConst).

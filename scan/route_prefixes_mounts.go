@@ -30,6 +30,9 @@ type mountEdge struct {
 	expr     string
 	explicit bool
 	site     graph.PrefixSite
+	// extra are further lines the prefix is composed of (the enclosing route
+	// blocks of a Ktor call).
+	extra []graph.PrefixSite
 }
 
 // mountRules says how a framework reads mounts.
@@ -124,7 +127,7 @@ func (c *routeCtx) resolveMountChains(r mountRules, edges []mountEdge) {
 				// that router's own prefix is part of the path
 				above = "/" + r.own(e.from, e.recv)
 			}
-			one := mountResult{above: graph.NormalizePrefix(above), reg: graph.NormalizePrefix(e.prefix), sites: append(sites, e.site), ok: true}
+			one := mountResult{above: graph.NormalizePrefix(above), reg: graph.NormalizePrefix(e.prefix), sites: append(append(sites, e.extra...), e.site), ok: true}
 			if r.override && one.reg != "" && r.replace != nil {
 				rep, ok := r.replace(file)
 				if !ok {

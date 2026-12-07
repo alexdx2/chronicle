@@ -56,7 +56,7 @@ func TestScan_AllEcosystems(t *testing.T) {
 	if d := find("confluent.kafka"); d.Version != "2.3.0" || d.Ecosystem != "nuget" || d.File != "api/Api.csproj" || d.Line != 6 || d.Section != "dependencies" || !strings.Contains(d.Text, `Include="Confluent.Kafka"`) {
 		t.Errorf("nuget dep = %+v", d)
 	}
-	if d := find("../shared/shared.csproj"); !d.Internal || d.Ecosystem != "nuget" {
+	if d := find("acme.shared"); !d.Internal || d.Ecosystem != "nuget" {
 		t.Errorf("project reference = %+v", d)
 	}
 	if d := find("kafkajs"); d.Version != "^2.2.0" || d.Section != "dependencies" || d.Line == 0 {

@@ -54,11 +54,14 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 	for i := range files {
 		for j := range files[i].facts {
 			f := &files[i].facts[j]
-			if f.Kind != "endpoint" || f.Origin == configUseOrigin || len(f.PrefixSites) > 0 || !httpPrefixable(f.Method) {
+			if f.Kind != "endpoint" || (f.Origin == configUseOrigin && !f.ComposedRoute) || f.InFilePath != "" || !httpPrefixable(f.Method) {
 				continue
 			}
 			inFile := endpointFactPath(*f)
 			res := c.ApplyRoutePrefix(files[i].filePath, inFile)
+			if f.ComposedRoute {
+				res = c.ApplyRoutePrefixExact(files[i].filePath, inFile)
+			}
 			if res.Note != "" && !noted[files[i].filePath] {
 				noted[files[i].filePath] = true
 				log.Printf("route prefix: %s: %s; the path is left as the file shows it", files[i].filePath, res.Note)
@@ -68,7 +71,7 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 			}
 			f.InFilePath = inFile
 			f.Target = res.Path
-			f.PrefixSites = res.Sites
+			f.PrefixSites = append(f.PrefixSites, res.Sites...)
 		}
 	}
 }

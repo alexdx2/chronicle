@@ -68,6 +68,7 @@ var (
 	jsImportStar         = regexp.MustCompile(`import\s*\*\s*as\s+(\w+)\s+from\s*['"](\.[^'"]*)['"]`)
 	jsRequireIdent       = regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
 	jsRequireDestr       = regexp.MustCompile(`(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*['"](\.[^'"]*)['"]\s*\)`)
+	jsImportStmt         = regexp.MustCompile(`(?m)^\s*import\b[^;]*?from\s*['"][^'"]*['"]\s*;?`)
 	jsUseCall            = regexp.MustCompile(`(\w+)\s*\.\s*use\s*\(`)
 	jsRegisterCall       = regexp.MustCompile(`(\w+)\s*\.\s*register\s*\(`)
 	jsRouteCall          = regexp.MustCompile(`(\w+)\s*\.\s*route\s*\(`)
@@ -110,7 +111,8 @@ func (c *routeCtx) scanNodeSource(f routeScanFile) {
 		}
 		st.wrapped[f.path] = true
 	}
-	if n := len(jsRouterDecl.FindAllStringIndex(f.src, -1)); n > 0 {
+	// An import of the plugin type names it without declaring a router.
+	if n := len(jsRouterDecl.FindAllStringIndex(jsImportStmt.ReplaceAllString(f.src, ""), -1)); n > 0 {
 		st.routers[f.path] = n
 	}
 	if jsAppCreate.MatchString(f.src) {

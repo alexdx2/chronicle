@@ -224,7 +224,20 @@ func TestWorkspaces(t *testing.T) {
 				{"src/Domain/Domain.csproj", "domain", "library", 1},
 			},
 			notUnits: []string{"tests/Domain.Tests/Domain.Tests.csproj"},
-			internal: []wantDep{{"src/Api/Api.csproj", 3, "../domain/domain.csproj"}},
+			internal: []wantDep{{"src/Api/Api.csproj", 3, "domain"}},
+		},
+		{
+			name: ".net project reference names the unit, not the path (dotted project names)",
+			files: map[string]string{
+				"Billing.sln":                              "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Billing.Api\", \"src\\Billing.Api\\Billing.Api.csproj\", \"{1}\"\nEndProject\nProject(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Billing.Domain\", \"src\\Billing.Domain\\Billing.Domain.csproj\", \"{2}\"\nEndProject\n",
+				"src/Billing.Api/Billing.Api.csproj":       "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Billing.Domain\\Billing.Domain.csproj\" />\n  </ItemGroup>\n</Project>\n",
+				"src/Billing.Domain/Billing.Domain.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n</Project>\n",
+			},
+			units: []wantUnit{
+				{"src/Billing.Api/Billing.Api.csproj", "billing.api", "app", 1},
+				{"src/Billing.Domain/Billing.Domain.csproj", "billing.domain", "library", 1},
+			},
+			internal: []wantDep{{"src/Billing.Api/Billing.Api.csproj", 3, "billing.domain"}},
 		},
 		{
 			name: ".net projects that reference each other are units without a solution",
@@ -238,7 +251,7 @@ func TestWorkspaces(t *testing.T) {
 				{"b/B.csproj", "b", "library", 1},
 			},
 			notUnits: []string{"c/C.csproj"},
-			internal: []wantDep{{"a/A.csproj", 2, "../b/b.csproj"}},
+			internal: []wantDep{{"a/A.csproj", 2, "b"}},
 		},
 		{
 			name: "pnpm workspace: libraries are units, the root and a stray tool are not",

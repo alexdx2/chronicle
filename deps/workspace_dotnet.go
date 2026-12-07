@@ -54,13 +54,22 @@ func dotnetWorkspaces(c *wsContext) {
 	for f := range c.manifests {
 		byLower[strings.ToLower(f)] = f
 	}
-	for _, d := range append([]Dependency(nil), c.out.Depends...) {
+	// A ProjectReference names a project file; the dependency is on the unit
+	// that project is, so its name becomes that unit's package name (the
+	// referencing line stays the evidence).
+	for i := range c.out.Depends {
+		d := &c.out.Depends[i]
 		if d.Ecosystem != "nuget" || !d.Internal {
 			continue
 		}
-		if target, ok := byLower[strings.ToLower(path.Clean(path.Join(path.Dir(d.File), d.Name)))]; ok && c.pubIndex(d.File) >= 0 {
-			c.dotnetUnit(target)
-			c.dotnetUnit(d.File)
+		target, ok := byLower[strings.ToLower(path.Clean(path.Join(path.Dir(d.File), d.Name)))]
+		if !ok || c.pubIndex(d.File) < 0 {
+			continue
+		}
+		c.dotnetUnit(target)
+		c.dotnetUnit(d.File)
+		if ti := c.pubIndex(target); ti >= 0 && !c.out.Publishes[ti].Test {
+			d.Name = c.out.Publishes[ti].Name
 		}
 	}
 }

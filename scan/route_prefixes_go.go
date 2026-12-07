@@ -4,6 +4,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/graph"
@@ -19,12 +20,17 @@ type goState struct {
 	funcs   map[string]map[string][]string // dir -> function name -> files
 	routerF map[string]int                 // file -> functions that take or return a router
 	roots   map[string]bool
-	edges   []goEdge
+	// builders are the files that create a router instance themselves
+	// (chi.NewRouter(), gin.New()): with no mount into them they are the top of
+	// the application's routing even when another package starts the server.
+	builders map[string]bool
+	edges    []goEdge
 }
 
 func (s *goState) init() *goState {
 	if s.funcs == nil {
 		s.funcs, s.routerF, s.roots, s.modules = map[string]map[string][]string{}, map[string]int{}, map[string]bool{}, map[string]string{}
+		s.builders = map[string]bool{}
 	}
 	return s
 }
@@ -41,6 +47,12 @@ type goEdge struct {
 	dir    string // package dir of the callee, resolved later
 	fn     string
 	pkgRef string // import path of the callee package, "" for the same package
+	// mount is set on an r.Mount call: the call is no endpoint, and the model's
+	// ANY fact for it is dropped once the callee is found to build a router.
+	mount    bool
+	written  string // the mount path as the call writes it
+	lineFrom int
+	lineTo   int
 }
 
 var (
@@ -118,6 +130,7 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 	routers := map[goVar]bool{}
 	for _, m := range goRouterVar.FindAllStringSubmatchIndex(f.src, -1) {
 		routers[goVar{scopeOf(m[0]), f.src[m[2]:m[3]]}] = true
+		st.builders[f.path] = true
 	}
 	// in-file group variables, chained: v1 := api.Group("/v1")
 	gs := map[goVar]grp{}
@@ -197,7 +210,18 @@ func (c *routeCtx) scanGoSource(f routeScanFile) {
 	for _, m := range goMountCall.FindAllStringSubmatchIndex(f.src, -1) {
 		recv, p := f.src[m[2]:m[3]], f.src[m[4]:m[5]]
 		pkg, fn := callee(f.src[m[1]:], m[0])
+		n := len(st.edges)
 		edge(m[0], recv, at(recv, m[0])+"/"+p, pkg, fn)
+		if len(st.edges) > n {
+			e := &st.edges[n]
+			end := m[1]
+			if open := strings.IndexByte(f.src[m[0]:], '('); open >= 0 {
+				if arg := balancedArg(f.src[m[0]+open+1:]); arg != "" {
+					end = m[0] + open + 1 + len(arg)
+				}
+			}
+			e.mount, e.written, e.lineFrom, e.lineTo = true, p, lineOfOffset(f.src, m[0]), lineOfOffset(f.src, end)
+		}
 	}
 	for _, m := range goRouteFn.FindAllStringSubmatchIndex(f.src, -1) {
 		recv, p := f.src[m[2]:m[3]], f.src[m[4]:m[5]]
@@ -362,10 +386,25 @@ func (c *routeCtx) resolveGo() {
 		me := e.edge
 		me.target = files[0]
 		edges = append(edges, me)
+		if e.mount && c.gos.routerF[files[0]] > 0 {
+			c.dropMountEndpoint(e, me)
+		}
 	}
 	c.resolveMountChains(mountRules{
 		framework: "go-mount", layer: graph.RouteLayerMount,
-		root:    func(file string) bool { return c.gos.roots[file] },
+		root:    func(file string) bool { return c.gos.roots[file] || c.gos.builders[file] },
 		several: func(file string) bool { return c.gos.routerF[file] > 1 },
 	}, edges)
+}
+
+// dropMountEndpoint records that the Mount call of e is no endpoint: the
+// callee builds a router, whose own routes are the endpoints. The model's fact
+// for the call (an any-method route at the mount path, or anything on the
+// call's lines) is dropped.
+func (c *routeCtx) dropMountEndpoint(e goEdge, me mountEdge) {
+	paths := []string{e.written, me.prefix}
+	c.t.AddRouteDrop(graph.RouteDrop{File: me.from, Method: "ANY", Paths: paths,
+		Reason: "router mount at " + e.written + " (" + me.site.File + ":" + strconv.Itoa(me.site.Line) + ")"})
+	c.t.AddRouteDrop(graph.RouteDrop{File: me.from, LineFrom: e.lineFrom, LineTo: e.lineTo,
+		Reason: "router mount at " + e.written})
 }
