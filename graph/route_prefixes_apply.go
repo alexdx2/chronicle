@@ -27,6 +27,18 @@ func endpointFactPath(fact Fact) string {
 	return joinRoutePath(normalizeControllerBase(fact.From), route)
 }
 
+// httpPrefixable says whether a context path or global prefix can apply to an
+// endpoint of this method. Only HTTP routes carry one: gRPC services, GraphQL
+// operations and WebSocket events are not served under a Nest global prefix or a
+// Spring context path. An empty method is a GET.
+func httpPrefixable(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "ALL", "ANY":
+		return true
+	}
+	return false
+}
+
 // applyRoutePrefixes joins, to every endpoint fact a model (or the parser)
 // stated, the route prefix the config pass found for its file. Facts the config
 // pass itself made (gateway routes) are the file's own text and stay as they
@@ -42,7 +54,7 @@ func (g *Graph) applyRoutePrefixes(files []fileFacts) {
 	for i := range files {
 		for j := range files[i].facts {
 			f := &files[i].facts[j]
-			if f.Kind != "endpoint" || f.Origin == configUseOrigin || len(f.PrefixSites) > 0 {
+			if f.Kind != "endpoint" || f.Origin == configUseOrigin || len(f.PrefixSites) > 0 || !httpPrefixable(f.Method) {
 				continue
 			}
 			inFile := endpointFactPath(*f)

@@ -25,7 +25,7 @@ func (c *routeCtx) scanGatewayFile(f routeScanFile) bool {
 		if strings.Contains(f.src, "_format_version") || strings.HasPrefix(strings.ToLower(path.Base(f.path)), "kong") {
 			return c.scanKong(f)
 		}
-	case ".conf", ".template", ".tpl":
+	case ".conf", ".template":
 		if strings.Contains(f.src, "location") && strings.Contains(f.src, "proxy_pass") {
 			return c.scanNginx(f)
 		}
@@ -139,11 +139,12 @@ func (c *routeCtx) kongDoc(f routeScanFile, root *yaml.Node) bool {
 }
 
 var (
-	nginxComment  = regexp.MustCompile(`(?m)#.*$`)
-	nginxUpstream = regexp.MustCompile(`\bupstream\s+([\w.\-]+)\s*\{`)
-	nginxServer   = regexp.MustCompile(`\bserver\s+([\w.\-]+(?::\d+)?)\s*[;\s]`)
-	nginxLocation = regexp.MustCompile(`\blocation\s+(=|~\*?|\^~)?\s*(\S+)\s*\{`)
-	nginxProxy    = regexp.MustCompile(`\bproxy_pass\s+([^;\s]+)\s*;`)
+	nginxComment   = regexp.MustCompile(`(?m)#.*$`)
+	nginxUpstream  = regexp.MustCompile(`\bupstream\s+([\w.\-]+)\s*\{`)
+	nginxServer    = regexp.MustCompile(`\bserver\s+([\w.\-]+(?::\d+)?)\s*[;\s]`)
+	nginxLocation  = regexp.MustCompile(`\blocation\s+(=|~\*?|\^~)?\s*(\S+)\s*\{`)
+	nginxProxy     = regexp.MustCompile(`\bproxy_pass\s+([^;\s]+)\s*;`)
+	nginxProxyHost = regexp.MustCompile(`^https?://([\w.\-]+)(?::\d+)?`)
 )
 
 type nginxUp struct {
@@ -176,7 +177,7 @@ func (c *routeCtx) scanNginx(f routeScanFile) bool {
 		}
 		target := body[pm[2]:pm[3]]
 		uri, text, off := target, target, m[1]+pm[2]
-		if u := regexp.MustCompile(`^https?://([\w.\-]+)(?::\d+)?`).FindStringSubmatch(target); u != nil {
+		if u := nginxProxyHost.FindStringSubmatch(target); u != nil {
 			if up, ok := upstreams[u[1]]; ok { // an upstream block names the servers
 				scheme := "http"
 				if strings.HasPrefix(target, "https") {

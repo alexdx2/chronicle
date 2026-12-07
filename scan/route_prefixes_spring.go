@@ -27,8 +27,41 @@ type routeProp struct {
 }
 
 type springState struct {
-	refs []placeholderRef // ${key} inside a mapping annotation
+	refs   []placeholderRef // ${key} inside a mapping annotation
+	stack  map[string]webStack
+	routes map[string]bool // source files with Quarkus Reactive Routes (@Route) and no @Path
 }
+
+// webStack is what a build file says about a module's Spring web starters.
+type webStack struct{ mvc, flux bool }
+
+var (
+	starterMVCRe   = regexp.MustCompile(`spring-boot-starter-web(?:[^\w\-]|$)`)
+	starterFluxRe  = regexp.MustCompile(`spring-boot-starter-webflux`)
+	quarkusRouteRe = regexp.MustCompile(`@Route\s*\(`)
+	pathAnnotRe    = regexp.MustCompile(`@Path\s*\(`)
+)
+
+// scanBuildStack records which Spring web starter a pom.xml / build.gradle names.
+func (c *routeCtx) scanBuildStack(f routeScanFile) {
+	st := webStack{mvc: starterMVCRe.MatchString(f.src), flux: starterFluxRe.MatchString(f.src)}
+	if !st.mvc && !st.flux {
+		return
+	}
+	if c.spring.stack == nil {
+		c.spring.stack = map[string]webStack{}
+	}
+	m := c.moduleDir(f.path)
+	cur := c.spring.stack[m]
+	c.spring.stack[m] = webStack{mvc: cur.mvc || st.mvc, flux: cur.flux || st.flux}
+}
+
+// reactive says the module is a WebFlux application: both starters on the
+// classpath make Spring Boot pick MVC.
+func (s webStack) reactive() bool { return s.flux && !s.mvc }
+
+// servlet says the module is a Spring MVC (servlet) application.
+func (s webStack) servlet() bool { return s.mvc }
 
 type placeholderRef struct {
 	file string
@@ -190,6 +223,9 @@ func (c *routeCtx) resolveSpring() {
 	}
 	for _, m := range sortedMapKeys(modules) {
 		for _, r := range jvmPropRules {
+			if !c.ruleAppliesToStack(r, c.spring.stack[m]) {
+				continue
+			}
 			vals := c.propValues(m, r.keys...)
 			if len(vals) == 0 {
 				continue
@@ -208,6 +244,9 @@ func (c *routeCtx) resolveSpring() {
 				continue
 			}
 			files := c.moduleFiles(m, jvmExts...)
+			if r.framework == "quarkus-rest" {
+				files = withoutFiles(files, c.spring.routes) // Reactive Routes ignore quarkus.rest.path
+			}
 			if len(files) == 0 {
 				continue
 			}
@@ -230,6 +269,29 @@ func (c *routeCtx) resolveSpring() {
 		}
 		c.t.RouteProps = append(c.t.RouteProps, graph.RouteProp{File: ref.file, Key: ref.key, Value: val, Site: v.site})
 	}
+}
+
+// ruleAppliesToStack: Spring ignores the servlet properties in a WebFlux
+// application and spring.webflux.base-path in an MVC one. A module whose build
+// file names neither starter keeps every rule.
+func (c *routeCtx) ruleAppliesToStack(r propRule, st webStack) bool {
+	switch r.framework {
+	case "spring", "spring-servlet":
+		return !st.reactive()
+	case "spring-webflux":
+		return !st.servlet()
+	}
+	return true
+}
+
+func withoutFiles(files []string, drop map[string]bool) []string {
+	out := files[:0:0]
+	for _, f := range files {
+		if !drop[f] {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 var placeholderValueRe = regexp.MustCompile(`^\$\{[^:}]*:([^}]*)\}$`)
@@ -267,6 +329,12 @@ func (c *routeCtx) scanJVMSource(f routeScanFile) {
 				}
 			}
 		}
+	}
+	if strings.Contains(f.src, "@Route") && quarkusRouteRe.MatchString(f.src) && !pathAnnotRe.MatchString(f.src) {
+		if c.spring.routes == nil {
+			c.spring.routes = map[string]bool{}
+		}
+		c.spring.routes[f.path] = true
 	}
 	if strings.Contains(f.src, "@ApplicationPath") {
 		for _, m := range applicationPathRe.FindAllStringSubmatchIndex(f.src, -1) {
@@ -313,6 +381,7 @@ func (c *routeCtx) scanXML(f routeScanFile) {
 			c.jaxrs.roots[module] = append(c.jaxrs.roots[module], valued{f.src[m[2]:m[3]], siteAt(f, m[0])})
 		}
 	case "pom.xml":
+		c.scanBuildStack(f)
 		if packagingRe.MatchString(f.src) {
 			if m := finalNameRe.FindStringSubmatchIndex(f.src); m != nil {
 				if c.jaxrs.wars == nil {

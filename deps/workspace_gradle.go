@@ -8,7 +8,8 @@ import (
 
 // Gradle multi-project: settings.gradle(.kts) lists the subprojects with
 // include(":libs:fleet-model", ...). A subproject is a unit when it has a
-// build script; its name is the last segment of its project path. A project
+// build script; its name is the last segment of its project path, or the whole
+// path (slash-joined) when two subprojects share that segment. A project
 // dependency, implementation(project(":libs:fleet-model")), is an internal
 // dependency on the unit with that path.
 
@@ -42,13 +43,27 @@ func gradleWorkspaces(c *wsContext) {
 			continue
 		}
 		units := map[string]gradleUnit{} // project path -> unit
+		type member struct {
+			inc   gradleInclude
+			build string
+		}
+		var members []member
+		segCount := map[string]int{}
 		for _, inc := range gradleIncludes(body) {
 			projDir := path.Join(dir, strings.ReplaceAll(inc.path, ":", "/"))
 			build := c.manifestOf(projDir, gradleBuildFiles...)
 			if build == "" {
 				continue // a grouping directory: no build script, no unit
 			}
-			name := inc.path[strings.LastIndex(inc.path, ":")+1:]
+			members = append(members, member{inc, build})
+			segCount[gradleLastSegment(inc.path)]++
+		}
+		for _, m := range members {
+			inc, build := m.inc, m.build
+			name := gradleLastSegment(inc.path)
+			if segCount[name] > 1 {
+				name = strings.ReplaceAll(inc.path, ":", "/") // two projects share the last segment: the project path tells them apart
+			}
 			bodyB, _ := c.read(build)
 			ln, text := firstLine(bodyB)
 			synth := &Package{Name: name, Ecosystem: "maven", File: build, Line: ln, Text: text}
@@ -57,6 +72,9 @@ func gradleWorkspaces(c *wsContext) {
 				continue
 			}
 			p := &c.out.Publishes[i]
+			if p.Name != name && segCount[gradleLastSegment(inc.path)] > 1 {
+				p.Service = name // the build script names its own package; the service still needs a unique name
+			}
 			if !p.App && gradleAppRe.Match(bodyB) && !gradleLibraryRe.Match(bodyB) {
 				p.App = true
 			}
@@ -66,12 +84,17 @@ func gradleWorkspaces(c *wsContext) {
 			} else {
 				p.Kind = "library"
 			}
-			units[inc.path] = gradleUnit{file: build, name: name, path: inc.path}
+			units[inc.path] = gradleUnit{file: build, name: p.Name, path: inc.path}
 		}
 		for _, u := range units {
 			c.gradleProjectDeps(u, units)
 		}
 	}
+}
+
+// gradleLastSegment is the project's own name: the last segment of its path.
+func gradleLastSegment(projectPath string) string {
+	return projectPath[strings.LastIndex(projectPath, ":")+1:]
 }
 
 type gradleInclude struct {

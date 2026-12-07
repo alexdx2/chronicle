@@ -198,11 +198,24 @@ func (g *Graph) addPublishedPackages(domainKey string, allFiles []fileFacts, add
 	for _, ff := range allFiles {
 		isProject := strings.HasSuffix(strings.ToLower(path.Ext(ff.filePath)), "proj")
 		stemmed := false
+		// A manifest that declares a service in this batch is owned by that
+		// service whatever name it goes by (a Go unit is "geo", its module
+		// "corp.example/m/pkg/geo"): the store may not hold the node yet.
+		declared := ""
+		for _, f := range ff.facts {
+			if f.Kind == "declares_service" && f.To != "" && f.Origin == depsOrigin {
+				declared = declaredServiceKey(domainKey, f)
+				break
+			}
+		}
 		for _, f := range ff.facts {
 			if f.Origin != depsOrigin && f.Kind != "publishes_package" {
 				continue
 			}
 			owner := g.manifestOwnerKey(domainKey, ff.filePath, f.FromType)
+			if declared != "" {
+				owner = declared
+			}
 			if f.Kind == "publishes_package" && f.To != "" {
 				if strings.HasPrefix(owner, "service:") {
 					add(f.To, owner)

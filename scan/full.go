@@ -324,7 +324,7 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 				return rep, err
 			}
 		}
-		dr, err := deps.Scan(o.RepoRoot, inv.Manifests)
+		dr, err := deps.ScanWithOptions(o.RepoRoot, inv.Manifests, deps.Options{RepoName: boot.Domain})
 		if err != nil {
 			return rep, err
 		}

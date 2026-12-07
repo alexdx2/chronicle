@@ -2,7 +2,6 @@ package deps
 
 import (
 	"path"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -77,13 +76,13 @@ func (c *wsContext) cargoKind(p *Package, dir, file string) {
 	if body, ok := c.read(file); ok {
 		_, _ = toml.Decode(string(body), &doc)
 	}
-	switch {
-	case p.App, len(doc.Bin) > 0, c.exists(path.Join(dir, "src", "main.rs")), c.exists(path.Join(dir, "src", "bin")):
+	if len(doc.Bin) > 0 || c.exists(path.Join(dir, "src", "main.rs")) || c.exists(path.Join(dir, "src", "bin")) {
 		p.App, p.Kind = true, "app"
-	default:
-		p.Kind = "library"
+		return
 	}
-	markAppByFramework(p, c.out.Depends)
+	// A lib crate is a library, whatever web framework it depends on: only a
+	// binary target runs.
+	p.App, p.Kind = false, "library"
 }
 
 // cargoPathTable maps the name of a [workspace.dependencies] entry that has a
@@ -156,10 +155,16 @@ func (c *wsContext) cargoInternalDeps(unitDir, wsDir string, wsPaths map[string]
 // cargoLine finds the manifest line of a dependency entry: `name = ...` or a
 // `[dependencies.name]` table header.
 func cargoLine(lines []string, name string) (int, string) {
-	re := regexp.MustCompile(`^\s*"?` + regexp.QuoteMeta(name) + `"?\s*=|^\s*\[[\w.\-]*dependencies\.` + regexp.QuoteMeta(name) + `\]`)
 	for i, l := range lines {
-		if re.MatchString(l) {
-			return i + 1, strings.TrimSpace(l)
+		t := strings.TrimSpace(l)
+		if k, _, ok := strings.Cut(t, "="); ok && strings.Trim(strings.TrimSpace(k), `"`) == name {
+			return i + 1, t
+		}
+		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			head := strings.Trim(t, "[]")
+			if j := strings.Index(head, "dependencies."); j >= 0 && strings.Trim(head[j+len("dependencies."):], `"`) == name && !strings.ContainsAny(head[:j], " \t") {
+				return i + 1, t
+			}
 		}
 	}
 	return 1, ""

@@ -9,8 +9,9 @@ import (
 )
 
 // go.work lists the modules of a workspace in use directives. Each module is
-// a unit named by its module path (short names collide across the modules of
-// one workspace); it is an application when its directory holds package main.
+// a unit named like every Go service (nameGoServices: the last segment of the
+// module path, the shortest unique suffix when two collide); it is an
+// application when its directory holds package main.
 // A require of another unit's module path is an internal dependency, cited at
 // the require line (a local replace beside it only says where the module is).
 
@@ -44,7 +45,6 @@ func goWorkspaces(c *wsContext) {
 				continue
 			}
 			p := &c.out.Publishes[i]
-			p.Service = p.Name
 			if p.App || hasGoMain(c.root, memberDir) {
 				p.App, p.Kind = true, "app"
 			} else {
@@ -114,8 +114,8 @@ func hasGoMain(root, dir string) bool {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case "vendor", "testdata", "node_modules", ".git":
-				return filepath.SkipDir
+			case "vendor", "testdata", "node_modules", ".git", "tools", "examples", "example", "hack", "scripts", "docs":
+				return filepath.SkipDir // a helper program in them does not make the module a program
 			}
 			if p != base {
 				if _, e := os.Stat(filepath.Join(p, "go.mod")); e == nil {

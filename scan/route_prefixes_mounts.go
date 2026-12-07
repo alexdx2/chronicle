@@ -118,6 +118,11 @@ func (c *routeCtx) resolveMountChains(r mountRules, edges []mountEdge) {
 			} else if r.root != nil && !r.root(e.from) {
 				c.note(r.framework, file, "the file that mounts it ("+e.from+") is neither an application nor mounted itself; no prefix applied")
 				return res
+			} else if r.own != nil {
+				// the application file mounts on a router it defines itself
+				// (Koa new Router({prefix}), Hono basePath, APIRouter(prefix=)):
+				// that router's own prefix is part of the path
+				above = "/" + r.own(e.from, e.recv)
 			}
 			one := mountResult{above: graph.NormalizePrefix(above), reg: graph.NormalizePrefix(e.prefix), sites: append(sites, e.site), ok: true}
 			if r.override && one.reg != "" && r.replace != nil {

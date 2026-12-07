@@ -360,19 +360,23 @@ func stripLeading(p, prefix string) string {
 	return "/" + strings.Join(ps[len(pre):], "/")
 }
 
-// joinChain puts the chain before p, leaving alone any leading part of the
-// chain p already starts with: the model wrote it, or the join was done.
+// joinChain puts the chain before p. Segments of the chain that p already
+// carries, in chain order, are not doubled: the model wrote them, or the join was
+// done. The match is a subsequence from the start of p, so a path that holds the
+// version but not the global prefix ("/v1/orders" under [api v1]) still gives
+// "/api/v1/orders".
 func joinChain(chain []string, p string) string {
 	if len(chain) == 0 {
 		return p
 	}
 	ps := splitRoute(p)
 	k := 0
-	for k < len(chain) && k < len(ps) && chain[k] == ps[k] {
-		k++
+	for _, seg := range chain {
+		if k < len(ps) && seg == ps[k] {
+			k++
+		}
 	}
-	rest := ps[k:]
-	all := append(append([]string{}, chain...), rest...)
+	all := append(append([]string{}, chain...), ps[k:]...)
 	return "/" + strings.Join(all, "/")
 }
 

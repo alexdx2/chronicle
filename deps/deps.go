@@ -211,6 +211,23 @@ func Normalize(ecosystem, name string) string {
 // Scan reads the manifests among files (relative paths, as in git ls-files)
 // under root. Files that are not manifests are skipped. The result is sorted.
 func Scan(root string, files []string) (Report, error) {
+	return ScanWithOptions(root, files, Options{})
+}
+
+// Options are the facts about the repository that no manifest states.
+type Options struct {
+	// RepoName names the repository (the domain key). A Gemfile at the
+	// repository root states no name, and the checkout folder differs from
+	// clone to clone: without a RepoName a root Gemfile names no service.
+	RepoName string
+}
+
+// rootGemfileName marks the package of a root Gemfile until the repository name
+// is known.
+const rootGemfileName = "\x00repo"
+
+// ScanWithOptions is Scan with Options.
+func ScanWithOptions(root string, files []string, opts Options) (Report, error) {
 	var out Report
 	if _, err := os.Stat(root); err != nil {
 		return Report{}, fmt.Errorf("deps: root: %w", err)
@@ -260,6 +277,8 @@ func Scan(root string, files []string) (Report, error) {
 	}
 	addInternalParents(&out)
 	applyWorkspaces(root, files, &out)
+	nameRootGemfile(&out, opts.RepoName)
+	nameGoServices(&out)
 	fillCentralNuGetVersions(out.Depends, out.central)
 	sort.Strings(out.Warnings)
 	sort.SliceStable(out.Publishes, func(i, j int) bool {
@@ -472,4 +491,79 @@ func hasSpringBootMain(root, dir string, manifestDirs map[string]bool) bool {
 		return nil
 	})
 	return found
+}
+
+// nameRootGemfile gives the service of a root Gemfile the name of the
+// repository, or drops it when the repository has no name here.
+func nameRootGemfile(out *Report, repo string) {
+	kept := out.Publishes[:0]
+	for _, p := range out.Publishes {
+		if p.Name == rootGemfileName {
+			if repo == "" {
+				continue
+			}
+			p.Name = Normalize("gem", repo)
+		}
+		kept = append(kept, p)
+	}
+	out.Publishes = kept
+}
+
+// nameGoServices is the one naming rule of Go services: the last segment of the
+// module path (ServiceName), and, when two services would share it, the
+// shortest suffix of the module path that tells them apart.
+func nameGoServices(out *Report) {
+	byName := map[string][]int{}
+	for i, p := range out.Publishes {
+		if p.Ecosystem == "go" && p.DeclaresService() {
+			p.Service = ""
+			out.Publishes[i].Service = ""
+			byName[p.ServiceName()] = append(byName[p.ServiceName()], i)
+		}
+	}
+	for _, idx := range byName {
+		if len(idx) < 2 {
+			continue
+		}
+		segs := make([][]string, len(idx))
+		maxLen := 0
+		for k, i := range idx {
+			segs[k] = goModuleSegments(out.Publishes[i].Name)
+			if len(segs[k]) > maxLen {
+				maxLen = len(segs[k])
+			}
+		}
+		for n := 2; n <= maxLen; n++ {
+			seen, unique := map[string]bool{}, true
+			for _, sg := range segs {
+				s := lastSegments(sg, n)
+				if seen[s] {
+					unique = false
+				}
+				seen[s] = true
+			}
+			if unique || n == maxLen {
+				for k, i := range idx {
+					out.Publishes[i].Service = lastSegments(segs[k], n)
+				}
+				break
+			}
+		}
+	}
+}
+
+// goModuleSegments splits a module path, dropping a major-version suffix.
+func goModuleSegments(mod string) []string {
+	parts := strings.Split(strings.Trim(mod, "/"), "/")
+	for len(parts) > 1 && len(parts[len(parts)-1]) > 1 && parts[len(parts)-1][0] == 'v' && allDigits(parts[len(parts)-1][1:]) {
+		parts = parts[:len(parts)-1]
+	}
+	return parts
+}
+
+func lastSegments(parts []string, n int) string {
+	if n > len(parts) {
+		n = len(parts)
+	}
+	return strings.Join(parts[len(parts)-n:], "/")
 }

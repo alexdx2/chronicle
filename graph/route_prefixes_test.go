@@ -238,3 +238,47 @@ func TestResolver_GatewayRouteKeepsANYAndUpstreamText(t *testing.T) {
 		}
 	}
 }
+
+// Review finding 1: a context path / global prefix is an HTTP thing. gRPC,
+// GraphQL operations and WebSocket events do not get it.
+func TestResolver_PrefixIsOnlyForHTTPMethods(t *testing.T) {
+	cfg := prefixTable(RoutePrefix{Framework: "nest", Layer: RouteLayerContext, Dir: "svc", Prefix: "/api", Sites: []PrefixSite{site}})
+	cases := []struct{ method, want string }{
+		{"GET", "contract:endpoint:demo:get:/api/orders"},
+		{"", "contract:endpoint:demo:get:/api/orders"},
+		{"ANY", "contract:endpoint:demo:any:/api/orders"},
+		{"GRPC", "contract:endpoint:demo:grpc:/orders"},
+		{"QUERY", "contract:endpoint:demo:query:/orders"},
+		{"MUTATION", "contract:endpoint:demo:mutation:/orders"},
+		{"SUBSCRIPTION", "contract:endpoint:demo:subscription:/orders"},
+		{"WS", "contract:endpoint:demo:ws:/orders"},
+	}
+	for _, c := range cases {
+		_, s, _ := resolveFiles(t, cfg, srcFacts{"svc/OrderController.ts", []Fact{{Kind: "endpoint", Method: c.method, Target: "/orders", FromType: "controller"}}})
+		var keys []string
+		for _, e := range activeEdgesOf(t, s, "EXPOSES_ENDPOINT") {
+			keys = append(keys, e[strings.Index(e, "->")+3:])
+		}
+		wantOnly(t, "method "+c.method, keys, c.want)
+	}
+}
+
+// Review finding 5: the model already wrote the version segment; the chain is
+// [api, v1] and the path starts with v1, not with api. Nothing is doubled.
+func TestApplyRoutePrefix_ChainSegmentsAlreadyInThePathAreNotDoubled(t *testing.T) {
+	tbl := prefixTable(
+		RoutePrefix{Layer: RouteLayerContext, Dir: ".", Prefix: "/api", Sites: []PrefixSite{site}},
+		RoutePrefix{Layer: RouteLayerVersion, Files: []string{"A.ts"}, Prefix: "/v1", Sites: []PrefixSite{site}},
+	)
+	for _, c := range []struct{ in, want string }{
+		{"/v1/orders", "/api/v1/orders"},
+		{"/orders", "/api/v1/orders"},
+		{"/api/v1/orders", "/api/v1/orders"},
+		{"/api/orders", "/api/v1/orders"},
+		{"/orders/v1", "/api/v1/orders/v1"},
+	} {
+		if got := tbl.ApplyRoutePrefix("A.ts", c.in).Path; got != c.want {
+			t.Errorf("%s -> %q, want %q", c.in, got, c.want)
+		}
+	}
+}

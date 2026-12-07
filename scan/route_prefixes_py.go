@@ -30,19 +30,22 @@ type pyState struct {
 	roots   map[string]bool
 	routers map[string]int // router/blueprint declarations per file
 	bpOwn   map[string]string
+	index   map[string][]string // module path suffix -> files (see pyModuleIndex)
 }
 
 var (
-	pyFromImport   = regexp.MustCompile(`(?m)^[ \t]*from\s+(\.*)([\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n(#]*))`)
-	pyPlainImport  = regexp.MustCompile(`(?m)^[ \t]*import\s+([\w.]+)(?:\s+as\s+(\w+))?`)
-	pyIncludeCall  = regexp.MustCompile(`(\w+)\s*\.\s*include_router\s*\(`)
-	pyMountCall    = regexp.MustCompile(`(\w+)\s*\.\s*mount\s*\(`)
-	pyRegisterCall = regexp.MustCompile(`(\w+)\s*\.\s*register_blueprint\s*\(`)
-	pyRouterDecl   = regexp.MustCompile(`(?m)^[ \t]*(\w+)\s*(?::[^=\n]+)?=\s*(?:\w+\.)?(APIRouter|Blueprint)\s*\(`)
-	pyAppDecl      = regexp.MustCompile(`\b(?:FastAPI|Flask|Quart|Starlette|Sanic)\s*\(`)
-	pyDjangoPath   = regexp.MustCompile(`(?:re_)?path\s*\(\s*(r?)(['"])([^'"]*)['"]\s*,\s*include\s*\(`)
-	pyKwPrefix     = regexp.MustCompile(`\b(?:url_)?prefix\s*=\s*([^,)]+)`)
-	pyStrLit       = regexp.MustCompile(`^[rRfF]?(['"])([^'"{}]*)['"]$`)
+	pyFromImport    = regexp.MustCompile(`(?m)^[ \t]*from\s+(\.*)([\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n(#]*))`)
+	pyPlainImport   = regexp.MustCompile(`(?m)^[ \t]*import\s+([\w.]+)(?:\s+as\s+(\w+))?`)
+	pyIncludeCall   = regexp.MustCompile(`(\w+)\s*\.\s*include_router\s*\(`)
+	pyMountCall     = regexp.MustCompile(`(\w+)\s*\.\s*mount\s*\(`)
+	pyRegisterCall  = regexp.MustCompile(`(\w+)\s*\.\s*register_blueprint\s*\(`)
+	pyRouterDecl    = regexp.MustCompile(`(?m)^[ \t]*(\w+)\s*(?::[^=\n]+)?=\s*(?:\w+\.)?(APIRouter|Blueprint)\s*\(`)
+	pyAppDecl       = regexp.MustCompile(`\b(?:FastAPI|Flask|Quart|Starlette|Sanic)\s*\(`)
+	pyDjangoPath    = regexp.MustCompile(`(?:re_)?path\s*\(\s*(r?)(['"])([^'"]*)['"]\s*,\s*include\s*\(`)
+	pyKwPrefix      = regexp.MustCompile(`\b(?:url_)?prefix\s*=\s*([^,)]+)`)
+	pyIncludeModule = regexp.MustCompile(`^\s*\(?\s*['"]([\w.]+)['"]`)
+	pyIncludeIdent  = regexp.MustCompile(`^\s*\(?\s*(\w+)`)
+	pyStrLit        = regexp.MustCompile(`^[rRfF]?(['"])([^'"{}]*)['"]$`)
 )
 
 func (c *routeCtx) scanPySource(f routeScanFile) {
@@ -145,21 +148,41 @@ func (c *routeCtx) resolvePyModule(from string, dots int, mod string) string {
 	if rel == "" {
 		return ""
 	}
-	var hits []string
+	idx := c.pyModuleIndex()
 	for _, suffix := range []string{rel + ".py", rel + "/__init__.py"} {
-		for _, f := range c.files {
-			if f == suffix || strings.HasSuffix(f, "/"+suffix) {
-				hits = append(hits, f)
+		if hits := idx[suffix]; len(hits) > 0 {
+			if len(hits) == 1 {
+				return hits[0]
 			}
+			return ""
 		}
-		if len(hits) > 0 {
-			break
-		}
-	}
-	if len(hits) == 1 {
-		return hits[0]
 	}
 	return ""
+}
+
+// pyModuleIndex maps every trailing path of every tracked .py file ("a/b/c.py",
+// "b/c.py", "c.py") to the files that end with it, so that an absolute import is
+// one lookup instead of a walk over the repository.
+func (c *routeCtx) pyModuleIndex() map[string][]string {
+	if c.py.index != nil {
+		return c.py.index
+	}
+	idx := map[string][]string{}
+	for _, f := range c.files {
+		if !strings.HasSuffix(f, ".py") {
+			continue
+		}
+		for s := f; ; {
+			idx[s] = append(idx[s], f)
+			i := strings.IndexByte(s, '/')
+			if i < 0 {
+				break
+			}
+			s = s[i+1:]
+		}
+	}
+	c.py.index = idx
+	return idx
 }
 
 // pyTargetOf resolves the router expression of a registration: users.router,
@@ -241,9 +264,9 @@ func (c *routeCtx) scanDjango(f routeScanFile, imports map[string]pyImport) {
 		rest := f.src[m[1]:]
 		args := balancedArg(rest)
 		target := ""
-		if q := regexp.MustCompile(`^\s*\(?\s*['"]([\w.]+)['"]`).FindStringSubmatch(args); q != nil {
+		if q := pyIncludeModule.FindStringSubmatch(args); q != nil {
 			target = c.resolvePyModule(f.path, 0, q[1])
-		} else if id := regexp.MustCompile(`^\s*\(?\s*(\w+)`).FindStringSubmatch(args); id != nil {
+		} else if id := pyIncludeIdent.FindStringSubmatch(args); id != nil {
 			target = imports[id[1]].file
 		}
 		if target == "" || target == f.path {
