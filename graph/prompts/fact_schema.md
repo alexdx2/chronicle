@@ -128,22 +128,21 @@ Do not emit local helper imports unless architecturally relevant.
 {"kind":"endpoint","method":"METHOD","target":"PATH"}
 ```
 
-METHOD values: GET | POST | PUT | DELETE | PATCH | WS | Query | Mutation | Subscription | GRPC
+METHOD values: GET | POST | PUT | DELETE | PATCH | WS | Query | Mutation | Subscription | GRPC | ANY (every-method proxy/gateway route)
 Use for externally callable entry points: HTTP routes, GraphQL operations, WebSocket handlers, RPC handlers.
 For message consumers, prefer `consumes`.
 
 `target` is the full path the service answers on. Join every prefix this file shows: a class or
 controller prefix (`@RequestMapping("/x")`, `[Route("x")]`, `@Controller('x')`), a route group or
 sub-router (`MapGroup`, `Group`, `Route("/x", ...)`, `scope`, `namespace`, `APIRouter(prefix=...)`,
-`Router.prefix`), a mount made in this same file (`app.use('/api', router)`). A prefix that is set in a
+`Router.prefix`), a mount made in this same file (`app.use('/api', router)`). A prefix set in a
 file you cannot see is not guessed: write the path as this file shows it. Keep path parameters as written.
 
-gRPC / RPC handlers: `method` is the literal `GRPC` (never GET/POST, never the rpc name),
+gRPC / RPC handlers: `method` is the literal `GRPC` (never GET/POST or the rpc name),
 `target` is `package.Service/Method` as the wire path, e.g.
 `{"kind":"endpoint","method":"GRPC","target":"bookmaker.OddsService/GetOdds"}`.
-Emit it from the file that implements or registers the server. A `.proto` file alone is a
-contract, not a running entry point: do NOT emit `endpoint` for its `rpc` lines, and never
-turn a message name into a REST path.
+Emit it from the implementing or registering file. A `.proto` file alone is a
+contract: do NOT emit `endpoint` for its `rpc` lines or turn a message name into a REST path.
 
 ## Outbound calls
 

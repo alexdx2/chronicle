@@ -49,6 +49,12 @@ type Fact struct {
 	// EvidenceText, when set, is what the file must contain to vouch for a
 	// channel fact whose name is composed (a Debezium topic is prefix + table).
 	EvidenceText string `json:"-"`
+	// InFilePath and PrefixSites are set on an endpoint whose path the
+	// route-prefix pass joined to a prefix declared elsewhere: InFilePath is
+	// the path the file itself shows (what the file's evidence asserts),
+	// PrefixSites the places that declare the prefix (route_prefixes.go).
+	InFilePath  string       `json:"-"`
+	PrefixSites []PrefixSite `json:"-"`
 	Reason       string `json:"reason,omitempty"`    // reason for relationship (e.g. parent container justification)
 	Section      string `json:"section,omitempty"`   // manifest section for "dependency" facts: dependencies|optionalDependencies|peerDependencies|devDependencies (default "dependencies")
 	Version      string `json:"version,omitempty"`   // dependency version as written in the manifest
@@ -2546,29 +2552,16 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 
 	case "endpoint":
-		route := fact.Target
-		if route == "" {
-			route = fact.To
-		}
-		// Normalize the controller base path (fact.From).
-		// When the LLM emits the class name ("TomController") instead of the route
-		// prefix ("tom"), we strip the "Controller"/"Gateway" suffix and lowercase to
-		// recover the conventional NestJS base path. This prevents phantom nodes like
-		// "GET /TomController/status" when the canonical path is "GET /tom/status".
-		basePath := normalizeControllerBase(fact.From)
-
-		// Use joinRoutePath only when route is relative (no leading slash).
-		// If route already starts with "/", it is already absolute — use it directly
-		// (the basePath / class-name is not a meaningful prefix here).
-		var path string
-		if strings.HasPrefix(route, "/") {
-			path = route
-		} else {
-			path = joinRoutePath(basePath, route)
-		}
+		path := endpointFactPath(fact)
 		// A route the config pass read is the file's own text, not a model claim.
 		modelOnly := !g.detOn() && extractorID == "chronicle-scan" && fact.Origin != configUseOrigin
-		assertion, unsupported := g.endpointAssertion(filePath, path, fact.Method, fact.Line, modelOnly)
+		// The file vouches for the path it shows; a prefix declared elsewhere is
+		// vouched for by the second evidence row below.
+		inFile := path
+		if len(fact.PrefixSites) > 0 && fact.InFilePath != "" {
+			inFile = fact.InFilePath
+		}
+		assertion, unsupported := g.endpointAssertion(filePath, inFile, fact.Method, fact.Line, modelOnly)
 		if unsupported {
 			counts.unsupportedEndpoints++
 		}
@@ -2606,6 +2599,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		}
 		_, _ = g.resolverEdgeEvidence(edgeKey, input)
 		counts.evidence++
+		counts.evidence += g.routePrefixEvidence(edgeKey, fact, extractorID, revisionID)
 
 	case "declares_channel":
 		// A channel declared by infrastructure code (terraform, CDK, compose):
@@ -7221,6 +7215,7 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 	files = g.injectRoutingConfig(files, idx, seen, domainKey)
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
+	g.applyRoutePrefixes(files)
 	if len(g.domainConfig.Uses) == 0 {
 		return files
 	}
@@ -7373,6 +7368,17 @@ func (g *Graph) channelNameAndSource(filePath, to string) (string, *ConfigEntry)
 		if e, ok := g.domainConfig.lookupChannel(filePath, key); ok {
 			return e.Channel, &e
 		}
+		// ${KEY:default}: the configured name, else the default the code writes
+		if envKey, def, ok := ChannelEnvDefault(t); ok {
+			if e, found := g.domainConfig.lookupChannel(filePath, envKey); found {
+				return e.Channel, &e
+			}
+			return def, nil
+		}
+		// a constant defined in another file: Topics.ORDER_CREATED
+		if k, ok := g.domainConfig.ChannelConst(t); ok {
+			return k.Value, &ConfigEntry{Key: strings.TrimPrefix(k.Class+"."+k.Name, "."), File: k.File, Dir: dirOf(k.File), Channel: k.Value}
+		}
 	}
 	return canonChannelName(to), nil
 }
@@ -7422,9 +7428,13 @@ func (g *Graph) injectGatewayRoutes(files []fileFacts, idx map[string]int, seen 
 				Note: "gateway route " + r.ID,
 			}, r.File+"\x00route\x00"+p.Pattern+"\x00"+fmt.Sprint(p.Line))
 		}
+		uriText := r.URIText
+		if uriText == "" {
+			uriText = r.URI
+		}
 		add(Fact{
 			Kind: "http_call", Target: r.URI, FromType: "service",
-			Origin: configUseOrigin, Line: r.URILine, Text: r.URI, Confidence: 1.0,
+			Origin: configUseOrigin, Line: r.URILine, Text: uriText, Confidence: 1.0,
 			Note: "gateway route " + r.ID,
 		}, r.File+"\x00uri\x00"+r.URI+"\x00"+fmt.Sprint(r.URILine))
 	}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ConfigEntry is one configuration key whose value is an absolute http(s) URL,
@@ -72,6 +73,19 @@ type ConfigHosts struct {
 	// each with the manifest (pom.xml) of the module that owns the file: the
 	// name a service is known by to a discovery client (lb://<name>).
 	AppNames []AppName
+	// RoutePrefixes are the route prefixes declared outside the file that
+	// holds the routes (context paths, global prefixes, mounted routers), each
+	// with the line that declares it; RouteRewrites and RouteProps resolve
+	// tokens of an in-file path; RouteNotes say what was left alone and why
+	// (see route_prefixes.go).
+	RoutePrefixes []RoutePrefix
+	RouteRewrites []RouteRewrite
+	RouteProps    []RouteProp
+	RouteNotes    []RouteNote
+	// StringConsts are the string constants whose value looks like a channel
+	// name or a route, read from constants classes and modules, so a topic
+	// imported from another file resolves (see StringConst).
+	StringConsts []StringConst
 }
 
 // GatewayRoute is one Spring Cloud Gateway route: `uri` is where traffic is
@@ -81,6 +95,9 @@ type GatewayRoute struct {
 	ID      string
 	URI     string // as written: lb://customers-service, http://host:8080
 	URILine int    // 1-based line of the uri value
+	// URIText is what the file holds on that line when it is not the URI itself
+	// (an nginx upstream names its server without a scheme).
+	URIText string
 	Paths   []GatewayPath
 }
 
@@ -658,16 +675,25 @@ func (c *ConfigHosts) Lookup(filePath, key string) (ConfigEntry, bool) {
 }
 
 var (
-	channelKeyWords = regexp.MustCompile(`(?i)(?:topic|queue|stream|subject|channel|exchange|subscription|destination)`)
-	notChannelKey   = regexp.MustCompile(`(?i)timeout|ttl|size|count|max|min|group|enabled|partition|replica|retention|offset|concurrency|retry|auto|type|format|serde|serializ|class|bootstrap|server|prefix|suffix|pattern|regex|interval|delay|batch|acks|compression|policy`)
+	// A key names a channel when it says so itself (topic, queue, ...) or sits
+	// under a broker or messaging section (kafka.order-created, events.paid).
+	channelKeyWords = regexp.MustCompile(`(?i)(?:topic|queue|stream|subject|channel|exchange|subscription|destination|kafka|rabbit|amqp|sqs|sns|pubsub|nats|mqtt|messaging|events?\b|\bbus\b)`)
+	notChannelKey   = regexp.MustCompile(`(?i)timeout|ttl|size|count|max|min|group|enabled|partition|replica|retention|offset|concurrency|retry|auto|type|format|serde|serializ|class|bootstrap|server|prefix|suffix|pattern|regex|interval|delay|batch|acks|compression|policy|client|user|pass|secret|token|host|port|url|uri|address|version|mode|level|path|security|ssl|sasl|credential`)
 	channelNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-/:+#*>]{1,119}$`)
+	// ${ENV:default} and ${ENV:-default}: the default is the name the code
+	// uses when nothing sets the variable.
+	envDefaultRe = regexp.MustCompile(`^\$\{\s*([^:}\s]+)\s*:-?\s*([^}$]*?)\s*\}$`)
 )
 
 // channelConfigValue says whether a config entry names a message channel: the
 // key says topic/queue/stream/subject/channel/exchange/subscription/destination
-// and the value is a plain name (no URL, spaces, placeholders, lists or numbers).
+// (or sits under a broker section) and the value is a plain name, or an
+// ${ENV:default} whose default is one (no URL, spaces, lists or numbers).
 func channelConfigValue(key, value string) (string, bool) {
 	v := strings.TrimSpace(value)
+	if m := envDefaultRe.FindStringSubmatch(v); m != nil {
+		v = m[2]
+	}
 	if !channelNameRe.MatchString(v) || strings.EqualFold(v, "true") || strings.EqualFold(v, "false") || strings.EqualFold(v, "null") {
 		return "", false
 	}
@@ -679,6 +705,57 @@ func channelConfigValue(key, value string) (string, bool) {
 	}
 	return v, true
 }
+
+// ChannelEnvDefault reads a channel written as ${KEY:default} in code: the key
+// and the default. ok is false for any other spelling.
+func ChannelEnvDefault(expr string) (key, def string, ok bool) {
+	m := envDefaultRe.FindStringSubmatch(strings.TrimSpace(expr))
+	if m == nil || !channelNameRe.MatchString(m[2]) {
+		return "", "", false
+	}
+	return m[1], m[2], true
+}
+
+// ChannelConst resolves an expression that names a string constant defined in
+// another file (Topics.ORDER_CREATED, ORDER_TOPIC, topics.ORDERS) to its value.
+// The constant must be a channel-like plain string and be defined once (all
+// definitions of the name agree); a lower-case unqualified word is a literal
+// name, never a constant.
+func (c *ConfigHosts) ChannelConst(expr string) (StringConst, bool) {
+	if c == nil || len(c.StringConsts) == 0 {
+		return StringConst{}, false
+	}
+	expr = strings.TrimSuffix(strings.TrimSpace(expr), "()")
+	if expr == "" || !constExprRe.MatchString(expr) {
+		return StringConst{}, false
+	}
+	parts := strings.Split(expr, ".")
+	name, class := parts[len(parts)-1], ""
+	if len(parts) > 1 {
+		class = parts[len(parts)-2]
+	}
+	upper := constUpperRe.MatchString(name)
+	if !upper && (class == "" || !unicode.IsUpper(rune(class[0]))) {
+		return StringConst{}, false
+	}
+	var hit StringConst
+	n := 0
+	for _, k := range c.StringConsts {
+		if k.Name != name || class != "" && !strings.EqualFold(k.Class, class) || !channelNameRe.MatchString(k.Value) {
+			continue
+		}
+		if n > 0 && k.Value != hit.Value {
+			return StringConst{}, false
+		}
+		hit, n = k, n+1
+	}
+	return hit, n > 0
+}
+
+var (
+	constExprRe  = regexp.MustCompile(`^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$`)
+	constUpperRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
+)
 
 // AddChannel records a channel name declared by infrastructure or connector
 // configuration under a reserved key (see scan/config_declared.go); the key
