@@ -60,7 +60,10 @@ type Fact struct {
 	Version      string `json:"version,omitempty"`   // dependency version as written in the manifest
 	Ecosystem    string `json:"ecosystem,omitempty"` // npm | nuget | go | python | maven | gradle
 	Line         int    `json:"line,omitempty"`      // line cited by the model or the dependencies pass
-	Text         string `json:"text,omitempty"`      // manifest text on that line, the manifest_line assertion's anchor
+	// UnitKind is, on a deps-pass declares_service of a workspace unit, what
+	// the unit is: "app", "worker" or "library".
+	UnitKind string `json:"unit_kind,omitempty"`
+	Text     string `json:"text,omitempty"` // manifest text on that line, the manifest_line assertion's anchor
 	// Flow-specific fields
 	FlowName string   `json:"flow_name,omitempty"` // use case name (e.g. "Tom attacks Jerry")
 	Trigger  string   `json:"trigger,omitempty"`   // what triggers this flow (endpoint, event, cron)
@@ -3062,8 +3065,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 		if fact.To == "" {
 			return counts, nil, nil
 		}
-		svcName := normalizePackageName(fact.To)
-		nodeKey := canonicalNodeKey("service:service:" + domainKey + ":" + svcName)
+		nodeKey := declaredServiceKey(domainKey, fact)
 		g.ownServices = nil // whatever this declares, the table is read again
 
 		// A deploy manifest (fly.toml, docker-compose, Dockerfile, k8s) says
@@ -3109,6 +3111,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 				"chronicle:resolve:declares_service", "service_declaration"))
 			counts.evidence++
 			counts.evidence += g.addDepsServiceEvidence(nodeKey, revisionID, filePath, extractorID, fact)
+			g.markWorkspaceUnit(nodeKey, fact)
 			return counts, nil, nil
 		}
 
@@ -3135,6 +3138,7 @@ func (g *Graph) resolveOneFact(domainKey string, revisionID int64, filePath stri
 			// into it — otherwise cross-repo consumers can't resolve this
 			// service by its declared name until some other fact re-merges it.
 			g.registerNodeAlias(id, fact.To, "name")
+			g.markWorkspaceUnit(nodeKey, fact)
 		}
 		// Evidence-first invariant (spec §1.2): the declaring file (package.json,
 		// .csproj, …) is the evidence for this service node's existence.
@@ -6432,7 +6436,7 @@ func (g *Graph) ownPackagesForDomain(domainKey string, allFiles []fileFacts) map
 			if f.Kind != "declares_service" || f.To == "" {
 				continue
 			}
-			add(f.To, canonicalNodeKey("service:service:"+domainKey+":"+normalizePackageName(f.To)))
+			add(f.To, declaredServiceKey(domainKey, f))
 		}
 	}
 	g.addPublishedPackages(domainKey, allFiles, add)

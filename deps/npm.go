@@ -84,7 +84,14 @@ var npmAppDeps = map[string]bool{
 //
 // Known gap: Go modules, JVM projects and setup.cfg get no service node from
 // the deps pass (their App is never set); the model declares those services.
-func npmIsApp(doc map[string]json.RawMessage) bool {
+func npmIsApp(doc map[string]json.RawMessage) bool { return npmAppSignals(doc, true) }
+
+// npmExplicitApp is npmIsApp without the last rule: only what the package does
+// (a start or serve script, a framework dependency, a vite project) makes it
+// an application, not the absence of a library entry point.
+func npmExplicitApp(doc map[string]json.RawMessage) bool { return npmAppSignals(doc, false) }
+
+func npmAppSignals(doc map[string]json.RawMessage, privateFallback bool) bool {
 	var scripts map[string]json.RawMessage
 	if raw, ok := doc["scripts"]; ok && json.Unmarshal(raw, &scripts) == nil {
 		for _, k := range []string{"start", "serve"} {
@@ -112,6 +119,9 @@ func npmIsApp(doc map[string]json.RawMessage) bool {
 		if _, ok := names("dependencies")["vite"]; ok {
 			return true
 		}
+	}
+	if !privateFallback {
+		return false
 	}
 	var private bool
 	if raw, ok := doc["private"]; ok && json.Unmarshal(raw, &private) == nil && private {

@@ -32,6 +32,82 @@ type Package struct {
 	// a bin, a web framework dependency, a Web SDK or Exe csproj, project
 	// scripts) rather than a library. Only applications are services.
 	App bool `json:"app,omitempty"`
+	// Unit marks a member of a workspace (Gradle multi-project, go.work, Cargo
+	// workspace, uv workspace, pnpm/npm workspaces, a .NET solution): it is a
+	// service node even when it is a library, because other members depend on
+	// it. Kind says what it is: "app", "worker" or "library".
+	Unit bool   `json:"unit,omitempty"`
+	Kind string `json:"kind,omitempty"`
+	// Service is the name the service node goes by when it is not the short
+	// name ServiceName derives (a Go module of a workspace keeps its module
+	// path: short names collide across modules).
+	Service string `json:"service,omitempty"`
+	// Test marks a test project (a .NET test csproj): never a unit.
+	Test bool `json:"test,omitempty"`
+}
+
+// DeclaresService reports whether the package is a service node: an
+// application, or a unit of a workspace.
+func (p Package) DeclaresService() bool { return p.App || p.Unit }
+
+// ServiceName is the name the package's service node goes by.
+func (p Package) ServiceName() string {
+	if p.Service != "" {
+		return p.Service
+	}
+	return ServiceName(p.Ecosystem, p.Name)
+}
+
+// UnitKind is the kind a workspace unit is recorded with ("app", "worker",
+// "library"); empty for a package that is not a unit.
+func (p Package) UnitKind() string {
+	if !p.Unit {
+		return ""
+	}
+	switch {
+	case p.Kind != "":
+		return p.Kind
+	case p.App:
+		return "app"
+	}
+	return "library"
+}
+
+// ServiceName is the name a deployed application goes by: the short name of
+// its package, not its registry coordinates. A Maven project
+// "com.corp:inventory-spring" runs as "inventory-spring", a Go module
+// "github.com/corp/shipping-go/v2" as "shipping-go", a Composer package
+// "corp/cms" as "cms". npm, NuGet, PyPI, Cargo and gem names are already short.
+func ServiceName(ecosystem, name string) string {
+	switch ecosystem {
+	case "maven", "gradle":
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			return name[i+1:]
+		}
+	case "go":
+		parts := strings.Split(strings.TrimSuffix(name, "/"), "/")
+		for len(parts) > 1 && len(parts[len(parts)-1]) > 1 && parts[len(parts)-1][0] == 'v' && allDigits(parts[len(parts)-1][1:]) {
+			parts = parts[:len(parts)-1]
+		}
+		return parts[len(parts)-1]
+	case "composer":
+		if i := strings.LastIndex(name, "/"); i >= 0 {
+			return name[i+1:]
+		}
+	}
+	return name
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Dependency is one dependency entry of a manifest. Text is the exact
@@ -74,7 +150,7 @@ type parser interface {
 	parse(root, rel string, body []byte) (Report, error)
 }
 
-var parsers = []parser{npm{}, nuget{}, gomod{}, python{}, jvm{}, ruby{}, php{}, rust{}, nugetConfig{}}
+var parsers = []parser{npm{}, nuget{}, gomod{}, python{}, jvm{}, ruby{}, php{}, rust{}, nugetConfig{}, mix{}}
 
 var osReadFile = os.ReadFile
 
@@ -89,7 +165,7 @@ func IsManifest(path string) bool {
 }
 
 // EcosystemOfManifest names the ecosystem of a manifest path ("npm", "nuget",
-// "go", "python", "maven", "gradle", "gem", "composer", "cargo"), or "" when path is not a manifest. It
+// "go", "python", "maven", "gradle", "gem", "composer", "cargo", "hex"), or "" when path is not a manifest. It
 // lets a resolver route a model-origin dependency fact found in a manifest to
 // the same package identity the deterministic pass mints.
 func EcosystemOfManifest(path string) string {
@@ -109,6 +185,8 @@ func EcosystemOfManifest(path string) string {
 		return "composer"
 	case rust{}.matches(path):
 		return "cargo"
+	case mix{}.matches(path):
+		return "hex"
 	case nugetConfig{}.matches(path):
 		return "nuget"
 	case b == "pom.xml":
@@ -181,6 +259,7 @@ func Scan(root string, files []string) (Report, error) {
 		}
 	}
 	addInternalParents(&out)
+	applyWorkspaces(root, files, &out)
 	fillCentralNuGetVersions(out.Depends, out.central)
 	sort.Strings(out.Warnings)
 	sort.SliceStable(out.Publishes, func(i, j int) bool {
@@ -238,6 +317,7 @@ var appFrameworks = map[string][]string{
 	"go":     {"github.com/go-chi/chi", "github.com/gin-gonic/gin", "github.com/labstack/echo", "github.com/gofiber/fiber", "github.com/gorilla/mux", "google.golang.org/grpc", "github.com/julienschmidt/httprouter"},
 	"cargo":  {"axum", "actix-web", "rocket", "warp", "tide", "poem", "tonic"},
 	"gem":    {"rails", "sinatra", "hanami", "grape", "sidekiq", "puma", "padrino"},
+	"hex":    {"phoenix", "plug_cowboy", "bandit", "cowboy", "broadway", "oban", "quantum"},
 }
 
 func markAppsByFramework(r *Report) {
@@ -245,25 +325,28 @@ func markAppsByFramework(r *Report) {
 		return
 	}
 	for i := range r.Publishes {
-		pub := &r.Publishes[i]
-		if pub.App {
+		markAppByFramework(&r.Publishes[i], r.Depends)
+	}
+}
+
+// markAppByFramework marks pub an application when a dependency of its own
+// manifest is a web or RPC framework, a server runtime or a job host.
+func markAppByFramework(pub *Package, depends []Dependency) {
+	if pub.App {
+		return
+	}
+	prefixes, ok := appFrameworks[pub.Ecosystem]
+	if !ok {
+		return
+	}
+	for _, d := range depends {
+		if d.File != pub.File || d.Ecosystem != pub.Ecosystem || d.Internal || d.Section == "dev" || d.Section == "test" {
 			continue
 		}
-		prefixes, ok := appFrameworks[pub.Ecosystem]
-		if !ok {
-			continue
-		}
-		for _, d := range r.Depends {
-			if d.File != pub.File || d.Ecosystem != pub.Ecosystem || d.Internal || d.Section == "dev" || d.Section == "test" {
-				continue
-			}
-			for _, pre := range prefixes {
-				if d.Name == pre || strings.HasPrefix(d.Name, pre+"/") || strings.HasPrefix(d.Name, pre+"-") && pub.Ecosystem != "maven" {
-					pub.App = true
-				}
-			}
-			if pub.App {
-				break
+		for _, pre := range prefixes {
+			if d.Name == pre || strings.HasPrefix(d.Name, pre+"/") || strings.HasPrefix(d.Name, pre+"-") && pub.Ecosystem != "maven" {
+				pub.App = true
+				return
 			}
 		}
 	}

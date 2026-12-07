@@ -56,6 +56,9 @@ func parsePom(rel string, body []byte) (Report, error) {
 	if art := strings.TrimSpace(doc.ArtifactID); art != "" && group != "" {
 		r.Publishes = append(r.Publishes, Package{
 			Name: Normalize("maven", group+":"+art), Ecosystem: "maven", File: rel, Line: ownLine, Text: "artifactId",
+			// A WAR is what a servlet container runs: a deployable application,
+			// whatever its dependencies are called.
+			App: strings.EqualFold(strings.TrimSpace(doc.Packaging), "war"),
 		})
 	}
 	// The <parent> is the module's tie to its aggregator. It is kept apart

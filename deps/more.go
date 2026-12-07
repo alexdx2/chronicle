@@ -30,7 +30,7 @@ var (
 	pkgConfigRe = regexp.MustCompile(`<package\s[^>]*\bid="([^"]+)"(?:[^>]*\bversion="([^"]*)")?`)
 )
 
-func (ruby) parse(_, rel string, body []byte) (Report, error) {
+func (ruby) parse(root, rel string, body []byte) (Report, error) {
 	var r Report
 	var groups []bool // per open do-block: is it a dev group
 	for i, line := range strings.Split(string(body), "\n") {
@@ -62,6 +62,9 @@ func (ruby) parse(_, rel string, body []byte) (Report, error) {
 			}
 			r.Depends = append(r.Depends, Dependency{Name: Normalize("gem", m[1]), Version: m[2], Section: section, Ecosystem: "gem", File: rel, Line: i + 1, Text: strings.TrimSpace(m[0])})
 		}
+	}
+	if pkg, ok := gemfileApp(root, rel, body, r.Depends); ok {
+		r.Publishes = append(r.Publishes, pkg)
 	}
 	return r, nil
 }
