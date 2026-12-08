@@ -60,6 +60,7 @@ type CallSite struct {
 	fwdDone   bool
 	methodVar string // the parameter of the enclosing function that holds the verb
 	collapsed bool   // a pass-through wrapper whose callers reach one service: the sink is the call
+	callers   bool   // a pass-through wrapper some code outside its file calls: the callers carry the facts (spec W9 K11)
 	order     int
 }
 
@@ -117,7 +118,10 @@ type fileSites struct {
 	generated bool
 	// assignsByName: the indexes of the file's assignments by the name they bind, built on first use
 	assignsByName map[string][]int
-	memberRoots   map[string]bool // names some assignment sets a member of (`r.url = ..`)
+	memberRoots   map[string]bool    // names some assignment sets a member of (`r.url = ..`)
+	dead          map[int]*DeadRange // the lines that never run (spec W8 K5)
+	deadUse       map[string]bool    // names the arguments of calls in dead ranges hold
+	liveUse       map[string]bool    // names the arguments of the live sinks hold
 }
 
 type sinkSummary struct {
@@ -314,12 +318,22 @@ func (g *Graph) readSites(file string) *fileSites {
 
 	w8 := g.requestObjects(fs, res)
 	dead := deadLineSet(DeadRanges(f))
+	fs.dead = dead
 	deadNoted := map[*DeadRange]bool{}
 	for ci, c := range f.Calls {
 		if c.Decl || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] {
 			continue
 		}
 		if r := dead[c.Line]; r != nil {
+			// what a dead call would have sent: the names its arguments hold (spec W9 K9: an address only dead code uses is dead)
+			if fs.deadUse == nil {
+				fs.deadUse = map[string]bool{}
+			}
+			for _, a := range c.Args {
+				for _, id := range identTokens(a.Text) {
+					fs.deadUse[id] = true
+				}
+			}
 			if !deadNoted[r] {
 				deadNoted[r] = true
 				g.note(Disposition{File: file, Line: r.Guard, Kind: "call_site", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeDropped, Code: CodeDeadBranch,
@@ -397,6 +411,12 @@ func (g *Graph) readSites(file string) *fileSites {
 	sort.SliceStable(fs.sites, func(i, j int) bool { return fs.sites[i].Line < fs.sites[j].Line })
 	for i, s := range fs.sites {
 		s.order = i
+	}
+	fs.liveUse = map[string]bool{}
+	for _, sp := range fs.argSpans {
+		for _, id := range identTokens(sp.text) {
+			fs.liveUse[id] = true
+		}
 	}
 	return fs
 }
@@ -1119,6 +1139,18 @@ func (g *Graph) candidateAddresses(fs *fileSites, expr string) []string {
 		for _, d := range idx.DefsNamed(w) {
 			add(d.Expr)
 		}
+	}
+	return out
+}
+
+var identTokenRe = regexp.MustCompile(`[A-Za-z_$][\w$]*`)
+
+// identTokens lists the identifiers of a piece of code (string literals and numbers left out by the callers' masks
+// where they matter; a name is a name wherever it is).
+func identTokens(s string) []string {
+	var out []string
+	for _, m := range identTokenRe.FindAllString(s, -1) {
+		out = append(out, m)
 	}
 	return out
 }

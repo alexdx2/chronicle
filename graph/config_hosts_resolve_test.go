@@ -471,7 +471,7 @@ func TestChannelBindingsInConfigAreProducesAndConsumes(t *testing.T) {
 
 func TestFunctionNameIsNotAChannel(t *testing.T) {
 	writeTree(t, map[string]string{
-		"o/routes.ts": "import { sendOrder } from './kafka';\nexport async function h() { await sendOrder('1', {}); const t = 'orderCreated'; bus.emit(t); }\n",
+		"o/routes.ts": "import { sendOrder } from './kafka';\nexport async function h() { await sendOrder('1', {}); const t = 'orderCreated'; bus.emit(t); }\nimport { bus } from 'evt-lib';\n",
 	})
 	_, s, res := resolveFiles(t, &ConfigHosts{}, srcFacts{"o/routes.ts", []Fact{
 		{Kind: "produces", From: "h", FromType: "service", To: "sendOrder"},

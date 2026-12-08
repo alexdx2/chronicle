@@ -133,6 +133,7 @@ type Graph struct {
 	valRes         *Resolver
 	// siteCache holds the request sinks of each file read this resolve (calls.go).
 	siteCache   map[string]*fileSites
+	chCtx       *chanCtx // the evidence the channel claims are judged by (channels_w9.go)
 	siteDone    bool
 	derived     map[string][]*CallSite
 	resolveRole string          // the extraction role the resolve in progress is scoped to ("" = every row)

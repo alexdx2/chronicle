@@ -810,7 +810,7 @@ func TestRun_RetiredTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	step("emit('orders-v2')\n", producesAnswer("orders-v2"))
+	step("import { emit } from 'queue-lib'\nemit('orders-v2')\n", producesAnswer("orders-v2"))
 	if found, active, n := topicState(t, e, "orders-v2"); !found || !active || n != 1 {
 		t.Fatalf("setup: found=%v active=%v edges=%d", found, active, n)
 	}
@@ -832,7 +832,7 @@ func TestRun_RetiredTopicStaysRetiredAfterTrustRecalc(t *testing.T) {
 		t.Errorf("after recalc and a third run: active=%v edges=%d", active, n)
 	}
 	// stated again (revived), then dropped again: ends inactive after a recalc
-	step("emit('orders-v2')\n", producesAnswer("orders-v2"))
+	step("import { emit } from 'queue-lib'\nemit('orders-v2')\n", producesAnswer("orders-v2"))
 	if _, active, _ := topicState(t, e, "orders-v2"); !active {
 		t.Fatalf("restated topic did not come back")
 	}

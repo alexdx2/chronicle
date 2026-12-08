@@ -85,3 +85,14 @@ func TestRoutesW8_EmptyLocalsAreOneLocal(t *testing.T) {
 		}
 	}
 }
+
+// W9 R4: a site the engine composed and reached is a fact also in a file the scan has no coverage row for.
+func TestRoutesW9_SiteInAFileOutsideTheScopeIsAdded(t *testing.T) {
+	m := &RouteModel{
+		Nodes:  []RouteNode{{File: "main.go", Kind: "var", Name: "app"}, {File: "deep/handlers/a.go", Kind: "var", Name: "h"}},
+		Mounts: []RouteMount{{From: 0, To: 1, Prefix: &RoutePath{Text: "/pre"}}},
+		Sites:  []RouteSite{{File: "deep/handlers/a.go", Line: 3, Text: `h.Get("/a", fn)`, Node: 1, Verbs: []string{"GET"}, Local: &RoutePath{Text: "/a"}}},
+	}
+	keys := endpointKeysOf(t, &ConfigHosts{RouteModel: m}, srcFacts{"main.go", []Fact{}})
+	wantOnly(t, "endpoints", keys, "contract:endpoint:demo:get:/pre/a")
+}

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"github.com/alexdx2/chronicle-core/manifest"
 	"os"
 	"runtime"
 	"strings"
@@ -117,18 +118,27 @@ func TestBuildInventory_UnreadableFileIsSkippedWithReason(t *testing.T) {
 	}
 }
 
-func TestBuildInventory_RouteRegistrationNeedsPathLiteral(t *testing.T) {
+func TestBuildInventory_RouteRegistrationIsReadFromTheRouteModel(t *testing.T) {
 	root := t.TempDir()
 	gitT(t, root, "init", "-q")
-	writeT(t, root, "client.ts", "const r = api.get('/x');\nserver.post(`/y`);\n")
+	writeT(t, root, "client.ts", "const r = api.get(id);\nconst q = cache.get(`/y`);\n")
 	writeT(t, root, "srv.ts", "app.get('/x', h);\n")
 	writeT(t, root, "r.ts", "router.post(\"/y\", h);\n")
-	writeT(t, root, "late.ts", strings.Repeat("// pad\n", 20000)+"app.get('/late', h);\n")
+	// a file is read up to the lexicon's source limit (not a smaller window of its own): a registration past 64 KB
+	// still counts, one in a file over the limit does not
+	writeT(t, root, "mid.ts", strings.Repeat("// pad\n", 20000)+"app.get('/mid', h);\n")
+	writeT(t, root, "huge.ts", strings.Repeat("// pad\n", 60000)+"app.get('/huge', h);\n")
 	gitT(t, root, "add", "-A")
 	gitT(t, root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
 	inv, err := BuildInventory(root, 1<<20)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !inv.HasRoutes("mid.ts") {
+		t.Error("a registration at 140 KB is inside the source limit")
+	}
+	if inv.HasRoutes("huge.ts") {
+		t.Error("a file over the source limit is not read")
 	}
 	if inv.HasRoutes("client.ts") {
 		t.Error("api.get('/x') in a client file is not a route")
@@ -136,7 +146,24 @@ func TestBuildInventory_RouteRegistrationNeedsPathLiteral(t *testing.T) {
 	if !inv.HasRoutes("srv.ts") || !inv.HasRoutes("r.ts") {
 		t.Error("app.get('/x') and router.post(\"/y\") are routes")
 	}
-	if inv.HasRoutes("late.ts") {
-		t.Error("only the first 64 KB of a file is scanned")
+}
+
+// W9 R4: a file where the route model holds a reached site is re-added when the profile scope drops it, wherever it stands.
+func TestDroppedRootFiles_ReAddsAFileTheRouteModelReaches(t *testing.T) {
+	root := t.TempDir()
+	gitT(t, root, "init", "-q")
+	writeT(t, root, "index.ts", "import { h } from './deep/handlers/a'\nconst app = new Crate()\napp.adopt('/pre', h)\napp.boot(80)\n")
+	writeT(t, root, "deep/handlers/a.ts", "export const h = new Crate()\nh.get('/a', fn)\n")
+	writeT(t, root, "deep/notes.ts", "export const n = 1\n")
+	gitT(t, root, "add", "-A")
+	gitT(t, root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+	inv, err := BuildInventory(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := manifest.ScanConfig{Include: []string{"index.ts"}, Exclude: []string{"deep/**"}}
+	got := droppedRootFiles(inv.Paths(), &cfg, inv)
+	if len(got) != 1 || got[0] != "deep/handlers/a.ts" {
+		t.Errorf("re-added = %q, want only deep/handlers/a.ts", got)
 	}
 }

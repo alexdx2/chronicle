@@ -114,30 +114,53 @@ func TestNoFrameworkWordsInTheCode(t *testing.T) {
 	}
 }
 
-// The words of a language's syntax are data too: the words families_syntax lists (the construction word, the
-// block word, the implicit receiver, the lambda word) and the multi-character separators of references and
-// member access must not be spelled by a string of the code that reads them.
+// The words of a language's syntax are data too. A string of the code that reads them must not spell them: the
+// words families_syntax lists (construction words, block words, implicit receivers, lambda words, supertype
+// words), the literal words of values, and the lambda modifiers must not stand as a string of their own; the
+// declaration keywords, the lambda words, the construction words and the receiver words must not appear in a
+// pattern (a string with an alternation or an escape) either: the pattern is built from the lexicon's lists.
 func TestNoLanguageSyntaxWordsInTheCode(t *testing.T) {
 	lx := lexicon.Default()
-	words := map[string]string{}
-	for fam, syn := range lx.FamiliesSyntax {
-		for _, group := range []struct {
-			row string
-			ws  []string
-		}{{"new_prefix", syn.NewPrefix}, {"new_member", syn.NewMember}, {"block_words", syn.BlockWords}, {"self_words", syn.SelfWords}, {"lambda_words", syn.LambdaWords}} {
-			for _, w := range group.ws {
-				words[w] = fam + "." + group.row
+	exact, inPattern := map[string]string{}, map[string]string{}
+	addExact := func(row string, ws ...string) {
+		for _, w := range ws {
+			if w != "" {
+				exact[w] = row
 			}
 		}
 	}
-	if len(words) < 6 {
-		t.Fatalf("families_syntax yields %d words", len(words))
+	addPattern := func(row string, ws ...string) {
+		for _, w := range ws {
+			if len(w) > 2 {
+				inPattern[w] = row
+			}
+		}
 	}
-	var files []string
-	// the files of the W8 readers; the older lexical layer (structure.go) predates the rule and is not held to it
-	files = []string{"../internal/lexis/chain.go", "../graph/calls_w8.go", "../graph/calls_dead.go", "../graph/calls_forward.go", "../graph/values_localbase.go",
-		"../graph/values_table.go", "../graph/channels_w8.go", "../graph/routes_claims.go", "codeindex_routes_flow.go", "codeindex_routes_reach.go"}
+	for fam, syn := range lx.FamiliesSyntax {
+		for row, ws := range map[string][]string{"new_prefix": syn.NewPrefix, "new_member": syn.NewMember, "block_words": syn.BlockWords, "self_words": syn.SelfWords,
+			"lambda_words": syn.LambdaWords, "supertype_words": syn.SupertypeWords} {
+			addExact(fam+"."+row, ws...)
+			addPattern(fam+"."+row, ws...)
+		}
+	}
+	addExact("values.true_words", lx.Values.TrueWords...)
+	addExact("values.false_words", lx.Values.FalseWords...)
+	addExact("values.null_words", lx.Values.NullWords...)
+	addExact("lambda_modifiers", lx.LambdaModifiers...)
+	addPattern("lambda_modifiers", lx.LambdaModifiers...)
+	addPattern("decl_keywords.func", lx.DeclKeywords.Func...)
+	addPattern("decl_keywords.type", lx.DeclKeywords.Type...)
+	if len(exact) < 20 || len(inPattern) < 20 {
+		t.Fatalf("the lexicon yields %d and %d syntax words", len(exact), len(inPattern))
+	}
+	// the files of the W8 and W9 readers; the older lexical layer (structure.go) predates the rule and is not held to it
+	files := []string{"../internal/lexis/chain.go", "../internal/lexis/bound.go", "../graph/calls_w8.go", "../graph/calls_dead.go", "../graph/calls_forward.go",
+		"../graph/calls_match.go", "../graph/values_localbase.go", "../graph/values_table.go", "../graph/channels_w8.go", "../graph/channels_w9.go",
+		"../graph/routes_claims.go", "../graph/resolve_extractions.go", "admit.go", "codeindex_routes.go", "codeindex_routes_flow.go", "codeindex_routes_reach.go",
+		"codeindex_routes_sites.go", "codeindex_routes_unit.go", "codeindex_routes_refs.go", "codeindex_routes_res.go", "codeindex_routes_decl.go", "inventory.go"}
 	fset := token.NewFileSet()
+	wordRe := regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	isPattern := func(s string) bool { return strings.ContainsAny(s, `\|`) && strings.ContainsAny(s, "(") }
 	for _, f := range files {
 		af, err := parser.ParseFile(fset, f, nil, 0)
 		if err != nil {
@@ -155,8 +178,31 @@ func TestNoLanguageSyntaxWordsInTheCode(t *testing.T) {
 			if err != nil {
 				return true
 			}
-			if row, bad := words[strings.TrimSpace(s)]; bad {
-				t.Errorf("%s: the string %q is a word of families_syntax (%s): read it from the lexicon", fset.Position(lit.Pos()), s, row)
+			if row, bad := exact[strings.TrimSpace(s)]; bad && f != "../graph/resolve_extractions.go" {
+				t.Errorf("%s: the string %q is a word of the lexicon's %s: read it from the lexicon", fset.Position(lit.Pos()), s, row)
+				return true
+			}
+			if !isPattern(s) {
+				return true
+			}
+			for _, loc := range wordRe.FindAllStringIndex(s, -1) {
+				tok := s[loc[0]:loc[1]]
+				row, bad := inPattern[tok]
+				if !bad {
+					continue
+				}
+				// a word of a pattern: between alternation bars or group openers, or standing as a word before `\s`, `\b`, `\.`
+				before, after := "", ""
+				if loc[0] > 0 {
+					before = s[loc[0]-1 : loc[0]]
+				}
+				if loc[1] < len(s) {
+					after = s[loc[1]:min(len(s), loc[1]+2)]
+				}
+				alt := before == "|" || before == ":" || before == "(" || strings.HasPrefix(after, "|") || strings.HasPrefix(after, ")") || strings.HasPrefix(after, "\\b") || strings.HasPrefix(after, "\\s")
+				if alt {
+					t.Errorf("%s: the pattern %q names %q, a word of the lexicon's %s: build it from the lexicon", fset.Position(lit.Pos()), s, tok, row)
+				}
 			}
 			return true
 		})

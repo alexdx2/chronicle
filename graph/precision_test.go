@@ -381,7 +381,7 @@ public class RepairAuditLog {
     void send() { kafkaTemplate.send(Topics.DAMAGE_REPORTED, new DamageReportedEvent(id)); }
 }
 `
-	const quoted = `client.emit("OrderCreated", payload)` + "\n"
+	const quoted = `client.emit("OrderCreated", payload)` + "\nimport { client } from 'bus-sdk';\n"
 	const mt = `public class PaymentCapturedConsumer : IConsumer<PaymentCaptured> { }` + "\n"
 	const worker = `async def run(settings):
     consumer = AIOKafkaConsumer(settings.damage_reported_topic)

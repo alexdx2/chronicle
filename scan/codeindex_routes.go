@@ -32,25 +32,30 @@ import (
 // Composition is graph/routes.go's; the scan only reads what the code says.
 
 type routeBuilder struct {
-	lx    *lexicon.Lexicon
-	m     *graph.RouteModel
-	nodes map[string]int
-	files map[string]*routeFile
+	importedMemo map[string][]string // importedFilesOf, by file and name
+	lx           *lexicon.Lexicon
+	m            *graph.RouteModel
+	nodes        map[string]int
+	files        map[string]*routeFile
 
-	typeNodes map[string][]int // type name -> nodes
-	funcNodes map[string][]int // function name -> nodes (made when a scope of the function is needed)
-	funcDecls map[string][]funcDecl
-	impls     map[string][]implInfo
-	defaults  map[string]string
-	varsOf    map[string][]int
-	resources map[int]func() // type node -> its conventional-method sites, made when a register call names the type
-	varFunc   map[int]int    // router variable -> the function that declares it
-	varScope  map[int]int    // router variable -> the scope that declares it
-	pending   []routeRef
-	plain     []plainCall
-	methods   []pendingMethod
-	noted     map[string]bool
-	notes     func(framework, file, reason string)
+	typeNodes   map[string][]int // type name -> nodes
+	funcNodes   map[string][]int // function name -> nodes (made when a scope of the function is needed)
+	funcDecls   map[string][]funcDecl
+	impls       map[string][]implInfo
+	defaults    map[string]string
+	varsOf      map[string][]int
+	resources   map[int]func() // type node -> its conventional-method sites, made when a register call names the type
+	varFunc     map[int]int    // router variable -> the function that declares it
+	varScope    map[int]int    // router variable -> the scope that declares it
+	pending     []routeRef
+	scopeCands  []scopeCand
+	unresolved  map[string]bool
+	calledNames map[string]bool
+	valScope    map[int]int // a value a chain made -> the lexical scope of its head call (spec W9 R8)
+	plain       []plainCall
+	methods     []pendingMethod
+	noted       map[string]bool
+	notes       func(framework, file, reason string)
 
 	code      *graph.CodeIndex
 	modRoots  map[string]string // directory of a module manifest -> the module path it states
@@ -79,10 +84,11 @@ type implInfo struct {
 }
 
 type routeFile struct {
-	path    string
-	f       *lexis.File
-	raw     []byte
-	regions []routeRegion
+	declNames map[[2]int]string // funcName's index of declarations written as calls
+	path      string
+	f         *lexis.File
+	raw       []byte
+	regions   []routeRegion
 	// callCtx: the scope a call of a chain acts on (spec W8 B1), by call offset.
 	callCtx map[int]int
 	// bound: the offsets of the assignments the flow pass bound to a chain's value.
@@ -94,6 +100,10 @@ type routeFile struct {
 	callsBySpan map[[2]int][]int
 	byOff       []int
 	carried     map[[2]int]carriedAt
+	// scopeCalls: calls that open a scope (a lambda or block holding registration sites): never a leaf site (spec W9 R1.5).
+	scopeCalls map[int]bool
+	// decided: what the data-flow pass decided for a call, by offset ("region", "ref", "prefix"): a lexicon reader runs only on a call it decided nothing for (spec W9 R1.2).
+	decided map[int]string
 }
 
 // callsIn lists the indexes of the calls whose offset lies in [from, to), by offset.
@@ -157,6 +167,10 @@ type plainCall struct {
 	from   int
 	// argFrom: the routers the call passes (variables that are scopes); the call mounts the function under them.
 	argFrom []int
+	lex     int // the innermost region or function around the call, whatever its receiver is
+	args    []lexis.Arg
+	off     int
+	scope   int
 	site    graph.PrefixSite
 }
 
@@ -262,10 +276,21 @@ func (rf *routeFile) enclosing(id int, kind lexis.ScopeKind) int {
 // funcName is the name of a function scope: a declaration written as a call
 // on the scope's line names it better than the scope does (`fun Route.name(`).
 func (rf *routeFile) funcName(s lexis.Scope) string {
-	for _, c := range rf.f.Calls {
-		if c.Decl && c.Line == s.Line && c.Scope == s.Parent && c.Name() != "" {
-			return c.Name()
+	if rf.declNames == nil {
+		// the declarations written as calls, by line and scope: one pass per file, not one per function
+		rf.declNames = map[[2]int]string{}
+		for i := range rf.f.Calls {
+			c := &rf.f.Calls[i]
+			if c.Decl && c.Name() != "" {
+				k := [2]int{c.Line, c.Scope}
+				if _, dup := rf.declNames[k]; !dup {
+					rf.declNames[k] = c.Name()
+				}
+			}
 		}
+	}
+	if n, ok := rf.declNames[[2]int{s.Line, s.Parent}]; ok {
+		return n
 	}
 	return s.Name
 }
@@ -433,7 +458,7 @@ func uniqStrings(in []string) []string {
 // collectRouteModel reads the engine's files and fills t.RouteModel and the unit prefixes.
 func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, modFiles map[string][]string, moduleDir func(string) string) {
 	lx := lexicon.Default()
-	b := &routeBuilder{lx: lx, m: &graph.RouteModel{}, nodes: map[string]int{}, files: map[string]*routeFile{},
+	b := &routeBuilder{valScope: map[int]int{}, unresolved: map[string]bool{}, lx: lx, m: &graph.RouteModel{}, nodes: map[string]int{}, files: map[string]*routeFile{},
 		typeNodes: map[string][]int{}, funcNodes: map[string][]int{}, funcDecls: map[string][]funcDecl{}, impls: map[string][]implInfo{},
 		defaults: map[string]string{}, varsOf: map[string][]int{}, noted: map[string]bool{}, code: t.Code,
 		modRoots: map[string]string{}, varFunc: map[int]int{}, varScope: map[int]int{}, resources: map[int]func(){},
@@ -451,6 +476,15 @@ func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, mo
 	var engine []string
 	for _, p := range files {
 		if lx.EngineFile(p) && isRouteScanned(p) {
+			engine = append(engine, p)
+		}
+	}
+	// files no extension lists, read as the family their content proves (spec W9 R7)
+	adm, admRows := admitWithRows(ss, lx, files)
+	b.m.Ledger = append(b.m.Ledger, admRows...)
+	if len(adm) > 0 {
+		ss.virtual = adm
+		for _, p := range sortedMapKeys(adm) {
 			engine = append(engine, p)
 		}
 	}
@@ -611,6 +645,17 @@ func (b *routeBuilder) ctx(rf *routeFile, c lexis.Call) int {
 	return n
 }
 
+// lexicalCtx is the scope around a call: its region or its function, not the value its receiver names.
+func (b *routeBuilder) lexicalCtx(rf *routeFile, c lexis.Call) int {
+	if b.dry {
+		return 0
+	}
+	if r := rf.regionAt(c); r >= 0 {
+		return r
+	}
+	return b.funcCtx(rf, c.Scope)
+}
+
 // noteParamFn records that a function registers routes on one of its own parameters (spec W8 B4/B6): it serves
 // only where something calls it, unless an annotation or decorator on it makes the framework reach it.
 func (b *routeBuilder) noteParamFn(rf *routeFile, c lexis.Call, node int) {
@@ -619,7 +664,10 @@ func (b *routeBuilder) noteParamFn(rf *routeFile, c lexis.Call, node int) {
 		return
 	}
 	isParam := false
-	for _, p := range rf.f.Scopes[fs].Params {
+	for pi, p := range rf.f.Scopes[fs].Params {
+		if p == c.Callee[0] && !isParam {
+			b.m.Nodes[node].ParamIdx = pi + 1
+		}
 		isParam = isParam || p == c.Callee[0]
 	}
 	if !isParam {
@@ -662,6 +710,11 @@ func (rf *routeFile) regionAt(c lexis.Call) int {
 	return best
 }
 
+// regionAtOff finds the innermost region around an offset in a scope.
+func (rf *routeFile) regionAtOff(scope, off int) int {
+	return rf.regionAt(lexis.Call{Scope: scope, Off: off})
+}
+
 func (rf *routeFile) lineEndOff(line int) int { return rf.f.LineEnd(line) }
 
 func (b *routeBuilder) scanFile(rf *routeFile, module string) {
@@ -674,7 +727,9 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 		}
 	}
 	// text of the file's default export
-	if m := regexp.MustCompile(`(?m)^\s*(?:export\s+default|module\.exports\s*=)\s+(\w+)\s*;?\s*$`).FindSubmatch(f.Masked()); m != nil {
+	if m := b.lx.Pattern("default_export", func() string {
+		return `(?m)^\s*(?:` + strings.Join(b.lx.DefaultExportPatterns(), "|") + `)\s+(\w+)\s*;?\s*$`
+	}).FindSubmatch(f.Masked()); m != nil {
 		b.defaults[rf.path] = string(m[1])
 	}
 	// 1. types
@@ -729,7 +784,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	b.assigns(rf)
 	var order []int
 	for i, c := range f.Calls {
-		if !c.Decl && (lx.RouteWord("mount_callers", c.Name()) || b.resourceRow(rf.path, c.Name()) != nil || b.isRouteFileCall(c.Name())) {
+		if !c.Decl && !b.declaresFunc(rf, c) && (lx.RouteWord("mount_callers", c.Name()) || b.resourceRow(rf.path, c.Name()) != nil || b.isRouteFileCall(c.Name())) {
 			order = append(order, i)
 		}
 	}
@@ -817,10 +872,10 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	}
 	if hasRoutes {
 		for _, c := range plain {
-			if lx.IsControlKeyword(c.Name()) || len(c.Name()) < 3 {
+			if lx.IsControlKeyword(c.Name()) || c.Name() == "" {
 				continue
 			}
-			b.plain = append(b.plain, plainCall{file: rf.path, callee: c.Callee, name: c.Name(), from: b.ctx(rf, c), argFrom: b.routerArgs(rf, c), site: rf.site(c.Line)})
+			b.plain = append(b.plain, plainCall{file: rf.path, callee: c.Callee, name: c.Name(), from: b.ctx(rf, c), argFrom: b.routerArgs(rf, c), lex: b.lexicalCtx(rf, c), args: c.Args, off: c.Off, scope: c.Scope, site: rf.site(c.Line)})
 		}
 	}
 }
@@ -974,12 +1029,19 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 
 var requireRe = regexp.MustCompile(`^require\(\s*['"]([^'"]*)['"]\s*\)(?:\s*\.\s*\w+)?$`)
 
-var refRe = regexp.MustCompile(`^(?:new\s+)?([A-Za-z_$][\w$]*)(?:\s*\.\s*[\w$]+)*\s*(?:\(\s*\))?$`)
+// refRe matches an expression that only names something: a name, a member chain, optionally constructed or called
+// without arguments. The construction words are the lexicon's.
+func refRe() *regexp.Regexp {
+	lx := lexicon.Default()
+	return lx.Pattern("ref", func() string {
+		return `^(?:` + lexicon.Alt(lx.NewPrefixWords()) + `\s+)?([A-Za-z_$][\w$]*)(?:\s*\.\s*[\w$]+)*\s*(?:\(\s*\))?$`
+	})
+}
 
 // refName is the root identifier of an argument that only names something.
 func refName(text string) string {
 	t := strings.TrimSpace(text)
-	if m := refRe.FindStringSubmatch(t); m != nil {
+	if m := refRe().FindStringSubmatch(t); m != nil {
 		return m[1]
 	}
 	return ""
@@ -1055,6 +1117,9 @@ func (b *routeBuilder) addSite(rf *routeFile, c lexis.Call, verbs []string, p *g
 func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 	lx := b.lx
 	name := c.Name()
+	if rf.scopeCalls[c.Off] {
+		return false
+	}
 	if len(c.Callee) >= 2 && lx.CallWord("non_client", c.Callee[0]) {
 		return false
 	}
@@ -1089,7 +1154,9 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 			}
 			pv, pe, pok := objectKey(t, lx.Routes.RouteObjectKeys.Path)
 			mv, _, mok := objectKey(t, lx.Routes.RouteObjectKeys.Method)
-			if pok && mok && !pe {
+			// an object that only states a verb and an address is a request, not a registration: something handles it
+			handled := b.holdsHandler(rf, arg, 0)
+			if pok && mok && !pe && handled {
 				var verbs []string
 				for _, w := range wordRe2.FindAllString(mv, -1) {
 					if v := lx.RouteVerb(w); v != "" {
@@ -1118,10 +1185,20 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 	}
 	verb := lx.RouteVerb(name)
 	if verb == "" {
-		return false
+		return b.structuralSite(rf, c)
 	}
 	// a verb call with a path of its own
 	for _, arg := range c.Args[:min(len(c.Args), 1)] {
+		// a path given by keyword (`get(path="/x")`) is a route of a decorated function or of a call that hands a handler over
+		if arg.Name != "" && !strings.HasPrefix(strings.TrimSpace(rf.lineText(c.Line)), "@") {
+			handled := false
+			for _, a := range c.Args[1:] {
+				handled = handled || !isLiteralArg(a)
+			}
+			if !handled && c.Block < 0 {
+				continue
+			}
+		}
 		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) || b.slashless(rf, c, p) || b.decoratedEmpty(rf, c, p) {
 			b.addSite(rf, c, []string{verb}, p, c.Line)
 			return true
@@ -1134,7 +1211,7 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 			return true
 		}
 	}
-	return false
+	return b.structuralSite(rf, c)
 }
 
 // headPath finds the route head a chained call hangs on.
@@ -1265,8 +1342,6 @@ func (b *routeBuilder) methodSite(rf *routeFile, s lexis.Scope, annots []lexis.A
 	}
 }
 
-var modifierSet = map[string]bool{"public": true, "private": true, "protected": true, "static": true, "final": true, "abstract": true, "default": true, "synchronized": true, "suspend": true, "open": true, "override": true}
-
 // returnType is the type a method declares it returns (Java: the word before the
 // name; Kotlin: after the parameter list).
 func returnType(rf *routeFile, s lexis.Scope) string {
@@ -1279,7 +1354,7 @@ func returnType(rf *routeFile, s lexis.Scope) string {
 	before := strings.Fields(strings.NewReplacer("<", " <", ">", "> ").Replace(line[:i]))
 	for j := len(before) - 1; j >= 0; j-- {
 		w := before[j]
-		if modifierSet[w] || strings.HasPrefix(w, "@") || w == "fun" {
+		if lexicon.Default().IsAssignModifier(w) || strings.HasPrefix(w, "@") || lexicon.Default().IsFuncKeyword(w) {
 			continue
 		}
 		w = strings.Trim(w, "<>,?")
@@ -1367,8 +1442,11 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		if rf == nil {
 			continue
 		}
-		decls := b.declsFor(rf, pc.callee)
+		decls := b.declsForCall(rf, pc.callee, pc.off)
 		if len(decls) != 1 {
+			if len(decls) == 0 && len(b.funcDecls[pc.name]) > 0 {
+				b.unresolved[pc.name] = true // a call of a name that registers somewhere, resolved to nothing (R5.3)
+			}
 			continue
 		}
 		d := decls[0]
@@ -1381,8 +1459,18 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 			continue
 		}
 		froms := pc.argFrom
-		if len(froms) == 0 {
+		if k := m.Nodes[to].ParamIdx; k > 0 {
+			// the function registers on its k-th parameter: the k-th ARGUMENT is the node it goes into (spec W9 R5.2)
+			froms = nil
+			if a := b.argNode(rf, pc, d, k-1); a >= 0 {
+				froms = []int{a}
+			}
+		} else if len(froms) == 0 {
 			froms = []int{pc.from}
+		} else if b.declaredInReceiverType(d, froms) {
+			// `o.m()` where m is a member of o's own type and registers on an ambient builder: m serves where the
+			// call stands, not on o's value (spec W9 R6.1)
+			froms = []int{pc.lex}
 		}
 		for _, from := range froms {
 			if from != to {
@@ -1400,6 +1488,7 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 	}
 	b.moduleRouters()
 	b.genRefs()
+	b.withdrawScopeSites()
 }
 
 func (b *routeBuilder) hasRegionIn(node int) bool {
@@ -1618,6 +1707,11 @@ func (b *routeBuilder) funcBound(rf *routeFile, name string) (int, bool) {
 		if a.Name != name || a.Recv != "" || a.Scope != 0 || a.Kind != "decl" {
 			continue
 		}
+		// a variable is bound to the value of its whole initializer (spec W9 R2): a function literal nested in a
+		// chain or a construction is a handler, never the binding; only an expression that IS the literal binds it
+		if !exprIsFuncLiteral(a.Expr) {
+			continue
+		}
 		for _, s := range rf.f.Scopes {
 			if s.Kind == lexis.ScopeFunc && s.Parent == a.Scope && s.Name == "" && s.Line >= a.Line && s.Line <= a.EndLine {
 				return b.funcNode(rf, s.ID), true
@@ -1724,7 +1818,80 @@ func isIdentByte(c byte) bool {
 
 // configured is a lambda or block that configures a value through its parameters: `make { c -> c.web.rootPath = p }`.
 type configured struct {
+	call     int // offset of the call whose region the lexicon reader makes (node < 0): the region is found by that key
 	params   []string
 	off, end int
 	node     int
+}
+
+// funcLiteralRe matches the start of a function literal. The words that open one and the modifiers that may precede
+// it are the lexicon's; the arrow and closure shapes are syntax.
+func funcLiteralRe() *regexp.Regexp {
+	lx := lexicon.Default()
+	return lx.Pattern("func_literal", func() string {
+		return `^(?:` + lexicon.Alt(lx.LambdaModifiers) + `\s+)*(?:` + lexicon.Alt(lx.FuncLiteralWords()) + `\b|\|[^|]*\||\([^()]*\)\s*(?::[^=>{]*)?(?:=>|->)|[A-Za-z_$][\w$]*\s*(?:=>|->)|\{[^{}]*->)`
+	})
+}
+
+// exprIsFuncLiteral says an initializer starts with a function literal: it is that literal and nothing built around it.
+func exprIsFuncLiteral(expr string) bool {
+	return funcLiteralRe().MatchString(strings.TrimSpace(expr))
+}
+
+// declaredInReceiverType says the function is a member of the type the receiver value was constructed from.
+func (b *routeBuilder) declaredInReceiverType(d funcDecl, recvs []int) bool {
+	f2 := b.files[d.file]
+	if f2 == nil || d.scope < 0 || d.scope >= len(f2.f.Scopes) {
+		return false
+	}
+	par := f2.f.Scopes[d.scope].Parent
+	if par < 0 || par >= len(f2.f.Scopes) || f2.f.Scopes[par].Kind != lexis.ScopeType {
+		return false
+	}
+	for _, r := range recvs {
+		if ct := b.ctorOf(r, 0); ct != "" && ct == f2.f.Scopes[par].Name {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsHandler says an object literal carries a handler: a function, a reference or a shorthand entry, at its
+// own level or inside a nested object (`{ method, path, options: { handler } }`), to depth 2.
+func (b *routeBuilder) holdsHandler(rf *routeFile, obj lexis.Arg, depth int) bool {
+	if hasShorthandKey(obj.Text) {
+		return true
+	}
+	for _, pr := range obj.Pairs {
+		v := pr.Val
+		if v.Fn || strings.TrimSpace(v.Text) == "" || v.Str < 0 && len(v.Pairs) == 0 && len(v.Items) == 0 && b.isHandlerArg(rf, v) && !isLiteralArg(v) {
+			return true
+		}
+		if depth < 2 && len(v.Pairs) > 0 && b.holdsHandler(rf, v, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasShorthandKey says an object literal has an entry written as a bare name (`{ url: '/z', handler }`): a reference.
+func hasShorthandKey(obj string) bool {
+	t := strings.TrimSpace(obj)
+	if !strings.HasPrefix(t, "{") || !strings.HasSuffix(t, "}") {
+		return false
+	}
+	t = t[1 : len(t)-1]
+	for t != "" {
+		i := topComma(t)
+		piece := t
+		if i >= 0 {
+			piece, t = t[:i], t[i+1:]
+		} else {
+			t = ""
+		}
+		if p := strings.TrimSpace(piece); p != "" && identRe.MatchString(p) {
+			return true
+		}
+	}
+	return false
 }

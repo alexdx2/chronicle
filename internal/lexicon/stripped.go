@@ -23,6 +23,31 @@ func Stripped() *Lexicon {
 	return lx
 }
 
+// Poisoned is the shipped lexicon with each given word appended to every callee-name list of
+// the routes section that Stripped empties, and to calls.request_sinks (spec W9 F0). A route or
+// call test that gives the same answer under Default, Stripped and Poisoned(<its invented callee
+// names>) lets the structure of the code decide before the vocabulary does: a word that is
+// present but means something else must not change what the data-flow mechanisms read.
+func Poisoned(words ...string) *Lexicon {
+	lx, err := Parse(builtin.LexiconYAML)
+	if err != nil {
+		panic(err)
+	}
+	r := &lx.Routes
+	for _, l := range []*[]string{&r.MountCallers, &r.ScopePrefixArgs, &r.RouterCtors, &r.SubRouterCtors,
+		&r.PrefixHeadCalls, &r.RouteHeadCalls, &r.DeriveCalls, &r.OwnPrefixCalls,
+		&r.MountWrappers, &r.PathWrappers, &r.IncludeCalls, &r.ReplaceMounts,
+		&r.RouteReceivers, &r.VerblessCalls, &r.VerbArgCalls, &r.VerbPathCalls} {
+		*l = append(append([]string{}, *l...), words...)
+	}
+	for _, w := range words {
+		r.UnitPrefix.Calls = append(r.UnitPrefix.Calls, UnitCall{Name: w})
+	}
+	lx.Calls.RequestSinks = append(lx.Calls.RequestSinks, SinkRow{Names: append([]string{}, words...), Default: "GET"})
+	lx.buildSets()
+	return lx
+}
+
 // UseForTest makes Default return lx until the returned function runs. Tests only: it is
 // process-wide state, so a test that uses it must not run in parallel.
 func UseForTest(lx *Lexicon) (restore func()) {

@@ -51,8 +51,11 @@ type RouteNode struct {
 	// the repository shows to be a part (its constructor also makes values that are mounted) or a function
 	// that registers on its parameter and nothing calls. It serves nothing until something mounts it.
 	Unreached bool
-	// ParamFn: a function whose routes are registered on one of its parameters.
-	ParamFn bool
+	Why       string // why the scope is unreached, when the reader says
+	// ParamFn: a function whose routes are registered on one of its parameters; ParamIdx is that parameter's
+	// position + 1 (spec W9 R5: the mount follows the argument at that position).
+	ParamFn  bool
+	ParamIdx int
 }
 
 // RouteSite is a place that registers a route.
@@ -169,6 +172,9 @@ type RootChain struct {
 	Mounted bool
 	// Dead: the chain starts at an inert scope.
 	Dead bool
+	// Unserved: the chain starts at a scope nothing reaches (a sub-router nothing mounts, an imperative scope no
+	// root reaches), by node index + 1 (spec W9 R8): what hangs on it serves nothing.
+	Unserved int
 }
 
 const maxRouteDepth = 12
@@ -218,7 +224,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			}
 		}
 		for _, b := range bases {
-			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead}
+			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead, Unserved: b.Unserved}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
 			if !mt.Replace && ownOK {
 				ch.Own = ownSegs
@@ -229,6 +235,9 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 	}
 	if len(out) == 0 {
 		ch := RootChain{Dead: n.Inert}
+		if n.Sub || n.Unreached {
+			ch.Unserved = node + 1
+		}
 		if ownOK {
 			ch.Own, ch.Sites, ch.Reached = ownSegs, ownSites, len(ownSegs) > 0
 		} else if n.Own != nil {

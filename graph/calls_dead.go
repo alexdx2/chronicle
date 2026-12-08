@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -19,7 +20,6 @@ type DeadRange struct {
 }
 
 var (
-	boolLitRe = regexp.MustCompile(`^(?i:true|false)$`)
 	// `if (!C) return`, `if C == false {`, `if not C:`, `unless C`, with an optional exit statement on the line
 	guardRe = regexp.MustCompile(`^\s*(?:\}\s*)?(?:else\s+)?(if|unless|elif|elsif)\s*\(?\s*(!|not\s+)?\s*([A-Za-z_]\w*)\s*(?:(==|===|!=|!==|is)\s*(true|false|True|False))?\s*\)?\s*(.*)$`)
 	// `return unless C`, `return if !C`, `raise X if not C`
@@ -42,8 +42,8 @@ func DeadRanges(f *lexis.File) []DeadRange {
 		bound[a.Name]++ // an assignment in any scope counts: a flag some function sets is not a constant
 		if a.Scope >= 0 && a.Scope < len(f.Scopes) && f.Scopes[a.Scope].Kind == lexis.ScopeFile {
 			e := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(a.Expr), ";"))
-			if boolLitRe.MatchString(e) {
-				consts[a.Name] = strings.EqualFold(e, "true")
+			if lx := lexicon.Default(); lx.TrueWord(e) || lx.FalseWord(e) {
+				consts[a.Name] = lx.TrueWord(e)
 			}
 		}
 	}
@@ -127,7 +127,7 @@ func DeadRanges(f *lexis.File) []DeadRange {
 func evalCond(c, neg bool, op, lit string, unless bool) bool {
 	v := c
 	if op != "" {
-		eq := strings.EqualFold(lit, "true") == v
+		eq := lexicon.Default().TrueWord(lit) == v
 		if op == "!=" || op == "!==" {
 			eq = !eq
 		}
@@ -158,6 +158,19 @@ func deadAfter(f *lexis.File, guardLine, afterLine, guard int, name string) Dead
 // line more indented than the opener (an indentation language).
 func blockEnd(lines []string, i int) int {
 	line := lines[i]
+	// the brace on a line of its own: `if (!ON)` newline `{` (spec W9 K9)
+	if !strings.Contains(line, "{") && !strings.HasSuffix(strings.TrimSpace(line), ":") {
+		for j := i + 1; j < len(lines) && j <= i+2; j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" {
+				continue
+			}
+			if strings.HasPrefix(t, "{") {
+				return blockEnd(lines, j)
+			}
+			break
+		}
+	}
 	if strings.Contains(line, "{") {
 		depth := 0
 		for j := i; j < len(lines); j++ {

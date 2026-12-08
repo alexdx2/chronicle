@@ -225,7 +225,7 @@ func (s *structure) topPunct(a, b int, p string) int {
 func (s *structure) lambda(arg *Arg, a, b int, pairArrow bool, words []string) bool {
 	t0 := s.t[a]
 	k := a
-	for k < b-1 && s.t[k].Kind == Ident && (s.t[k].Text == "async" || s.t[k].Text == "move" || s.t[k].Text == "static") {
+	for k < b-1 && s.t[k].Kind == Ident && containsStr(s.lx.LambdaModifiers, s.t[k].Text) {
 		k++
 	}
 	t0 = s.t[k]

@@ -377,6 +377,18 @@ func (g *Graph) matchClaims(file string, fs *fileSites, sites []*CallSite, facts
 			out = append(out, fact)
 			continue
 		}
+		// a claim anchored inside a dead range is dropped, whether or not it matches a site (spec W9 K9)
+		if r := fs.dead[fact.Line]; r != nil {
+			g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeDeadBranch, r.Why+" (lines "+itoa(r.From)+"-"+itoa(r.To)+")")
+			continue
+		}
+		// a claim at a wrapper's own sink line, naming a parameter, a table or an environment name, when the wrapper has
+		// callers that carry the facts: dropped (spec W9 K11)
+		if g.wrapperLineClaim(fs, fact) {
+			g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeCallWrapperLine,
+				"the line is a pass-through wrapper's own sink; its callers carry the calls")
+			continue
+		}
 		s, _ := bestSite(sites, fact)
 		if s != nil {
 			s.claimed = true
@@ -429,6 +441,22 @@ func (g *Graph) unmatchedClaim(file string, fs *fileSites, fact Fact, out []Fact
 		}
 	}
 	lits := g.literalStrings(fs, fact, pathLit)
+	if len(lits) > 0 && len(fs.deadUse) > 0 {
+		// the address is built here and held by a name; every use of that name sits in a dead range (spec W9 K9)
+		// the name the address is assigned to; an address held by no name is judged by the names of its line
+		line := lineText(fs.f, lits[0].Line)
+		names := []string{g.heldName(fs, lits[0].Line)}
+		if names[0] == "" {
+			names = identTokens(line)
+		}
+		for _, id := range names {
+			if id != "" && fs.deadUse[id] && !g.liveName(file, fs, id) && !g.isLiteralWordOf(line, id) {
+				g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeCallDeadUse,
+					fmt.Sprintf("the address is held by %s, which only code that never runs sends (line %d)", id, lits[0].Line))
+				return out
+			}
+		}
+	}
 	for _, lit := range lits {
 		if sink := g.consumer(fs, lit); sink != nil {
 			sink.claimed = true
@@ -810,4 +838,97 @@ func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx
 			fmt.Sprintf("the cited line %d is a comment; the anchor moved to line %d", fact.Line, line))
 	}
 	return text, c, line
+}
+
+// isLiteralWordOf says the identifier only occurs inside a string literal of the line.
+func (g *Graph) isLiteralWordOf(line, id string) bool {
+	masked := lineStringLitRe.ReplaceAllString(line, `""`)
+	return !strings.Contains(masked, id)
+}
+
+var lineStringLitRe = regexp.MustCompile("\"[^\"]*\"|'[^']*'|`[^`]*`")
+
+var nameOnlyTargetRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*(?:\[[^\]]*\])?$`)
+
+// wrapperLineClaim: the claim stands at the line of a pass-through wrapper's sink whose callers are code outside its
+// file, and its target is a bare name (a parameter, a table, an environment variable), not an address.
+func (g *Graph) wrapperLineClaim(fs *fileSites, fact Fact) bool {
+	t := strings.TrimSpace(fact.Target)
+	if t == "" || !nameOnlyTargetRe.MatchString(t) || strings.Contains(t, "://") {
+		return false
+	}
+	for _, sm := range fs.summaries {
+		if sm.site.Line == fact.Line && sm.site.callers && !sm.site.collapsed {
+			return true
+		}
+	}
+	return false
+}
+
+// heldName is the name the assignment that builds the address at a line binds (`self.base_url = "https://.."`:
+// base_url), "" when the literal is bound to no name.
+func (g *Graph) heldName(fs *fileSites, line int) string {
+	for _, a := range fs.f.Assigns {
+		if a.Line <= line && line <= a.EndLine && a.Name != "" {
+			return a.Name
+		}
+	}
+	return ""
+}
+
+// liveName says the name is used where code runs: a live sink takes it, or something derived from it (a local
+// whose initializer reads it, followed to a fixpoint), or a file that imports this one spells it. An address
+// whose every use is dead is dead; one that anything live may read is not.
+func (g *Graph) liveName(file string, fs *fileSites, name string) bool {
+	live := map[string]bool{}
+	for id := range fs.liveUse {
+		live[id] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, a := range fs.f.Assigns {
+			if !live[a.Name] {
+				continue
+			}
+			for _, id := range identTokens(a.Expr) {
+				if !live[id] {
+					live[id] = true
+					changed = true
+				}
+			}
+		}
+	}
+	if live[name] {
+		return true
+	}
+	idx := g.resolver().Index
+	if idx == nil {
+		return false
+	}
+	for _, other := range idx.Files {
+		if other == file || !g.importsFile(other, file) {
+			continue
+		}
+		if src, ok := g.readSourceForConfig(other); ok && strings.Contains(src, name) {
+			for _, id := range identTokens(src) {
+				if id == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// importsFile says a file of the repository imports another one.
+func (g *Graph) importsFile(from, to string) bool {
+	idx := g.resolver().Index
+	for _, im := range idx.ImportsOf(from) {
+		for _, f := range idx.ResolveImport(from, im.Path) {
+			if f == to {
+				return true
+			}
+		}
+	}
+	return false
 }

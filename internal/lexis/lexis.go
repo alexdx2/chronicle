@@ -181,6 +181,11 @@ type Import struct {
 	As   map[string]string
 	Line int
 	Off  int
+	// Bound lists every local name the import binds (`import * as k from 'x'`: k; `import a.b.C`: C; Go `"a/b/nats.go"`:
+	// nats; `from a import b as c`: c). Ambient says the import binds no name but makes the names of its module
+	// available (a wildcard, or the family's `ambient_imports`: `using A.B;`, `require "x"`).
+	Bound   []string
+	Ambient bool
 }
 
 // File is the lexical model of one source file.

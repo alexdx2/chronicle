@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -19,7 +20,7 @@ func wholeIdents(c lexis.Call) []string {
 	var out []string
 	for _, a := range c.Args {
 		t := strings.TrimSpace(a.Text)
-		if a.Name == "" && a.Str < 0 && plainNameRe.MatchString(t) {
+		if a.Name == "" && a.Str < 0 && plainName(lexicon.Default(), t) {
 			out = append(out, strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(t, "this."), "self."), "@"))
 		}
 	}
@@ -166,7 +167,7 @@ func readKeyOf(f *lexis.File, c lexis.Call) string {
 		if a.Name != "" || a.Str >= 0 && len(a.Text) < 2 {
 			continue
 		}
-		if plainNameRe.MatchString(t) {
+		if plainName(lexicon.Default(), t) {
 			name := strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(t, "this."), "self."), "@")
 			var def *lexis.Assign
 			for i := range f.Assigns {

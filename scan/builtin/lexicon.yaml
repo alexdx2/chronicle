@@ -8,6 +8,9 @@
 # File extension (lower case, with dot) -> comment/string family. Base names
 # (dockerfile, .env) are matched by `names`.
 families:
+  # A file no extension lists, with a shebang that names one of these interpreters, is read as the family of the extension.
+  interpreters: {ruby: .rb, python: .py, python3: .py, node: .js, php: .php}
+  non_code_exts: [.md, .txt, .rst, .adoc, .json, .lock, .csv, .html, .htm, .svg, .xml, .yaml, .yml, .toml, .png, .jpg, .gif, .pdf, .ini, .cfg, .conf, .env]
   ext:
     .ts: clike
     .tsx: clike
@@ -80,6 +83,8 @@ families_syntax:
     ref_leaders: ["&", "::"]
     new_prefix: [new]
     self_words: [this]
+    supertype_words: [extends, implements, where]
+    default_export: ['export\s+default', 'module\.exports\s*=']
   dollar:
     block_calls: true
     line: ["//"]
@@ -90,6 +95,7 @@ families_syntax:
     new_prefix: [new]
     new_member: [new]
     self_words: [this]
+    supertype_words: [extends, implements, where]
   csharp:
     line: ["//"]
     block: [["/*", "*/"]]
@@ -97,6 +103,8 @@ families_syntax:
     ref_leaders: ["&"]
     new_prefix: [new]
     self_words: [this]
+    ambient_imports: true
+    supertype_words: [where]
   rust:
     line: ["//"]
     block: [["/*", "*/"]]
@@ -121,6 +129,7 @@ families_syntax:
     line: ["#"]
     ref_separators: ["."]
     self_words: [self, cls]
+    bases_in_parens: true
   ruby:
     pair_arrow: true
     command_calls: true
@@ -132,6 +141,7 @@ families_syntax:
     new_member: [new]
     block_words: [do]
     self_words: [self]
+    ambient_imports: true
   elixir:
     pair_arrow: true
     command_calls: true
@@ -198,7 +208,9 @@ block_non_calls: [else, try, finally, do, init, catch, constructor, companion, s
 control_keywords: [if, for, foreach, while, switch, catch, return, when, match, elif, unless, until, with, using, lock, fixed, sizeof, typeof, in, not, and, or, await, yield, throw, case, assert, synchronized, defer, go, select]
 
 # Words that may precede the name in `X = expr` and make it a declaration.
-assign_modifiers: [const, let, var, val, final, static, public, private, protected, readonly, export, internal, lateinit, override, abstract, open, async, pub, mut, default, declare, volatile, transient, companion, data]
+assign_modifiers: [synchronized, suspend, const, let, var, val, final, static, public, private, protected, readonly, export, internal, lateinit, override, abstract, open, async, pub, mut, default, declare, volatile, transient, companion, data]
+# the words that may stand before a function literal
+lambda_modifiers: [async, static, move]
 
 # Names whose statement form `NAME "path"` or call form `NAME("path")` imports a module.
 import_calls: [require, require_relative, load, import]
@@ -243,6 +255,10 @@ values:
   # callee suffixes that read the environment: key is the first argument, default the second.
   # the names a constructor is declared under (a call of it names the class).
   constructor_names: [constructor, __init__, initialize, init, __construct, new]
+  # the words that are values, not names
+  true_words: [true, True, TRUE]
+  false_words: [false, False, FALSE]
+  null_words: [null, nil, None, undefined]
   env_calls: [os.environ.get, os.getenv, os.Getenv, System.getenv, Environment.GetEnvironmentVariable, ENV.fetch, getenv, env, Deno.env.get, env::var, std::env::var, LookupEnv, os.LookupEnv, env_var, environ.get]
 
 # Calls (graph/calls.go, graph/calls_summary.go, scan/codeindex_calls.go): what sends a
@@ -327,6 +343,8 @@ concepts:
 routes:
   # File extensions the route engine reads. A family migrates by joining this list; the
   # per-framework collectors of the others keep their own files until their deletion.
+  # Functions a program starts at: nothing calls them, the runtime does (spec W9 R8).
+  entry_funcs: [main, Main, init, __main__]
   engine_exts: [.java, .kt, .kts, .scala, .groovy, .ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts, .go, .rs, .py, .rb, .ex, .exs, .php, .cs]
   # A word that is an HTTP verb, by verb. `ANY` words register every verb.
   verb_words:

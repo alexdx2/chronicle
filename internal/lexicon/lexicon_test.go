@@ -2,6 +2,7 @@ package lexicon
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -298,3 +299,39 @@ func TestPrefixNames(t *testing.T) {
 		}
 	}
 }
+
+// The language rows the readers build their patterns from are present and usable.
+func TestLanguageWordRows(t *testing.T) {
+	lx := Default()
+	if !HasWord(lx.NewPrefixWords(), "new") || !HasWord(lx.SelfWordsAll(), "self") || !HasWord(lx.SelfWordsAll(), "this") {
+		t.Errorf("construction or receiver words missing: %v %v", lx.NewPrefixWords(), lx.SelfWordsAll())
+	}
+	if !HasWord(lx.FuncLiteralWords(), "function") || !HasWord(lx.FuncLiteralWords(), "lambda") {
+		t.Errorf("function literal words: %v", lx.FuncLiteralWords())
+	}
+	if !lx.TrueWord("True") || !lx.FalseWord("false") || !lx.LiteralWord("None") || lx.LiteralWord("maybe") {
+		t.Error("literal words")
+	}
+	if !HasWord(lx.LambdaModifiers, "async") || !lx.NonCodeExt("README.md") || lx.NonCodeExt("config.ru") {
+		t.Error("lambda modifiers or non-code extensions")
+	}
+	re := lx.Pattern("t", func() string { return `^` + Alt([]string{"a.b", "ab"}) + `$` })
+	if !re.MatchString("a.b") || re.MatchString("axb") {
+		t.Error("Alt quotes its words")
+	}
+	if Alt(nil) == "" || regexpMatches(Alt(nil), "x") {
+		t.Error("an empty alternation matches nothing")
+	}
+	if len(lx.DefaultExportPatterns()) < 2 {
+		t.Errorf("default export patterns: %v", lx.DefaultExportPatterns())
+	}
+	syn, _ := lx.Syntax("python")
+	if !syn.BasesInParens {
+		t.Error("python lists its bases in parentheses")
+	}
+	if cs, _ := lx.Syntax("csharp"); !cs.AmbientImports {
+		t.Error("c# imports are ambient")
+	}
+}
+
+func regexpMatches(p, s string) bool { return regexp.MustCompile(p).MatchString(s) }

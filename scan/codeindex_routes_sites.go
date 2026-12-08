@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"path"
 	"regexp"
 	"strings"
@@ -115,6 +116,17 @@ func (b *routeBuilder) registrarSite(rf *routeFile, c lexis.Call) (verbs []strin
 	if len(verbs) == 0 && !verbless {
 		return nil, nil, false
 	}
+	// a registrar with no verb takes a path AND something that handles it: a call with a path alone, or with
+	// literals after it (`Client(path="/x", timeout=3)`), registers nothing
+	if len(verbs) == 0 {
+		handled := false
+		for _, a := range c.Args[1:] {
+			handled = handled || !isLiteralArg(a)
+		}
+		if !handled {
+			return nil, nil, false
+		}
+	}
 	if q.Text == "" && !verbless && len(verbs) == 0 {
 		return nil, nil, false
 	}
@@ -190,4 +202,110 @@ func (b *routeBuilder) isCallablePair(rf *routeFile, a lexis.Arg) bool {
 	}
 	_, ok := lexis.ParseRef(a.Items[0].Text, rf.f.Family)
 	return ok
+}
+
+// isLiteralArg says an argument is only a literal: a string, a number, a boolean or a null, named or not.
+func isLiteralArg(a lexis.Arg) bool {
+	if a.Fn || len(a.Items) > 0 || len(a.Pairs) > 0 {
+		return false
+	}
+	if a.Str >= 0 {
+		return true
+	}
+	t := strings.TrimSpace(a.Text)
+	if a.Name != "" {
+		t = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(t, a.Name)), "=:"))
+	}
+	if lexicon.Default().LiteralWord(t) {
+		return true
+	}
+	return t != "" && (isNumberText(t) || t[0] == '"' || t[0] == '\'' || t[0] == '`')
+}
+
+// structuralSite reads a registration from the shape of its arguments, whatever the callee and the keys are named
+// (spec W9 R9):
+//  1. one object argument that has a key whose value is a verb word (or a list of them), a key whose value is
+//     path-shaped and a key whose value is a function or a reference;
+//  2. a path literal and another argument that is a call chain with a verb word link, one of whose links takes a
+//     function or a reference.
+func (b *routeBuilder) structuralSite(rf *routeFile, c lexis.Call) bool {
+	if len(c.Callee) >= 2 && b.lx.CallWord("non_client", c.Callee[0]) {
+		return false
+	}
+	// 1. options object
+	if len(c.Args) == 1 && len(c.Args[0].Pairs) >= 3 {
+		var verbs []string
+		var p *graph.RoutePath
+		handler := false
+		for _, pr := range c.Args[0].Pairs {
+			if v, interp, ok := rf.strOf(pr.Val); ok && !interp {
+				if w := b.lx.RouteVerb(v); w != "" && w != "ANY" && len(verbs) == 0 {
+					verbs = []string{w}
+					continue
+				}
+				if p == nil && strings.HasPrefix(v, "/") && !strings.ContainsAny(v, " \t") && !strings.Contains(v, "://") {
+					p = &graph.RoutePath{Text: v, File: rf.path, Line: pr.Val.Line}
+					continue
+				}
+			}
+			if len(pr.Val.Items) > 0 && len(verbs) == 0 {
+				var vs []string
+				for _, it := range pr.Val.Items {
+					if v, interp, ok := rf.strOf(it); ok && !interp {
+						if w := b.lx.RouteVerb(v); w != "" && w != "ANY" {
+							vs = append(vs, w)
+						}
+					}
+				}
+				if len(vs) == len(pr.Val.Items) {
+					verbs = vs
+					continue
+				}
+			}
+			if pr.Val.Fn || pr.Val.Str < 0 && len(pr.Val.Pairs) == 0 && len(pr.Val.Items) == 0 && b.isHandlerArg(rf, pr.Val) || len(pr.Val.Pairs) > 0 && b.holdsHandler(rf, pr.Val, 1) {
+				handler = true
+			}
+		}
+		if len(verbs) > 0 && p != nil && handler {
+			b.addSite(rf, c, verbs, p, c.Line)
+			return true
+		}
+	}
+	// 2. a verb in a nested argument
+	if len(c.Args) >= 2 {
+		var p *graph.RoutePath
+		for _, a := range c.Args {
+			if a.Name == "" {
+				if v, interp, ok := rf.strOf(a); ok && !interp && (strings.HasPrefix(v, "/") || v == "") {
+					p = &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
+					break
+				}
+			}
+		}
+		if p != nil {
+			for _, a := range c.Args {
+				if a.Str >= 0 || a.Fn {
+					continue
+				}
+				verb, takes := "", false
+				for _, ci := range rf.callsIn(a.Off, a.End) {
+					x := rf.f.Calls[ci]
+					if x.Decl || x.End > a.End {
+						continue
+					}
+					if w := b.lx.RouteVerb(x.Name()); w != "" && w != "ANY" && verb == "" {
+						verb = w
+					}
+					for _, xa := range x.Args {
+						takes = takes || xa.Fn || b.isHandlerArg(rf, xa)
+					}
+				}
+				if verb != "" && takes {
+					b.addSite(rf, c, []string{verb}, p, c.Line)
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

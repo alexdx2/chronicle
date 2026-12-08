@@ -12,12 +12,37 @@ import (
 // lexicon and under lexicon.Stripped (every callee-name list of the routes section emptied); both
 // must give the same routes. The callee names below are invented: none is a word of the lexicon.
 
+// w8Words are the invented callee names of the W8 fixtures: the Poisoned mode (spec W9 F0) makes each
+// of them a word of every route list, and the routes must not change.
+var w8Words = []string{"bundle", "adopt", "boot", "zone", "attach", "lane", "bay", "hook", "wire", "enlist", "setup", "setMountPoint", "withBasePath", "make", "Crate", "Board", "Switch", "Frame", "Items", "Zone", "weave", "Dock", "hold"}
+
 func bothLexicons(t *testing.T, run func(t *testing.T)) {
+	t.Helper()
+	threeLexicons(t, nil, run)
+}
+
+// poisonOf lists the invented words that stand in the fixture.
+func poisonOf(files map[string]string) []string {
+	var all strings.Builder
+	for _, v := range files {
+		all.WriteString(v)
+	}
+	var out []string
+	for _, w := range w8Words {
+		if strings.Contains(all.String(), w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// threeLexicons runs a case under Default, Stripped and Poisoned(words).
+func threeLexicons(t *testing.T, words []string, run func(t *testing.T)) {
 	t.Helper()
 	for _, mode := range []struct {
 		name string
 		lx   func() *lexicon.Lexicon
-	}{{"default", lexicon.Default}, {"stripped", lexicon.Stripped}} {
+	}{{"default", lexicon.Default}, {"stripped", lexicon.Stripped}, {"poisoned", func() *lexicon.Lexicon { return lexicon.Poisoned(words...) }}} {
 		t.Run(mode.name, func(t *testing.T) {
 			lx := mode.lx()
 			restore := lexicon.UseForTest(lx)
@@ -41,7 +66,7 @@ func routesOnly(t *testing.T, files map[string]string) []string {
 
 func wantW8(t *testing.T, files map[string]string, want ...string) {
 	t.Helper()
-	bothLexicons(t, func(t *testing.T) {
+	threeLexicons(t, poisonOf(files), func(t *testing.T) {
 		got := routesOnly(t, files)
 		w := append([]string{}, want...)
 		sort.Strings(w)

@@ -161,12 +161,63 @@ func excludesOf(opts string) []string {
 // unitCalls reads the calls and keys of one source file that prefix its unit.
 func (b *routeBuilder) unitCalls(rf *routeFile) {
 	up := b.lx.Routes.UnitPrefix
-	for _, c := range rf.f.Calls {
+	chained := map[int]bool{}
+	for _, d := range rf.f.Calls {
+		if d.Recv >= 0 {
+			chained[d.Recv] = true
+		}
+	}
+	// the argument spans of the file, to tell a call that is itself an argument of another call (built once)
+	var argSpans [][3]int
+	spansDone := false
+	isArg := func(c lexis.Call) bool {
+		if !spansDone {
+			spansDone = true
+			for _, d := range rf.f.Calls {
+				for _, a := range d.Args {
+					if !a.Fn && a.Off < a.End {
+						argSpans = append(argSpans, [3]int{a.Off, a.End, d.Off})
+					}
+				}
+			}
+		}
+		for _, sp := range argSpans {
+			if sp[0] <= c.Off && c.End <= sp[1] && sp[2] != c.Off {
+				return true
+			}
+		}
+		return false
+	}
+	skip := func(c lexis.Call, row string, why string) {
+		b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Code: graph.CodeUnitCallSkip, Detail: row + " is no application-wide prefix here: " + why})
+	}
+	for ci, c := range rf.f.Calls {
 		if c.Decl {
 			continue
 		}
 		for _, row := range up.Calls {
 			if row.Name != c.Name() || len(c.Args) == 0 || !hasExtIn(rf.path, row.Exts) {
+				continue
+			}
+			// a call a chain goes on from, or one that is itself an argument of another call, builds a value: it is no
+			// application-wide setting (spec W9 R1)
+			if chained[ci] || isArg(c) {
+				skip(c, row.Name, "the call builds a value another call goes on from or takes")
+				break
+			}
+			// a call that takes a function or a block is a scope (spec W9 R1.5), never the prefix of the whole application
+			takesFn := c.Block >= 0
+			for ai, a := range c.Args {
+				takesFn = takesFn || a.Fn || len(a.Items) > 0
+				// a name handed over after the prefix is a declaration the call mounts
+				if ai > 0 && a.Name == "" && a.Str < 0 && len(a.Pairs) == 0 && !isNumberText(a.Text) {
+					if r, ok := lexis.ParseRef(a.Text, rf.f.Family); ok && len(r.Parts) > 0 {
+						takesFn = true
+					}
+				}
+			}
+			if takesFn {
+				skip(c, row.Name, "the call takes a function, a block or a declaration to mount")
 				continue
 			}
 			g := unitGlobal{dir: appRootDir(rf.path), file: rf.path, site: rf.site(c.Line), row: row}
@@ -193,8 +244,8 @@ func (b *routeBuilder) unitCalls(rf *routeFile) {
 				continue
 			}
 			uv := unitVersion{dir: appRootDir(rf.path), prefix: "v", site: rf.site(c.Line), enabled: true}
-			if pm := regexp.MustCompile(v.PrefixKey + `\s*:\s*(false|['"]([^'"]*)['"])`).FindStringSubmatch(opts); pm != nil {
-				if pm[1] == "false" {
+			if pm := regexp.MustCompile(v.PrefixKey + `\s*:\s*(` + lexicon.Alt(b.lx.Values.FalseWords) + `|['"]([^'"]*)['"])`).FindStringSubmatch(opts); pm != nil {
+				if b.lx.FalseWord(pm[1]) {
 					uv.prefix = ""
 				} else {
 					uv.prefix = pm[2]

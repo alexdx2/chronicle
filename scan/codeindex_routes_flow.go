@@ -53,6 +53,7 @@ func (b *routeBuilder) carriedPath(rf *routeFile, c lexis.Call) carried {
 
 func (b *routeBuilder) carriedPathOf(rf *routeFile, c lexis.Call) carried {
 	var cands []carried
+	lift := b.carriesDeclaration(rf, c)
 	for ai, a := range c.Args {
 		if a.Fn {
 			continue
@@ -77,7 +78,7 @@ func (b *routeBuilder) carriedPathOf(rf *routeFile, c lexis.Call) carried {
 				continue
 			}
 		}
-		b.optionPaths(rf, a, 0, ai, &cands)
+		b.optionPaths(rf, a, 0, ai, &cands, lift)
 	}
 	if len(cands) == 0 {
 		// a name in the prefix position of a call that goes on to hand over a function or a name
@@ -104,6 +105,40 @@ func (b *routeBuilder) carriedPathOf(rf *routeFile, c lexis.Call) carried {
 	return first
 }
 
+// looseOptionPath reads the one path an options object states (depth <= 2) of a call whose chain or arguments go
+// on to register sites (spec W9 R1/R3). When the call BUILDS the value the sites register on (a constructor or a
+// head the chain goes on from), the path is the value's own prefix under whatever key the options name it: the
+// structure decides, not the key. When the call only HANDS a declaration over (`register(users, { .. })`), the
+// options are the callee's own settings and a path counts only under a key that names a path or a prefix; a path
+// under any other key (`{ redirectTo: '/login' }`) is an option of something else and never a scope path.
+func (b *routeBuilder) looseOptionPath(rf *routeFile, c lexis.Call, anyKey bool) (carried, bool) {
+	var found []carried
+	var walk func(a lexis.Arg, depth, ai int)
+	walk = func(a lexis.Arg, depth, ai int) {
+		for _, pr := range a.Pairs {
+			if v, interp, ok := rf.strOf(pr.Val); ok && !interp && strings.HasPrefix(v, "/") {
+				if !anyKey && !b.lx.PrefixName(unquoteKey(pr.Key.Text)) {
+					continue
+				}
+				found = append(found, carried{p: &graph.RoutePath{Text: v, File: rf.path, Line: pr.Val.Line}, arg: ai, opt: true})
+				continue
+			}
+			if depth < 1 {
+				walk(pr.Val, depth+1, ai)
+			}
+		}
+	}
+	for ai, a := range c.Args {
+		if !a.Fn {
+			walk(a, 0, ai)
+		}
+	}
+	if len(found) != 1 {
+		return carried{arg: -1}, false
+	}
+	return found[0], true
+}
+
 func unquoteKey(t string) string {
 	t = strings.TrimSpace(t)
 	if len(t) >= 2 && (t[0] == '"' || t[0] == '\'' || t[0] == '`') && t[len(t)-1] == t[0] {
@@ -113,22 +148,22 @@ func unquoteKey(t string) string {
 }
 
 // optionPaths reads a keyword argument or an options object (depth <= 2) for an option named like a prefix.
-func (b *routeBuilder) optionPaths(rf *routeFile, a lexis.Arg, depth, ai int, out *[]carried) {
-	if a.Name != "" && b.lx.PrefixName(a.Name) && !b.addressKey(a.Name) {
+func (b *routeBuilder) optionPaths(rf *routeFile, a lexis.Arg, depth, ai int, out *[]carried, lift bool) {
+	if a.Name != "" && b.lx.PrefixName(a.Name) && (lift || !b.addressKey(a.Name)) {
 		if v, interp, ok := rf.strOf(a); ok && !interp && strings.HasPrefix(v, "/") {
 			*out = append(*out, carried{p: &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}, arg: ai, opt: true})
 		}
 	}
 	for _, pr := range a.Pairs {
 		key := unquoteKey(pr.Key.Text)
-		if b.lx.PrefixName(key) && !b.addressKey(key) {
+		if b.lx.PrefixName(key) && (lift || !b.addressKey(key)) {
 			if v, interp, ok := rf.strOf(pr.Val); ok && !interp && strings.HasPrefix(v, "/") {
 				*out = append(*out, carried{p: &graph.RoutePath{Text: v, File: rf.path, Line: pr.Val.Line}, arg: ai, opt: true})
 				continue
 			}
 		}
 		if depth < 2 {
-			b.optionPaths(rf, pr.Val, depth+1, ai, out)
+			b.optionPaths(rf, pr.Val, depth+1, ai, out, lift)
 		}
 	}
 }
@@ -152,6 +187,11 @@ func (b *routeBuilder) lexHandled(rf *routeFile, c lexis.Call) bool {
 		}
 	}
 	return false
+}
+
+// fileOrResource says the lexicon reads the call as a route file or a resource row: those readers keep the call.
+func (b *routeBuilder) fileOrResource(rf *routeFile, c lexis.Call) bool {
+	return b.isRouteFileCall(c.Name()) || b.resourceRow(rf.path, c.Name()) != nil
 }
 
 // isHandlerArg says an argument is a handler: a function literal or a name passed as a value.
@@ -220,6 +260,7 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	}
 	b.dry = false
 	b.m.Sites, b.m.Mounts, b.pending, b.plain = b.m.Sites[:nS], b.m.Mounts[:nM], b.pending[:nP], b.plain[:nPl]
+	b.scopeCalls(rf, site, skip)
 
 	next := make([]int, n)
 	for i := range next {
@@ -294,9 +335,11 @@ func (b *routeBuilder) flow(rf *routeFile) {
 				break
 			}
 		}
+		// structure before vocabulary (spec W9 R1): a lexicon word on a link does not take the chain out of the pass;
+		// only the calls the lexicon reads as files and resources (data, not shape) stay with their readers
 		lexChain := false
 		for _, l := range links {
-			if b.lexHandled(rf, f.Calls[l]) {
+			if b.fileOrResource(rf, f.Calls[l]) {
 				lexChain = true
 			}
 		}
@@ -314,8 +357,12 @@ func (b *routeBuilder) flow(rf *routeFile) {
 		}
 		if !interesting {
 			// a bare call may still pass references
-			if !b.lexHandled(rf, hc) && !site[hi] {
-				b.flowArgs(rf, hi, b.ctx(rf, hc), carried{arg: -1}, &nested, endAt, headOf, isParamAt, false)
+			if !b.fileOrResource(rf, hc) && (!site[hi] || b.lx.RouteVerb(hc.Name()) == "") {
+				cp0 := carried{arg: -1}
+				if site[hi] {
+					cp0 = b.carriedPath(rf, hc)
+				}
+				b.flowArgs(rf, hi, b.ctx(rf, hc), cp0, &nested, endAt, headOf, isParamAt, false)
 			}
 			continue
 		}
@@ -338,6 +385,9 @@ func (b *routeBuilder) flow(rf *routeFile) {
 		node := func(l int, own *graph.RoutePath, ownSite graph.PrefixSite) int {
 			c := f.Calls[l]
 			id := b.node(rf.path+"#value#"+itoaR(c.Off), graph.RouteNode{File: rf.path, Kind: "value", Name: c.Name(), Ctor: c.Name(), Gen: true})
+			if _, ok := b.valScope[id]; !ok {
+				b.valScope[id] = c.Scope
+			}
 			if own != nil {
 				b.m.Nodes[id].Own, b.m.Nodes[id].OwnSite = own, ownSite
 			}
@@ -345,10 +395,29 @@ func (b *routeBuilder) flow(rf *routeFile) {
 		}
 		for li, l := range links {
 			c := f.Calls[l]
-			if lexChain && b.lexHandled(rf, c) {
+			cp := b.carriedPath(rf, c)
+			if cp.p == nil && !cp.ambiguous && li+1 < len(links) && b.siteAfter(links[li+1:], site) {
+				if lp, ok := b.looseOptionPath(rf, c, true); ok {
+					cp = lp
+				}
+			}
+			if b.lexHandled(rf, c) && (b.fileOrResource(rf, c) || cp.p == nil && !cp.ambiguous) {
+				if !b.fileOrResource(rf, c) && cur >= 0 && !site[l] {
+					// the lexicon reads this call; the pass still reads its structure (references), and a call
+					// read twice keeps one mount (spec W9 R1.3, dupMount)
+					b.flowArgs(rf, l, cur, cp, &nested, endAt, headOf, isParamAt, false)
+					// its lambda or block still configures the value its region stands for (`make { c -> c.web.root = p }`)
+					for _, a := range c.Args {
+						if a.Fn && a.BodyEnd > a.BodyOff {
+							rf.configured = append(rf.configured, configured{call: c.Off + 1, node: -1, params: a.FnParams, off: a.BodyOff, end: a.BodyEnd})
+						}
+					}
+					if c.Block > 0 && c.Block < len(f.Scopes) {
+						rf.configured = append(rf.configured, configured{call: c.Off + 1, node: -1, params: f.Scopes[c.Block].Params, off: c.Off, end: rf.lineEndOff(f.Scopes[c.Block].EndLine)})
+					}
+				}
 				continue
 			}
-			cp := b.carriedPath(rf, c)
 			handler, hasFn := false, c.Block >= 0
 			for ai, a := range c.Args {
 				if ai == cp.arg && !cp.opt {
@@ -358,6 +427,12 @@ func (b *routeBuilder) flow(rf *routeFile) {
 				handler = handler || b.isHandlerArg(rf, a)
 			}
 			prefixLink := !site[l] && cp.p != nil && !handler && !hasFn
+			// `head("/x").verb(h)`: the verb is a site that takes the head's path itself (headPath): the head is no prefix link
+			if prefixLink && li+1 < len(links) && site[links[li+1]] && b.carriedPath(rf, f.Calls[links[li+1]]).p == nil {
+				if _, ok := b.headPath(rf, f.Calls[links[li+1]]); ok {
+					prefixLink = false
+				}
+			}
 			if cur < 0 { // the value this chain produces starts at its first link
 				if prefixLink {
 					cur, made, prefixed = node(l, cp.p, rf.site(c.Line)), true, true
@@ -372,10 +447,26 @@ func (b *routeBuilder) flow(rf *routeFile) {
 				if made || cur != base {
 					rf.callCtx[c.Off] = cur
 				}
+				// a registrar that names no verb may be a scope that takes a declaration (`adopt("/u", kit)`): the
+				// references it names decide when they resolve to something that holds routes (spec W9 R1.5)
+				if cur >= 0 && b.lx.RouteVerb(c.Name()) == "" {
+					b.flowArgs(rf, l, cur, cp, &nested, endAt, headOf, isParamAt, false)
+					// a lambda it takes may register routes through calls (a scope), which only the finished model shows
+					before := len(b.m.Nodes)
+					b.flowRegions(rf, c, cur, cp)
+					for ni := before; ni < len(b.m.Nodes); ni++ {
+						b.scopeCands = append(b.scopeCands, scopeCand{site: rf.site(c.Line), node: ni})
+					}
+				}
 				continue
 			}
 			if prefixLink && b.lx.PrefixCall(c.Name()) && cur >= 0 && (b.m.Nodes[cur].Kind == "var" || b.m.Nodes[cur].Kind == "value") {
 				// a call that names a prefix on a value: the value's own prefix (spec W8 B5)
+				if b.lexHandled(rf, c) {
+					// the lexicon reads the same call (an own-prefix or application-prefix row): one reading stands
+					b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Code: graph.CodeMountDup, Detail: "the lexicon reads this prefix call; the data-flow reading was dropped"})
+					continue
+				}
 				if nd := &b.m.Nodes[cur]; nd.Own == nil {
 					nd.Own, nd.OwnSite = cp.p, rf.site(c.Line)
 					made = true
@@ -419,6 +510,9 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	b.memberPrefixes(rf)
 	for _, nm := range nested {
 		if to, ok := out[nm.last]; ok && to != nm.from {
+			if b.dupMount(nm.from, to, nm.prefix, nm.site) {
+				continue
+			}
 			b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: nm.from, To: to, Prefix: nm.prefix, Site: nm.site, Gen: true})
 		}
 	}
@@ -468,6 +562,13 @@ func (b *routeBuilder) flowArgs(rf *routeFile, ci int, from int, cp carried, nes
 	c := rf.f.Calls[ci]
 	if from < 0 {
 		return
+	}
+	// a call that hands over a declaration and carries one path in an options object (any key) mounts it there:
+	// the declaration decides whether the path is a scope path (spec W9 R3); a path that is no scope is never used
+	if cp.p == nil && !cp.ambiguous {
+		if lp, ok := b.looseOptionPath(rf, c, false); ok {
+			cp = lp
+		}
 	}
 	var walk func(a lexis.Arg, prefix *graph.RoutePath, depth int)
 	walk = func(a lexis.Arg, prefix *graph.RoutePath, depth int) {
@@ -614,6 +715,10 @@ func (b *routeBuilder) genRefs() {
 				}
 			}
 			done[i], progress = true, true
+			b.scopeNotSite(r)
+			if b.dupMount(r.from, to, r.prefix, r.site) {
+				continue
+			}
 			b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: r.from, To: to, Prefix: r.prefix, Site: r.site, Gen: true})
 			has = b.bearing()
 			reach = b.reachability()
@@ -688,6 +793,10 @@ func (b *routeBuilder) memberPrefixes(rf *routeFile) {
 		for _, cf := range rf.configured {
 			if a.ExprOff >= cf.off && a.ExprOff < cf.end && hasWord(cf.params, a.Root) && (node < 0 || cf.off > 0) {
 				node = cf.node
+				if node < 0 && cf.call > 0 {
+					// the region the lexicon reader makes for the call (same key as mountCall's)
+					node = b.node(rf.path+"#region#"+itoaR(cf.call-1), graph.RouteNode{File: rf.path, Kind: "region", Name: "call"})
+				}
 			}
 		}
 		if node < 0 {
@@ -737,6 +846,16 @@ func (b *routeBuilder) envOfExpr(rf *routeFile, a lexis.Assign) (vals []string, 
 			}
 		}
 	}
+	if src == expr {
+		// a member of a configuration object: the field's default expression in the repository type (spec W9 R6.2)
+		if root, member, dotted := strings.Cut(expr, "."); dotted && !strings.ContainsAny(member, ".( ") {
+			if t := ctorTypeOf(rf, root); t != "" {
+				if d, ok := b.fieldDefault(t, member); ok {
+					src = d
+				}
+			}
+		}
+	}
 	m := envReadRe2.FindStringSubmatch(src)
 	if m == nil {
 		return nil, "", false
@@ -745,7 +864,179 @@ func (b *routeBuilder) envOfExpr(rf *routeFile, a lexis.Assign) (vals []string, 
 	if name == "getenv" || name == "env" || name == "environ" {
 		return nil, "", false
 	}
-	return b.envValues(name), name, true
+	vals = b.envValues(name)
+	// a literal fallback written beside the read (`?: "/r"`, `?? "/r"`, `|| "/r"`, `get("K", "/r")`) is one more value
+	if fb := fallbackLiteral(src, name); fb != "" {
+		vals = append(append([]string{}, vals...), fb)
+		sort.Strings(vals)
+		vals = uniqSorted(vals)
+	}
+	return vals, name, true
+}
+
+var fallbackQuotedRe = regexp.MustCompile(`"([^"]*)"|'([^']*)'`)
+
+// fallbackLiteral is the string literal of an expression that is not the environment variable's name.
+func fallbackLiteral(src, name string) string {
+	out := ""
+	for _, m := range fallbackQuotedRe.FindAllStringSubmatch(src, -1) {
+		v := m[1] + m[2]
+		if v != name && strings.HasPrefix(v, "/") {
+			out = v
+		}
+	}
+	return out
+}
+
+func uniqSorted(in []string) []string {
+	var out []string
+	for i, v := range in {
+		if i == 0 || v != in[i-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// ctorTypeOf is the type name a variable of the file is assigned a construction of: `val cfg = Cfg()`, `cfg = new Cfg(..)`.
+func ctorTypeOf(rf *routeFile, name string) string {
+	for _, a := range rf.f.Assigns {
+		if a.Name != name || a.Recv != "" || a.Expr == "" {
+			continue
+		}
+		e := strings.TrimSpace(a.Expr)
+		if sx, ok := lexicon.Default().Syntax(rf.f.Family); ok {
+			for _, w := range sx.NewPrefix {
+				e = strings.TrimSpace(strings.TrimPrefix(e, w+" "))
+			}
+		}
+		if i := strings.IndexAny(e, "({"); i > 0 {
+			if id := strings.TrimSpace(e[:i]); identRe.MatchString(id) {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// fieldDefault finds the default expression of field f of the repository type t: a field initializer in the
+// type's body, or a parameter default of its primary constructor.
+func (b *routeBuilder) fieldDefault(t, f string) (string, bool) {
+	// a type with no body (`data class Cfg(val root: String = ..)`) has no scope: its declaration is found by text
+	declRe := regexp.MustCompile(`(\w+)\s+` + regexp.QuoteMeta(t) + `\s*\(`)
+	for _, path := range sortedMapKeys(b.files) {
+		rf := b.files[path]
+		for _, m := range declRe.FindAllSubmatchIndex(rf.raw, -1) {
+			if !b.lx.IsTypeKeyword(string(rf.raw[m[2]:m[3]])) {
+				continue
+			}
+			if d, ok := paramDefaultAt(rf.raw, m[1]-1, f); ok {
+				return d, true
+			}
+		}
+	}
+	for _, tn := range b.typeNodes[t] {
+		rf := b.files[b.m.Nodes[tn].File]
+		if rf == nil {
+			continue
+		}
+		for _, sc := range rf.f.Scopes {
+			if sc.Kind != lexis.ScopeType || sc.Name != t {
+				continue
+			}
+			for _, a := range rf.f.Assigns {
+				if a.Scope == sc.ID && a.Name == f && a.Recv == "" && a.Expr != "" {
+					return a.Expr, true
+				}
+			}
+			if d, ok := ctorParamDefault(rf, sc, t, f); ok {
+				return d, true
+			}
+		}
+	}
+	return "", false
+}
+
+// ctorParamDefault reads `T(val f: X = default, ..)` on the declaration line of the type.
+func ctorParamDefault(rf *routeFile, sc lexis.Scope, t, f string) (string, bool) {
+	line := rf.lineText(sc.Line)
+	off := rf.f.LineStartOffset(sc.Line)
+	i := strings.Index(line, t)
+	if i < 0 || off < 0 {
+		return "", false
+	}
+	return paramDefaultAt(rf.raw, off+i+len(t), f)
+}
+
+// paramDefaultAt reads the parameter list that opens at or after start and returns the default of parameter f.
+func paramDefaultAt(raw []byte, start int, f string) (string, bool) {
+	for start < len(raw) && raw[start] == ' ' {
+		start++
+	}
+	if start >= len(raw) || raw[start] != '(' {
+		return "", false
+	}
+	rf := &routeFile{raw: raw}
+	depth, end := 0, -1
+	for k := start; k < len(rf.raw); k++ {
+		switch rf.raw[k] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				end = k
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		return "", false
+	}
+	body := string(rf.raw[start+1 : end])
+	var params []string
+	depth, last := 0, 0
+	inStr := byte(0)
+	for k := 0; k < len(body); k++ {
+		ch := body[k]
+		if inStr != 0 {
+			if ch == inStr && (k == 0 || body[k-1] != '\\') {
+				inStr = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inStr = ch
+		case '(', '[', '{', '<':
+			depth++
+		case ')', ']', '}', '>':
+			depth--
+		case ',':
+			if depth == 0 {
+				params = append(params, body[last:k])
+				last = k + 1
+			}
+		}
+	}
+	params = append(params, body[last:])
+	for _, p := range params {
+		lhs, rhs, has := strings.Cut(p, "=")
+		if !has {
+			continue
+		}
+		lhs = strings.TrimSpace(lhs)
+		if c := strings.Index(lhs, ":"); c >= 0 {
+			lhs = strings.TrimSpace(lhs[:c])
+		}
+		fs := strings.Fields(lhs)
+		if len(fs) > 0 && fs[len(fs)-1] == f {
+			return strings.TrimSpace(rhs), true
+		}
+	}
+	return "", false
 }
 
 // envValues lists the distinct values the repository's dotenv files give a variable.
@@ -881,6 +1172,30 @@ func (b *routeBuilder) wrappedPath(rf *routeFile, a lexis.Arg) *graph.RoutePath 
 	return nil
 }
 
+// carriesDeclaration says a call hands over something that may hold routes: a lambda, a list of names, a name
+// (also as the value of a keyword argument). With one, an option named `path` is a scope's path and not a client's
+// address (spec W9 R3); the references decide later whether they hold sites.
+func (b *routeBuilder) carriesDeclaration(rf *routeFile, c lexis.Call) bool {
+	for _, a := range c.Args {
+		if a.Fn || len(a.Items) > 0 {
+			return true
+		}
+		t := strings.TrimSpace(a.Text)
+		if a.Name != "" {
+			t = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(t, a.Name)), "=:"))
+		} else if a.Str >= 0 {
+			continue
+		}
+		if t == "" || isNumberText(t) || strings.HasPrefix(t, "{") || strings.HasPrefix(t, "\"") || strings.HasPrefix(t, "'") {
+			continue
+		}
+		if r, ok := lexis.ParseRef(t, rf.f.Family); ok && len(r.Parts) > 0 && !r.Call && !b.lx.LiteralWord(t) {
+			return true
+		}
+	}
+	return false
+}
+
 // addressKey says an option names an address (baseURL, base_uri, contextUrl): a client's base, not the
 // path prefix of a router. The words are the calls section's url_keys.
 func (b *routeBuilder) addressKey(name string) bool {
@@ -896,4 +1211,144 @@ func (b *routeBuilder) addressKey(name string) bool {
 type carriedAt struct {
 	carried
 	line int
+}
+
+// scopeCalls finds the calls that open a scope: a call with a lambda (or a trailing block) that holds
+// registration sites on the lambda's first parameter or on no receiver. Such a call is a SCOPE, never a leaf
+// site, even when a vocabulary row would read it as one (spec W9 R1.5). It is removed from site.
+func (b *routeBuilder) scopeCalls(rf *routeFile, site map[int]bool, skip func(int) bool) {
+	f := rf.f
+	rf.scopeCalls = map[int]bool{}
+	holds := func(from, to int, param string, self int) bool {
+		for _, j := range rf.callsIn(from, to) {
+			if j == self || !site[j] {
+				continue
+			}
+			cj := f.Calls[j]
+			head := j
+			for k := 0; k < 64 && f.Calls[head].Recv >= 0; k++ {
+				head = f.Calls[head].Recv
+			}
+			hc := f.Calls[head]
+			if len(hc.Callee) == 1 || param != "" && len(hc.Callee) >= 2 && hc.Callee[0] == param {
+				_ = cj
+				return true
+			}
+		}
+		return false
+	}
+	var hit []int
+	for i, c := range f.Calls {
+		if !site[i] {
+			continue
+		}
+		scope := false
+		for _, a := range c.Args {
+			if a.Fn && a.BodyEnd > a.BodyOff {
+				param := ""
+				if len(a.FnParams) > 0 {
+					param = a.FnParams[0]
+				}
+				scope = scope || holds(a.BodyOff, a.BodyEnd, param, i)
+			}
+		}
+		if !scope && c.Block > 0 && c.Block < len(f.Scopes) {
+			param := ""
+			if ps := f.Scopes[c.Block].Params; len(ps) > 0 {
+				param = ps[0]
+			}
+			scope = holds(c.Off+1, rf.lineEndOff(f.Scopes[c.Block].EndLine), param, i)
+		}
+		if scope {
+			hit = append(hit, i)
+		}
+	}
+	for _, i := range hit {
+		rf.scopeCalls[f.Calls[i].Off] = true
+		delete(site, i)
+	}
+}
+
+// dupMount is the one-call-one-reading rule (spec W9 R1.3): when a mount of `to` made by another reader stands at
+// the same call site, only one of the two stays: the one that carries a prefix, else the lexicon's (it came first).
+// It reports that the new mount must not be made. The dropped one gets a W9-MOUNT-DUP row.
+func (b *routeBuilder) dupMount(from, to int, prefix *graph.RoutePath, site graph.PrefixSite) bool {
+	if site.File == "" {
+		return false
+	}
+	for i, e := range b.m.Mounts {
+		if e.To != to || e.Gen || e.Site.File != site.File || e.Site.Line != site.Line || e.Inner {
+			continue
+		}
+		// the prefix the other reader's path gives: its own, else the one of the region it hangs on
+		var have *graph.RoutePath = e.Prefix
+		if have == nil {
+			for _, up := range b.m.Mounts {
+				if up.To == e.From && up.Site.File == site.File && up.Site.Line == site.Line {
+					have = up.Prefix
+				}
+			}
+		}
+		code := graph.CodeMountDup
+		if have == nil && prefix != nil {
+			b.m.Mounts = append(b.m.Mounts[:i], b.m.Mounts[i+1:]...)
+			b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: site.File, Line: site.Line, Text: site.Text, Code: code, Detail: "two readers mounted one target at this call; the lexicon reader's mount had no prefix and was dropped"})
+			return false
+		}
+		// two readers that read the call the same way are one reading (no decision, no row)
+		if (have == nil) != (prefix == nil) || have != nil && prefix != nil && have.Text != prefix.Text {
+			b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: site.File, Line: site.Line, Text: site.Text, Code: code, Detail: "two readers mounted one target at this call; the data-flow reader's mount was dropped"})
+		}
+		return true
+	}
+	return false
+}
+
+// siteAfter says a later link of the chain registers a site (or the chain goes on to).
+func (b *routeBuilder) siteAfter(links []int, site map[int]bool) bool {
+	for _, l := range links {
+		if site[l] {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeNotSite: a registrar with no verb whose argument resolved to a declaration that holds routes is a scope or
+// a mount, not a leaf site (spec W9 R1.5): the site the vocabulary read at that call is withdrawn.
+func (b *routeBuilder) scopeNotSite(r routeRef) {
+	for i := range b.m.Sites {
+		b.withdrawSite(&b.m.Sites[i], r.site.File, r.site.Line, "its argument resolves to a declaration that holds routes")
+	}
+}
+
+// withdrawSite turns a verb-less site at file:line into a scope, with a row.
+func (b *routeBuilder) withdrawSite(s *graph.RouteSite, file string, line int, why string) {
+	if s.File == file && s.Line == line && len(s.Verbs) == 0 && !s.Client {
+		s.Client = true
+		s.Registrar = "scope"
+		b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: s.File, Line: s.Line, Text: s.Text, Code: graph.CodeScopeNotSite, Detail: "a registrar read as a leaf site is a scope: " + why})
+	}
+}
+
+type scopeCand struct {
+	site graph.PrefixSite
+	node int
+}
+
+// withdrawScopeSites: a registrar with no verb that takes a lambda which turned out to hold routes (through calls
+// of functions that register, mounts) is a scope, not a leaf site (spec W9 R1.5).
+func (b *routeBuilder) withdrawScopeSites() {
+	if len(b.scopeCands) == 0 {
+		return
+	}
+	has := b.bearing()
+	for _, sc := range b.scopeCands {
+		if !has[sc.node] {
+			continue
+		}
+		for i := range b.m.Sites {
+			b.withdrawSite(&b.m.Sites[i], sc.site.File, sc.site.Line, "the lambda it takes holds routes")
+		}
+	}
 }

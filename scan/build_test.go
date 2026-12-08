@@ -724,10 +724,10 @@ func TestBuild_UnsupportedEndpointsFollowSnapshot(t *testing.T) {
 
 func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {
 	files := sixFiles()
-	files["src/f1.ts"] = "client.on('ghost-events', handler)\nclient.on('orders', handler)\n"
-	files["src/f2.ts"] = "client.once('ghost-events', handler)\nnc.subscribe('orders')\n"
-	files["src/f3.ts"] = "realtime.publish(supportChannel(id), payload)\n"
-	files["src/f4.ts"] = "emitter.emit('ast-event', payload)\n"
+	files["src/f1.ts"] = "client.on('ghost-events', handler)\nclient.on('orders', handler)\nimport { client } from 'bus-sdk';\n"
+	files["src/f2.ts"] = "client.once('ghost-events', handler)\nnc.subscribe('orders')\nimport { client, nc } from 'bus-sdk';\n"
+	files["src/f3.ts"] = "realtime.publish(supportChannel(id), payload)\nimport { realtime } from 'bus-sdk';\n"
+	files["src/f4.ts"] = "emitter.emit('ast-event', payload)\nimport { emitter } from 'bus-sdk';\n"
 	root, head := newCodeRepoT(t, files)
 	model := allAnswers(files, emptyAnswer)
 	model.answers["src/f1.ts"] = `[
@@ -790,7 +790,7 @@ func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {
 
 	in := buildIn(root, head, t.TempDir(), model)
 	in.Base = &Base{CodeSha: head, Files: res.Files}
-	writeT(t, root, "src/f1.ts", "client.subscribe('ghost-events', handler)\nclient.on('orders', handler)\n")
+	writeT(t, root, "src/f1.ts", "client.subscribe('ghost-events', handler)\nclient.on('orders', handler)\nimport { client } from 'bus-sdk';\n")
 	in.Sha = commitAllT(t, root, "subscribe to ghost-events")
 	next, err := BuildSnapshot(t.Context(), in)
 	if err != nil {

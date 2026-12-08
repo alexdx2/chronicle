@@ -26,6 +26,8 @@ type sourceStore struct {
 	order  []string
 	bytes  int
 	budget int
+	// virtual: the extension a file admitted by its content stands for (spec W9 R7), by path
+	virtual map[string]string
 }
 
 type sourceEntry struct {
@@ -85,7 +87,7 @@ func (s *sourceStore) lex(p string) (*lexis.File, []byte, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	f := lexis.Scan(p, raw, s.lx)
+	f := lexis.Scan(p+s.virtual[p], raw, s.lx)
 	e := &sourceEntry{f: f, raw: raw, cost: len(raw) * lexedCostFactor}
 	if !f.Known() {
 		e.f = nil

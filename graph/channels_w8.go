@@ -89,6 +89,14 @@ func (g *Graph) precisionChannelSite(filePath, raw, name string) bool {
 		g.precisionResolve(filePath, OutcomeDropped, CodeChannelExpr, "channel "+name, "the name is a call expression, not a name")
 		return true
 	}
+	if code, why := g.channelPositive(filePath, name); code == CodeChUnsure {
+		if g.rc != nil {
+			g.noteFact(StageResolve, g.rc.file, g.rc.fact, OutcomeKept, code, why)
+		}
+	} else if code != "" {
+		g.precisionResolve(filePath, OutcomeDropped, code, "channel "+name, why)
+		return true
+	}
 	c := g.domainConfig
 	if c == nil || c.RouteModel == nil {
 		return false

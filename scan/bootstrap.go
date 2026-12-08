@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/graph"
 	"io"
 	"os"
 	"path"
@@ -177,7 +178,12 @@ func loadExisting(mpath, wantKey string) (BootstrapResult, error) {
 
 // classify derives the include globs and the tech list from tracked files.
 func classify(repoRoot string, files []string) (include, tech []string, infra []manifest.InfraEntry) {
-	return classifyPaths(files, func(file string) string { return readCapped(filepath.Join(repoRoot, filepath.FromSlash(file))) })
+	include, tech, infra = classifyPaths(files, func(file string) string { return readCapped(filepath.Join(repoRoot, filepath.FromSlash(file))) })
+	// files no extension lists that their content shows to be source join the seed by path (spec W9 R7)
+	if adm := admitByContent(newSourceStore(repoRoot, &graph.ConfigHosts{}), lexicon.Default(), files); len(adm) > 0 {
+		include = append(include, sortedMapKeys(adm)...)
+	}
+	return include, tech, infra
 }
 
 func classifyPaths(files []string, read func(string) string) (include, tech []string, infra []manifest.InfraEntry) {

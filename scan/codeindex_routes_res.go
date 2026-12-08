@@ -265,6 +265,9 @@ func (b *routeBuilder) isRouteFileCall(name string) bool {
 
 // implicitRoute reads a call that registers a route by itself (`GraphQLModule.forRoot({ path: '/gql' })`).
 func (b *routeBuilder) implicitRoute(rf *routeFile, c lexis.Call) bool {
+	if rf.scopeCalls[c.Off] {
+		return false
+	}
 	for _, row := range b.lx.Routes.ImplicitRoutes {
 		if row.Call != c.Name() || c.Decl {
 			continue

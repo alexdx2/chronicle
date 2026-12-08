@@ -15,6 +15,7 @@ import (
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
 // InvFile is one tracked file of the repository.
@@ -39,7 +40,9 @@ type Inventory struct {
 
 	maxBytes int64
 	skipped  map[string]bool
-	routes   map[string]bool // source files whose text registers HTTP routes
+	routes   map[string]bool // source files that hold a route the engine composes (read lazily, spec W9 R4)
+	root     string
+	routesOn sync.Once
 	// routeConfig are source files, at any depth, whose text calls a function the lexicon says
 	// names the route files of an application (routes.route_files: withRouting(api: ..)).
 	routeConfig map[string]bool
@@ -69,6 +72,7 @@ func BuildInventory(root string, maxBytes int64) (*Inventory, error) {
 		maxBytes = defaultMaxFileBytes
 	}
 	inv := &Inventory{
+		root:        root,
 		ByExt:       map[string]int{},
 		TopDirs:     map[string]int{},
 		maxBytes:    maxBytes,
@@ -126,9 +130,6 @@ func BuildInventory(root string, maxBytes int64) (*Inventory, error) {
 			inv.skipped[p] = true
 		} else if isSourceFile(p) {
 			if b, rerr := readHeadN(filepath.Join(root, filepath.FromSlash(p)), maxRouteScanBytes); rerr == nil {
-				if routeRegistration.Match(b) {
-					inv.routes[p] = true
-				}
 				if re := routeFileCallRe(); re != nil && re.Match(b) {
 					inv.routeConfig[p] = true
 				}
@@ -239,20 +240,44 @@ func sortedByCount(m map[string]int) []string {
 	return keys
 }
 
-// routeRegistration matches the calls that register an HTTP route in code:
-// ASP.NET minimal APIs (MapGet...), Express/Fastify/Koa style (app.get,
-// router.post) and the like.
-// Express-style calls need a string-literal path starting with "/" as the
-// first argument, so `api.get(id)` on an HTTP client is not a route.
-var routeRegistration = regexp.MustCompile(`\.Map(Get|Post|Put|Delete|Patch)\s*\(|\b(app|router)\.(get|post|put|delete|patch)\s*\(\s*['"` + "`" + `]/`)
-
 // maxRouteScanBytes bounds how much of a file BuildInventory reads when
 // looking for route registrations.
 const maxRouteScanBytes = 64 * 1024
 
-// HasRoutes reports whether the file's text registers HTTP routes.
+// HasRoutes reports whether the file holds a registration the route engine composes into a served route. The
+// route model decides (spec W9 R4), not a text pattern: a pre-scan engine pass over the tracked files, once. A
+// file inside a directory of illustrations (examples, docs, samples) at any depth belongs to no application: its
+// routes are the sample's, never the service's.
 func (inv *Inventory) HasRoutes(p string) bool {
-	return inv != nil && inv.routes[p]
+	if inv == nil {
+		return false
+	}
+	inv.routesOn.Do(func() {
+		if inv.root == "" {
+			return
+		}
+		var names []string
+		for _, f := range inv.Files {
+			if !inv.skipped[f.Path] {
+				names = append(names, f.Path)
+			}
+		}
+		tbl, _ := ReadConfigHosts(inv.root, names)
+		if tbl == nil {
+			return
+		}
+		load := func(q string) *lexis.File {
+			raw, err := os.ReadFile(filepath.Join(inv.root, filepath.FromSlash(q)))
+			if err != nil {
+				return nil
+			}
+			return lexis.Scan(q, raw, nil)
+		}
+		for _, r := range tbl.ComposedRoutes(load) {
+			inv.routes[r.File] = true
+		}
+	})
+	return inv.routes[p] && !inDemoDir(p)
 }
 
 var (

@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
@@ -47,10 +48,29 @@ type Syntax struct {
 	MemberArrow bool `yaml:"member_arrow"`
 	// SelfWords: the names of the receiver a method gets implicitly (`self`, `this`, `cls`, `$this`).
 	SelfWords []string `yaml:"self_words"`
+	// AmbientImports: an import that binds no name makes the names of its module available (`using A.B;`, `require "x"`).
+	AmbientImports bool `yaml:"ambient_imports"`
+	// SupertypeWords: the words that introduce the supertypes of a type declaration (`extends`, `implements`).
+	SupertypeWords []string `yaml:"supertype_words"`
+	// DefaultExport: patterns (without the name) of a statement that exports one name as the file's default.
+	DefaultExport []string `yaml:"default_export"`
+	// BasesInParens: the supertypes of a type are the parenthesised list after its name (`class A(Base):`); elsewhere
+	// a parenthesised list after the name holds the constructor's parameters.
+	BasesInParens bool `yaml:"bases_in_parens"`
+}
+
+// NonCodeExt says the file's extension is one of data or documents.
+func (lx *Lexicon) NonCodeExt(p string) bool {
+	return HasWord(lx.Families.NonCodeExts, strings.ToLower(filepath.Ext(p)))
 }
 
 // Families maps files to a family name.
 type Families struct {
+	// Interpreters: the interpreter a shebang names -> an extension of the family it runs (spec W9 R7: a file no
+	// extension lists is read as that family). The extension lists get no new rows.
+	Interpreters map[string]string `yaml:"interpreters"`
+	// NonCodeExts: extensions of data and documents; a file with one is never read as source by its content.
+	NonCodeExts  []string          `yaml:"non_code_exts"`
 	Ext          map[string]string `yaml:"ext"`
 	Names        map[string]string `yaml:"names"`
 	NamePrefixes map[string]string `yaml:"name_prefixes"`
@@ -97,6 +117,10 @@ type Values struct {
 	EnvCalls           []string `yaml:"env_calls"`
 	// ConstructorNames are the names a constructor is declared under; a call names its class.
 	ConstructorNames []string `yaml:"constructor_names"`
+	// TrueWords, FalseWords and NullWords are the words that are values, not names.
+	TrueWords  []string `yaml:"true_words"`
+	FalseWords []string `yaml:"false_words"`
+	NullWords  []string `yaml:"null_words"`
 }
 
 // SinkRow is one row of calls.request_sinks.
@@ -322,8 +346,10 @@ type Lexicon struct {
 	DeclKeywords    DeclKeywords      `yaml:"decl_keywords"`
 	ControlKeywords []string          `yaml:"control_keywords"`
 	// BlockNonCalls are words that open a block without being a call of it (`else {`, `try {`).
-	BlockNonCalls   []string         `yaml:"block_non_calls"`
-	AssignModifiers []string         `yaml:"assign_modifiers"`
+	BlockNonCalls   []string `yaml:"block_non_calls"`
+	AssignModifiers []string `yaml:"assign_modifiers"`
+	// LambdaModifiers are the words that may stand before a function literal (`async () => ..`, `move |x| ..`).
+	LambdaModifiers []string         `yaml:"lambda_modifiers"`
 	ImportCalls     []string         `yaml:"import_calls"`
 	TestPaths       TestPaths        `yaml:"test_paths"`
 	Generated       GeneratedMarkers `yaml:"generated_markers"`
@@ -543,7 +569,7 @@ func (lx *Lexicon) buildSets() {
 	r := &lx.Routes
 	r.sets = map[string]map[string]bool{
 		"engine_exts": set(r.EngineExts), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),
-		"path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
+		"entry_funcs": set(r.EntryFuncs), "path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
 		"route_head_calls": set(r.RouteHeadCalls), "mount_callers": set(r.MountCallers), "path_wrappers": set(r.PathWrappers),
 		"scope_prefix_args": set(r.ScopePrefixArgs), "derive_calls": set(r.DeriveCalls), "own_prefix_calls": set(r.OwnPrefixCalls),
 		"verb_path_calls": set(r.VerbPathCalls), "mount_wrappers": set(r.MountWrappers), "verbless_calls": set(r.VerblessCalls),
@@ -1067,6 +1093,7 @@ type Routes struct {
 	PathAnnots      []string            `yaml:"path_annots"`
 	PathArgs        []string            `yaml:"path_args"`
 	VerbArgs        []string            `yaml:"verb_args"`
+	EntryFuncs      []string            `yaml:"entry_funcs"`
 	VerbArgCalls    []string            `yaml:"verb_arg_calls"`
 	RouteHeadCalls  []string            `yaml:"route_head_calls"`
 	MountCallers    []string            `yaml:"mount_callers"`
@@ -1169,4 +1196,14 @@ func (lx *Lexicon) RouteVerbMethod(name string) string { return lx.Routes.verbMe
 // EngineFile says the route engine reads the file (its extension is an engine_exts row).
 func (lx *Lexicon) EngineFile(p string) bool {
 	return lx.Routes.sets["engine_exts"][strings.ToLower(path.Ext(p))]
+}
+
+// EngineExts lists the extensions the route engine reads, sorted.
+func (lx *Lexicon) EngineExts() []string {
+	var out []string
+	for e := range lx.Routes.sets["engine_exts"] {
+		out = append(out, e)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -84,6 +84,9 @@ func (g *Graph) buildSummarySites() {
 					outside = true
 				}
 			}
+			if outside {
+				sm.site.callers = true
+			}
 			if !outside {
 				for f := range g.derived {
 					g.derived[f] = g.derived[f][:before[f]]
@@ -197,7 +200,7 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 	site.Func, site.Params = enclosingFunc(cf, cc.Scope)
 	// the names the call passes in place of the ones the sink received whole (K4)
 	for _, id := range sm.site.argIdents {
-		if arg, ok := argFor(call, sm.params, id); ok && plainNameRe.MatchString(strings.TrimSpace(arg)) {
+		if arg, ok := argFor(call, sm.params, id); ok && plainName(g.lex(), strings.TrimSpace(arg)) {
 			site.argIdents = append(site.argIdents, strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(arg), "this."), "self."), "@"))
 		}
 	}

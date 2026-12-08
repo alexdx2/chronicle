@@ -1038,6 +1038,13 @@ func (s *structure) assigns() {
 			k++
 			mods = true
 		}
+		if mods && k < len(s.t) && (s.is(k, "{") || s.is(k, "[")) && s.match[k] > k && s.is(s.match[k]+1, "=") {
+			// destructuring: `const { a, b: c } = x`, `const [p, q] = x`
+			for _, nm := range s.patternNames(k) {
+				s.addAssign(Assign{Name: nm, Kind: "decl", Scope: scope}, s.match[k]+2)
+			}
+			continue
+		}
 		if k >= len(s.t) || s.t[k].Kind != Ident || s.lx.IsControlKeyword(s.t[k].Text) || s.lx.IsFuncKeyword(s.t[k].Text) || s.lx.IsTypeKeyword(s.t[k].Text) {
 			continue
 		}
@@ -1100,6 +1107,15 @@ func (s *structure) assigns() {
 			continue
 		}
 		a.Name = s.t[nameIdx].Text
+		if names, multi := s.targetNames(k, e); multi && len(names) > 0 && !hasColon {
+			// a multi-assign binds every name on its left: `nc, err := f()`, `a, b = g()`
+			for _, nm := range names {
+				b := a
+				b.Name = nm
+				s.addAssign(b, e+1)
+			}
+			continue
+		}
 		if len(idents) > 1 && !hasColon {
 			a.Root = idents[0]
 		}
@@ -1184,6 +1200,12 @@ func (s *structure) imports() {
 				if p, k := s.dotted(i + 1); p != "" && s.word(k, "import") {
 					im := Import{Path: p, Line: tk.Line, Off: tk.Off}
 					for m := k + 1; m < len(s.t) && s.t[m].Line == s.t[k].Line || (m < len(s.t) && s.is(k+1, "(")); m++ {
+						if s.is(m, "*") {
+							im.Ambient = true
+						}
+						if nm, ok := s.ident(m); ok && nm != "as" && !s.word(m+1, "as") {
+							im.Bound = append(im.Bound, nm)
+						}
 						if nm, ok := s.ident(m); ok && nm != "as" && !(m > 0 && s.word(m-1, "as")) {
 							im.Names = append(im.Names, nm)
 						} else if ok && m >= 2 && s.word(m-1, "as") {
@@ -1211,7 +1233,7 @@ func (s *structure) imports() {
 			s.useStmt(i)
 		default:
 			if s.lx.IsImportCall(tk.Text) && tk.Text != "import" && i+1 < len(s.t) && s.t[i+1].Kind == Str && s.t[i+1].Line == tk.Line {
-				s.f.Imports = append(s.f.Imports, Import{Path: s.f.Strs[s.t[i+1].Str].Value(), Line: tk.Line, Off: tk.Off})
+				s.f.Imports = append(s.f.Imports, s.pathImport(s.f.Strs[s.t[i+1].Str].Value(), -1, tk.Line, tk.Off))
 			}
 		}
 	}
@@ -1226,7 +1248,10 @@ func (s *structure) imports() {
 				}
 			}
 			if !dup {
-				s.f.Imports = append(s.f.Imports, Import{Path: p, Line: c.Line, Off: c.Off})
+				im := s.pathImport(p, -1, c.Line, c.Off)
+				im.Bound = s.boundBefore(c.Off)
+				im.Ambient = len(im.Bound) == 0 && im.Ambient
+				s.f.Imports = append(s.f.Imports, im)
 			}
 		}
 	}
@@ -1266,11 +1291,17 @@ func (s *structure) importStmt(i int) {
 	}
 	switch {
 	case n < len(s.t) && s.t[n].Kind == Str: // import 'x'  /  import "x"
-		s.f.Imports = append(s.f.Imports, Import{Path: s.f.Strs[s.t[n].Str].Value(), Line: tk.Line, Off: tk.Off})
+		s.f.Imports = append(s.f.Imports, s.pathImport(s.f.Strs[s.t[n].Str].Value(), -1, tk.Line, tk.Off))
+	case n+1 < len(s.t) && s.t[n].Kind == Ident && s.t[n+1].Kind == Str && s.t[n+1].Line == s.t[n].Line && nameFirst(s.f.Path): // import alias "x" (Go)
+		s.f.Imports = append(s.f.Imports, s.pathImport(s.f.Strs[s.t[n+1].Str].Value(), n, tk.Line, tk.Off))
 	case s.is(n, "(") && s.match[n] > 0 && s.fam == "clike": // Go import ( ... )
 		for k := n + 1; k < s.match[n]; k++ {
 			if s.t[k].Kind == Str {
-				s.f.Imports = append(s.f.Imports, Import{Path: s.f.Strs[s.t[k].Str].Value(), Line: s.t[k].Line, Off: s.t[k].Off})
+				alias := -1
+				if k > n+1 && (s.t[k-1].Kind == Ident || s.is(k-1, ".")) && s.t[k-1].Line == s.t[k].Line {
+					alias = k - 1
+				}
+				s.f.Imports = append(s.f.Imports, s.pathImport(s.f.Strs[s.t[k].Str].Value(), alias, s.t[k].Line, s.t[k].Off))
 			}
 		}
 	default:
@@ -1284,6 +1315,9 @@ func (s *structure) importStmt(i int) {
 				for m := n; m < k; m++ {
 					if nm, ok := s.ident(m); ok && nm != "as" && nm != "type" && !(m > 0 && s.word(m-1, "as")) {
 						im.Names = append(im.Names, nm)
+					}
+					if nm, ok := s.ident(m); ok && nm != "as" && nm != "type" && !s.word(m+1, "as") {
+						im.Bound = append(im.Bound, nm)
 					}
 				}
 				s.f.Imports = append(s.f.Imports, im)
@@ -1302,10 +1336,14 @@ func (s *structure) importStmt(i int) {
 		}
 		if s.fam == "python" {
 			for {
-				s.f.Imports = append(s.f.Imports, Import{Path: p, Line: tk.Line, Off: tk.Off})
+				im := Import{Path: p, Line: tk.Line, Off: tk.Off, Bound: []string{firstSegment(p)}}
 				if s.word(k, "as") {
+					if nm, ok := s.ident(k + 1); ok {
+						im.Bound = []string{nm}
+					}
 					k += 2
 				}
+				s.f.Imports = append(s.f.Imports, im)
 				if !s.is(k, ",") {
 					break
 				}
@@ -1316,7 +1354,13 @@ func (s *structure) importStmt(i int) {
 			}
 			return
 		}
-		s.f.Imports = append(s.f.Imports, Import{Path: p, Line: tk.Line, Off: tk.Off})
+		im := Import{Path: p, Line: tk.Line, Off: tk.Off}
+		if strings.HasSuffix(p, "*") {
+			im.Ambient = true
+		} else if last := lastSegment(p); last != "" {
+			im.Bound = []string{last}
+		}
+		s.f.Imports = append(s.f.Imports, im)
 	}
 }
 
@@ -1351,16 +1395,45 @@ func (s *structure) useStmt(i int) {
 			n += 2
 		}
 	}
+	alias := ""
+	if tk.Text == "using" {
+		if nm, ok := s.ident(i + 1); ok && s.is(i+2, "=") {
+			alias = nm
+		}
+	}
 	p, k := s.dotted(n)
 	if p == "" {
 		return
 	}
 	im := Import{Path: strings.TrimSuffix(strings.TrimSuffix(p, "::"), "\\"), Line: tk.Line, Off: tk.Off}
-	if s.is(k, "{") && s.match[k] > 0 {
+	switch {
+	case s.is(k, "{") && s.match[k] > 0:
 		for m := k + 1; m < s.match[k]; m++ {
 			if nm, ok := s.ident(m); ok && nm != "self" && nm != "as" && !(m > 0 && s.word(m-1, "as")) {
 				im.Names = append(im.Names, nm)
 			}
+			if nm, ok := s.ident(m); ok && nm != "self" && nm != "as" && !s.word(m+1, "as") {
+				im.Bound = append(im.Bound, nm)
+			}
+		}
+	case strings.HasSuffix(p, "*"):
+		im.Ambient = true
+	case s.word(k, "as"):
+		if nm, ok := s.ident(k + 1); ok {
+			im.Bound = []string{nm}
+		}
+	case alias != "":
+		im.Bound = []string{alias}
+	case tk.Text == "using":
+		// a namespace import binds no name
+	default:
+		if last := lastSegment(im.Path); last != "" {
+			im.Bound = []string{last}
+		}
+	}
+	if len(im.Bound) == 0 {
+		if syn, ok := s.lx.Syntax(s.fam); ok && syn.AmbientImports {
+			im.Ambient = true
 		}
 	}
 	s.f.Imports = append(s.f.Imports, im)

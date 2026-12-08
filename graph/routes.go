@@ -24,6 +24,7 @@ func (g *Graph) engineFile(file string) bool {
 }
 
 type routeCand struct {
+	why    string // set when a chain was dropped because it starts at a scope nothing reaches
 	site   int
 	chains []RootChain
 	// full paths, one per chain
@@ -51,6 +52,11 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 	}
 	for _, ch := range chains {
 		if s.NeedsMount && !ch.Reached || ch.Dead {
+			continue
+		}
+		// what hangs on a scope nothing reaches serves nothing (spec W9 R8)
+		if ch.Unserved > 0 && ch.Unserved-1 != s.Node {
+			cand.why = unreachedWhy(m.Nodes[ch.Unserved-1])
 			continue
 		}
 		// a sub-router nothing mounts serves nothing
@@ -189,6 +195,7 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 	}
 	claimed := map[claimKey]bool{}
 	var scanned map[string]bool
+	outOfScope := map[string]bool{}
 
 	for i := range files {
 		fp := files[i].filePath
@@ -219,6 +226,8 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 						sawUnmounted = true
 					} else if m.Nodes[s.Node].Unreached {
 						sawUnreached = unreachedWhy(m.Nodes[s.Node])
+					} else if cd.why != "" {
+						sawUnreached = cd.why
 					}
 					continue
 				}
@@ -353,10 +362,12 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					if !scanned[anchor.File] {
 						if scanned[s.File] {
 							anchor = PrefixSite{File: s.File, Line: s.Line, Text: s.Text}
-						} else {
+						} else if !outOfScope[s.File] {
+							// a site the engine composed and reached is a fact of the code, also in a file the profile
+							// scope dropped or whose extraction failed (spec W9 R4): added, with one row per file
+							outOfScope[s.File] = true
 							g.note(Disposition{File: s.File, Line: s.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
-								Raw: rawText(s.Text), Outcome: OutcomeDropped, Code: CodeAddFileNotScanned, Detail: "the scan has no coverage row for the file"})
-							continue
+								Raw: rawText(s.Text), Outcome: OutcomeKept, Code: CodeAddOutOfScope, Detail: "the scan has no coverage row for the file; the composed route is added"})
 						}
 					}
 					if _, ok := idx[anchor.File]; !ok {
@@ -596,6 +607,9 @@ func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID strin
 
 // unreachedWhy says why no root reaches a scope.
 func unreachedWhy(n RouteNode) string {
+	if n.Why != "" {
+		return "the value " + n.Name + " is " + n.Why
+	}
 	if n.ParamFn {
 		return "the routes are registered on a parameter of " + n.Name + " and nothing calls it"
 	}

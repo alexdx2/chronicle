@@ -69,6 +69,8 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	const producerFile = "arena-api/src/arena/battle-result.producer.ts"
 	edit(producerFile, "// In production: this.kafka.producer.send({ topic: TOPIC, messages: [...] })",
 		"await this.kafka.producer.send({ topic: 'battle-results', messages: [] });")
+	// a channel needs a call on a value from outside the repository (spec W9 H2): the producer's client is imported
+	edit(producerFile, "import { Injectable } from '@nestjs/common';", "import { Injectable } from '@nestjs/common'; import { kafka } from 'kafka-client';")
 	os.RemoveAll(filepath.Join(root, ".depbot"))
 	gitIn(t, root, "init", "-q", "-b", "main")
 	gitIn(t, root, "add", "-A")
@@ -127,8 +129,9 @@ func TestJournalVerify_AfterFullScan(t *testing.T) {
 	// The producer changes destinations while the model keeps its old answer.
 	// A new publish call confirms the previously unsupported battle-started claim.
 	edit(producerFile, "topic: 'battle-results'", "topic: 'battle-results-v2'")
+	edit("arena-api/src/arena/arena.service.ts", "import { Injectable } from '@nestjs/common';", "import { Injectable } from '@nestjs/common'; import { kafka } from 'kafka-client';")
 	edit("arena-api/src/arena/arena.service.ts", "const tom = await",
-		"await this.battleResultProducer.publish({ channel: 'battle-started' });\n    const tom = await")
+		"await kafka.producer.send({ channel: 'battle-started' });\n    const tom = await")
 	// Two files go away: the node and edges only they backed are retired.
 	gitIn(t, root, "rm", "-q", "spectators-api/src/spectators/notification.service.ts", "arena-api/src/arena/tom.client.ts")
 	gitIn(t, root, "commit", "-qam", "change topics")

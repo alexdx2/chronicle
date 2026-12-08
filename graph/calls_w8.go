@@ -100,7 +100,12 @@ func requestParts(file string, expr string, lx *lexicon.Lexicon) reqParts {
 	return out
 }
 
-var plainNameRe = regexp.MustCompile(`^(?:this\.|self\.|@)?[A-Za-z_$][\w$]*$`)
+// plainName says a text is a name, possibly on the implicit receiver of the family (`this.base`, `self.base`, `@base`).
+func plainName(lx *lexicon.Lexicon, t string) bool {
+	return lx.Pattern("plain_name", func() string {
+		return `^(?:` + lexicon.Alt(lx.SelfWordsAll()) + `\.|@)?[A-Za-z_$][\w$]*$`
+	}).MatchString(t)
+}
 
 // requestObjectOf says an argument is a request object: the expression itself builds one, or the
 // name it is holds the result of one (a construction, plus property assignments on it and the
@@ -111,7 +116,7 @@ func (g *Graph) requestObjectOf(fs *fileSites, a lexis.Arg, c lexis.Call, lx *le
 	if text == "" || a.Fn || isLambda(text) {
 		return reqParts{}, span{}, false
 	}
-	if !plainNameRe.MatchString(text) {
+	if !plainName(lx, text) {
 		if !mayBeRequest(text, lx) || holdsFunctionValue(f, text) {
 			return reqParts{}, span{}, false
 		}
@@ -668,10 +673,19 @@ func (g *Graph) routeSiteLines(file string) map[int]bool {
 	return out
 }
 
-var (
-	fnValueRe   = regexp.MustCompile(`^(?:async\s+)?(?:function\b|func\b|fn\b|lambda\b|def\b|\|)|^\(?[\w\s,:$*&<>\[\]]*\)?\s*(?:=>|->)`)
-	shorthandRe = regexp.MustCompile(`^(?:async\s+)?[A-Za-z_$][\w$]*\s*\([^)]*\)\s*(?::\s*[\w<>\[\]]+\s*)?\{`)
-)
+// fnValueRe matches the start of a function value; shorthandRe a method written in an object literal. The words
+// that open a function and the modifiers that may precede it are the lexicon's.
+func fnValueRe(lx *lexicon.Lexicon) *regexp.Regexp {
+	return lx.Pattern("fn_value", func() string {
+		return `^(?:` + lexicon.Alt(lx.LambdaModifiers) + `\s+)?(?:` + lexicon.Alt(lx.FuncLiteralWords()) + `\b|\|)|^\(?[\w\s,:$*&<>\[\]]*\)?\s*(?:=>|->)`
+	})
+}
+
+func shorthandRe(lx *lexicon.Lexicon) *regexp.Regexp {
+	return lx.Pattern("shorthand", func() string {
+		return `^(?:` + lexicon.Alt(lx.LambdaModifiers) + `\s+)?[A-Za-z_$][\w$]*\s*\([^)]*\)\s*(?::\s*[\w<>\[\]]+\s*)?\{`
+	})
+}
 
 // holdsFunctionValue says an object literal (or an expression holding one) carries a function: a lambda,
 // a function literal, or a method written in the literal. An object with a handler is a definition of
@@ -688,15 +702,15 @@ func holdsFunctionValue(f *lexis.File, text string) bool {
 	}
 	for _, part := range splitTop(t[i+1:end], ',') {
 		part = strings.TrimSpace(part)
-		if shorthandRe.MatchString(part) {
+		if shorthandRe(lexicon.Default()).MatchString(part) {
 			return true
 		}
 		for _, p := range kvPairs("{" + part + "}") {
 			v := strings.TrimSpace(p.Val)
-			if fnValueRe.MatchString(v) {
+			if fnValueRe(lexicon.Default()).MatchString(v) {
 				return true
 			}
-			if plainNameRe.MatchString(v) && f != nil {
+			if plainName(lexicon.Default(), v) && f != nil {
 				for _, sc := range f.Scopes {
 					if sc.Kind == lexis.ScopeFunc && sc.Name == v {
 						return true

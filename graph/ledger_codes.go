@@ -149,3 +149,25 @@ const (
 	CodeChannelNoSite    = "W8-CH-NO-SITE"           // a channel claim whose name is no argument of a call of its file (or only of a call on a route handler's request or response)
 	CodeChannelExpr      = "W8-CH-EXPR"              // a channel claim whose name is a call expression, not a name
 )
+
+// Round W9: structure decides before vocabulary (spec W9).
+const (
+	CodeMountDup        = "W9-MOUNT-DUP"         // one call read by two readers made two mounts of one target: the one without a prefix (or the lexicon's, on a tie) is dropped
+	CodeAddOutOfScope   = "W9-ADD-OUT-OF-SCOPE"  // a site the engine composed and reached, in a file the profile scope excluded: added
+	CodeReachUnsure     = "W9-REACH-UNSURE"      // an imperative scope no root reaches, while a call of its name in the repository did not resolve: it stays served, unprefixed
+	CodeCallDeadUse     = "W9-CALL-DEAD-USE"     // a call claim anchored where an address is built, when every use of the address sits in a dead range
+	CodeCallWrapperLine = "W9-CALL-WRAPPER-LINE" // a claim anchored at a pass-through wrapper's own sink line, whose target is a parameter: dropped, the callers carry the fact
+	CodeCallUnreached   = "W9-CALL-UNREACHED"    // a call site inside a method nothing reaches: no fact
+	CodeChUnreached     = "W9-CH-UNREACHED"      // a channel site inside a method nothing reaches: no fact
+	CodeChNoSite        = "W9-CH-NO-SITE"        // a channel claim whose name is passed to no call on an imported value
+	CodeChUnsure        = "W9-CH-UNSURE"         // a channel claim kept although the origin of the receiver of the call that passes the name could not be determined
+	CodeChRepoReceiver  = "W9-CH-REPO-RECEIVER"  // a channel claim whose receiver is built from a repository type or a builtin and handed to no imported call
+)
+
+// Round W9, review fixes: every skip of the engines writes a row.
+const (
+	CodeAdmitFile    = "W9-ADMIT-FILE"     // a file no extension lists is read as source: its content names a family (a shebang, a load of a repository file, a load of it)
+	CodeAdmitSkip    = "W9-ADMIT-SKIP"     // a file no extension lists is not read as source: its shebang names an interpreter the lexicon does not list
+	CodeScopeNotSite = "W9-SCOPE-NOT-SITE" // a registrar the vocabulary read as a leaf site is a scope: its argument holds routes
+	CodeUnitCallSkip = "W9-UNIT-CALL-SKIP" // a call the lexicon names as an application-wide prefix is no such prefix here: it builds a value, takes a function or mounts a declaration
+)

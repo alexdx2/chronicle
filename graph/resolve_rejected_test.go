@@ -39,7 +39,7 @@ func (e *blobEnv) activeOfType(t *testing.T, typ string) []store.NodeRow {
 func TestResolve_ModelChannelEvidenceKeepsBothGradesActive(t *testing.T) {
 	e := newBlobEnv(t)
 	file := "src/battle.producer.ts"
-	blob := e.checkout(t, file, "broker.publish('battle-results', payload)\nemitter.emit('local-result', payload)\n")
+	blob := e.checkout(t, file, "broker.publish('battle-results', payload)\nemitter.emit('local-result', payload)\nimport { broker, emitter } from 'brokerlib';\n")
 	r := e.rev(t)
 	e.read(t, r, file, blob, `[
 		{"kind":"produces","to":"battle-results","transport":"kafka","line":1},
@@ -83,7 +83,7 @@ func TestResolve_ModelChannelEvidenceKeepsBothGradesActive(t *testing.T) {
 
 func TestResolve_ModelChannelReverificationRelocatesCitation(t *testing.T) {
 	e := newBlobEnv(t)
-	const file, call = "src/broker.ts", "broker.publish('orders', data)\n"
+	const file, call = "src/broker.ts", "broker.publish('orders', data)\nimport { broker, emitter } from 'brokerlib';\n"
 	blob := e.checkout(t, file, call)
 	rev := e.rev(t)
 	e.read(t, rev, file, blob, `[{"kind":"produces","to":"orders","line":1}]`)
@@ -253,7 +253,7 @@ func TestResolve_RejectedFactDoesNotRetireAnotherFilesNode(t *testing.T) {
 
 func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
 	e := newBlobEnv(t)
-	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\n")
+	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\nimport { broker, emitter } from 'brokerlib';\n")
 	r1 := e.rev(t)
 	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r1)
@@ -267,7 +267,7 @@ func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
 	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
 		t.Fatalf("run 2: topic status %s, want stale", s)
 	}
-	b3 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', newPayload)\n")
+	b3 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', newPayload)\nimport { broker, emitter } from 'brokerlib';\n")
 	r3 := e.rev(t)
 	e.read(t, r3, "src/p.ts", b3, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r3)
@@ -285,7 +285,7 @@ func TestResolve_RetiredNodeComesBackWhenStatedBySameFile(t *testing.T) {
 
 func TestResolve_RetiredNodeComesBackWhenStatedByAnotherFile(t *testing.T) {
 	e := newBlobEnv(t)
-	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\n")
+	b1 := e.checkout(t, "src/p.ts", "broker.publish('battle.result', payload)\nimport { broker, emitter } from 'brokerlib';\n")
 	r1 := e.rev(t)
 	e.read(t, r1, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r1)
@@ -296,7 +296,7 @@ func TestResolve_RetiredNodeComesBackWhenStatedByAnotherFile(t *testing.T) {
 	if s := nodeStatusByName(t, e, "battle.result"); s != "stale" {
 		t.Fatalf("topic status %s, want stale after removal", s)
 	}
-	b3 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\n")
+	b3 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\nimport { broker } from 'brokerlib';\n")
 	r3 := e.rev(t)
 	e.read(t, r3, "src/c.ts", b3, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)
 	e.resolve(t, r3)
@@ -319,8 +319,8 @@ func retireTopicsReadAsEmpty(t *testing.T, e *blobEnv, revision int64) {
 
 func TestResolve_NodeAlsoStatedByVerifiedFileStays(t *testing.T) {
 	e := newBlobEnv(t)
-	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\n")
-	b2 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\n")
+	b1 := e.checkout(t, "src/p.ts", "emit('battle-results')\nimport { emit } from 'brokerlib';\n")
+	b2 := e.checkout(t, "src/c.ts", "broker.subscribe('battle.result')\nimport { broker } from 'brokerlib';\n")
 	r := e.rev(t)
 	e.read(t, r, "src/p.ts", b1, `[{"kind":"produces","to":"battle.result","transport":"kafka"}]`)
 	e.read(t, r, "src/c.ts", b2, `[{"kind":"consumes","to":"battle.result","transport":"kafka"}]`)

@@ -585,7 +585,11 @@ func GuardScope(p Profile, seed SeedResult, inv *Inventory, rep deps.Report) (Sc
 		Tests:   append([]ScopeRule(nil), p.Scope.Tests...),
 	}
 	for _, f := range rootFiles {
-		scope.Include = append(scope.Include, ScopeRule{Glob: f, Reason: "root entry file the profile scope dropped"})
+		reason := "root entry file the profile scope dropped"
+		if inv.HasRoutes(f) {
+			reason = "file holding a route the engine composes, which the profile scope dropped (" + graph.CodeAddOutOfScope + ")"
+		}
+		scope.Include = append(scope.Include, ScopeRule{Glob: f, Reason: reason})
 	}
 	for _, d := range dropped {
 		for _, g := range droppedDirGlobs(d, p.Scope, seed, base) {
@@ -679,6 +683,17 @@ var demoDirs = map[string]bool{
 	"docs": true, "demo": true, "demos": true,
 }
 
+// inDemoDir says a directory of the path, at any depth, holds illustrations.
+func inDemoDir(p string) bool {
+	segs := strings.Split(p, "/")
+	for _, d := range segs[:len(segs)-1] {
+		if demoDirs[strings.ToLower(d)] {
+			return true
+		}
+	}
+	return false
+}
+
 // droppedRootFiles lists the files at the repository root that are entry
 // points (Program.cs, main.ts ...) or register HTTP routes and that the scope
 // keeps out: for minimal-API code they hold every endpoint of the service.
@@ -690,8 +705,10 @@ func droppedRootFiles(base []string, cfg *manifest.ScanConfig, inv *Inventory) [
 		}
 		// A file that names the application's route files holds routes wherever it stands
 		// (Laravel's bootstrap/app.php); the other entry files only at the root.
-		atRoot := topDirOf(f) == "." && (isStructureFile(f) || inv.HasRoutes(f))
-		if (atRoot || inv.HasRouteConfig(f)) && !graph.InScope(f, cfg) {
+		// a file where the route model holds a reached server site is re-added wherever it stands (spec W9 R4)
+		atRoot := topDirOf(f) == "." && isStructureFile(f)
+		// the route model is asked only about a file the scope drops: no engine pass when nothing is dropped
+		if !graph.InScope(f, cfg) && (atRoot || inv.HasRouteConfig(f) || inv.HasRoutes(f)) {
 			out = append(out, f)
 		}
 	}

@@ -78,6 +78,8 @@ type CodeIndex struct {
 	Calls   map[string][]CodeCall
 	// CappedCalls are the call sites of a name beyond MaxCallersPerName.
 	CappedCalls map[string][]CodeCall
+	// TypeFiles lists the files that declare a type of each name (a class, struct, interface, ...).
+	TypeFiles map[string][]string
 	// Files lists every indexed source file (repo-relative, slash separated).
 	Files []string
 
@@ -418,8 +420,16 @@ func (x *CodeIndex) AddFile(f *lexis.File, types indexTypes) {
 		switch {
 		case s.Kind == lexis.ScopeFunc && s.Name != "":
 			x.Funcs = append(x.Funcs, CodeFunc{File: f.Path, Class: typeName(s.ID), Name: s.Name, Params: s.Params, Scope: s.ID, Line: s.Line})
-		case s.Kind == lexis.ScopeType && s.Name != "" && types != nil:
-			types[s.Name] = true
+		case s.Kind == lexis.ScopeType && s.Name != "":
+			if types != nil {
+				types[s.Name] = true
+			}
+			if x.TypeFiles == nil {
+				x.TypeFiles = map[string][]string{}
+			}
+			if fl := x.TypeFiles[s.Name]; len(fl) == 0 || fl[len(fl)-1] != f.Path {
+				x.TypeFiles[s.Name] = append(fl, f.Path)
+			}
 		}
 	}
 	for _, im := range f.Imports {
