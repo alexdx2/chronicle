@@ -197,8 +197,17 @@ func TestW9ReviewDenseFileIsLinear(t *testing.T) {
 		return time.Since(st), len(got)
 	}
 	timeIt(200) // warm
-	small, ns := timeIt(750)
-	big, nb := timeIt(3000)
+	best := func(n int) (time.Duration, int) { // the fastest of three runs: shared CI runners are noisy
+		d, c := timeIt(n)
+		for i := 0; i < 2; i++ {
+			if d2, _ := timeIt(n); d2 < d {
+				d = d2
+			}
+		}
+		return d, c
+	}
+	small, ns := best(750)
+	big, nb := best(3000)
 	if ns != 750 || nb != 3000 {
 		t.Fatalf("routes %d and %d", ns, nb)
 	}
