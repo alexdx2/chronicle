@@ -54,7 +54,7 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 			continue
 		}
 		// a sub-router nothing mounts serves nothing
-		if !s.FS && s.Node >= 0 && s.Node < len(m.Nodes) && m.Nodes[s.Node].Sub && !ch.Mounted {
+		if !s.FS && s.Node >= 0 && s.Node < len(m.Nodes) && (m.Nodes[s.Node].Sub || m.Nodes[s.Node].Unreached) && !ch.Mounted {
 			continue
 		}
 		own := append(append([]string{}, ch.Own...), local...)
@@ -152,6 +152,28 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 	comp := &routeComposer{res: g.resolver(), notes: func(file, reason string) {
 		log.Printf("route: %s: %s; the path is left as the file shows it", file, reason)
 	}}
+	comp.row = func(file string, line int, code, detail string) {
+		g.ledger.AddOnce(Disposition{File: file, Line: line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject, Outcome: OutcomeKept, Code: code, Detail: detail})
+	}
+	// the decisions of the route reader belong to the files this resolve reads; one row each, however
+	// many resolves (domains) read the same model
+	inResolve := map[string]bool{}
+	for i := range files {
+		inResolve[files[i].filePath] = true
+	}
+	for _, l := range m.Ledger {
+		if !inResolve[l.File] {
+			continue
+		}
+		outcome := l.Outcome
+		if outcome == "" {
+			outcome = OutcomeKept
+		}
+		if g != nil && g.ledger != nil {
+			g.ledger.AddOnce(Disposition{File: l.File, Line: l.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
+				Raw: rawText(l.Text), Outcome: outcome, Code: l.Code, Detail: l.Detail})
+		}
+	}
 	candCache := map[int]routeCand{}
 	cand := func(si int) routeCand {
 		if cd, ok := candCache[si]; ok {
@@ -184,6 +206,7 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 			}
 			path := endpointFactPath(f)
 			sawUnmounted := false
+			sawUnreached := ""
 			best, bestD := -1, 1<<30
 			for _, si := range sidx {
 				s := m.Sites[si]
@@ -194,6 +217,8 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				if len(cd.paths) == 0 {
 					if m.Nodes[s.Node].Sub {
 						sawUnmounted = true
+					} else if m.Nodes[s.Node].Unreached {
+						sawUnreached = unreachedWhy(m.Nodes[s.Node])
 					}
 					continue
 				}
@@ -222,6 +247,10 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				}
 			}
 			if best < 0 {
+				if sawUnreached != "" && !sawUnmounted {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpUnreached, sawUnreached)
+					continue
+				}
 				if sawUnmounted {
 					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteUnmounted, "the only site that backs the endpoint lives in a sub-router nothing mounts")
 					continue
@@ -249,7 +278,15 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 						nf.Reason = ""
 					}
 					first = false
-					if cd.paths[ci] != path || len(cd.sites[ci]) > 0 {
+					target, evid, kept := cd.paths[ci], cd.sites[ci], false
+					if target != path {
+						if ev, ok := g.claimExtends(comp, fp, path, target, evid); ok {
+							// the claim says more than the composition and the code shows the extra segments: its path stands
+							g.noteFact(StagePrecision, fp, f, OutcomeKept, CodeEpClaimPrefix, path+" over the composed "+target)
+							target, evid, kept = path, append(append([]PrefixSite{}, ev...), evid...), true
+						}
+					}
+					if target != path || len(evid) > 0 {
 						// what the file itself shows: the model's path when it is the site's own, else the site's
 						nf.InFilePath = path
 						// the model's own spelling stands when it has the shape of the in-file path (a version token the
@@ -257,17 +294,17 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 						if ms, is := routeSegs(path), routeSegs(cd.in[ci]); strings.Join(ms, "/") != strings.Join(is, "/") && len(ms) != len(is) {
 							nf.InFilePath = cd.in[ci]
 						}
-						nf.Target = cd.paths[ci]
+						nf.Target = target
 						if nf.To != "" && !strings.HasPrefix(f.Target, "/") && f.Target == "" {
-							nf.To = cd.paths[ci]
+							nf.To = target
 						}
-						nf.PrefixSites = append(append([]PrefixSite{}, f.PrefixSites...), dedupSites(cd.sites[ci])...)
-						if len(nf.PrefixSites) == 0 || cd.paths[ci] == path {
+						nf.PrefixSites = append(append([]PrefixSite{}, f.PrefixSites...), dedupSites(evid)...)
+						if len(nf.PrefixSites) == 0 || target == path && !kept {
 							nf.PrefixSites = nil
 							nf.InFilePath = ""
 						}
-						if cd.paths[ci] != path {
-							g.noteFact(StagePrecision, fp, f, OutcomeRewritten, CodeRouteComposed, path+" -> "+cd.paths[ci])
+						if target != path {
+							g.noteFact(StagePrecision, fp, f, OutcomeRewritten, CodeRouteComposed, path+" -> "+target)
 						}
 					}
 					out = append(out, nf)
@@ -375,6 +412,19 @@ func (g *Graph) dropDocumentedRoutes(fp string, facts []Fact, m *RouteModel, can
 	var served map[string][][]string // verb -> segments of every composed route
 	var out []Fact
 	dropped := false
+	isDoc, unitCode := g.documentFile(fp, m), false
+	if isDoc {
+		unitCode = m.UnitHasSites(m.UnitOf(fp))
+	}
+	confirmed := func(f Fact) bool {
+		claim := routeSegs(endpointFactPath(f))
+		for _, all := range served[strings.ToUpper(strings.TrimSpace(f.Method))] {
+			if segsMatch(claim, all) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, f := range facts {
 		if f.Kind != "endpoint" || f.Origin == configUseOrigin || !httpPrefixable(f.Method) {
 			out = append(out, f)
@@ -405,6 +455,12 @@ func (g *Graph) dropDocumentedRoutes(fp string, facts []Fact, m *RouteModel, can
 		}
 		if hit {
 			g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteDocumented, "the code serves this route under a longer path; the document states it without its prefixes")
+			dropped = true
+			continue
+		}
+		// a document of a unit whose code registers routes only confirms a route the code serves (spec W8 C3)
+		if isDoc && unitCode && !confirmed(f) {
+			g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpDocOnly, "the unit's code registers routes and none of them is this one")
 			dropped = true
 			continue
 		}
@@ -536,4 +592,37 @@ func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID strin
 		n++
 	}
 	return n
+}
+
+// unreachedWhy says why no root reaches a scope.
+func unreachedWhy(n RouteNode) string {
+	if n.ParamFn {
+		return "the routes are registered on a parameter of " + n.Name + " and nothing calls it"
+	}
+	return "the value " + n.Name + " is made by " + n.Ctor + ", which also makes values that are mounted, and nothing mounts this one"
+}
+
+// documentFile says a file is a document (a specification, a README), not code and not a gateway's route table.
+func (g *Graph) documentFile(fp string, m *RouteModel) bool {
+	switch strings.ToLower(fp[strings.LastIndex(fp, ".")+1:]) {
+	case "yaml", "yml", "json", "md", "mdx", "rst", "adoc", "txt":
+	default:
+		return false
+	}
+	if c := g.domainConfig; c != nil {
+		for _, r := range c.Routes {
+			if r.File == fp {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// segsMatch says a documented route is a served one: the same segments, or under a served wildcard (`/x/*`).
+func segsMatch(claim, served []string) bool {
+	if n := len(served); n > 0 && (served[n-1] == "*" || served[n-1] == "**") {
+		return len(claim) >= n-1 && strings.Join(claim[:n-1], "/") == strings.Join(served[:n-1], "/")
+	}
+	return strings.Join(claim, "/") == strings.Join(served, "/")
 }

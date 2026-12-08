@@ -777,8 +777,12 @@ func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {
 		}
 	}
 	if grades["ghost-events"]["unverified"] != 2 || grades["orders"]["unverified"] != 1 ||
-		grades["orders"]["verified"] != 1 || grades["supportChannel(id)"]["unsupported"] != 1 {
-		t.Errorf("expected active unsupported, supported and computed channel evidence, got %v", grades)
+		grades["orders"]["verified"] != 1 {
+		t.Errorf("expected active unsupported and supported channel evidence, got %v", grades)
+	}
+	// a channel the model names by a call expression is no name (spec W8 H): no evidence, no node
+	if len(grades["supportChannel(id)"]) != 0 {
+		t.Errorf("a call expression is no channel name, got %v", grades["supportChannel(id)"])
 	}
 	if !astVerified {
 		t.Error("structurally extracted channel evidence should keep its grade")

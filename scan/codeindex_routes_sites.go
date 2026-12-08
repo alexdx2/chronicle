@@ -50,8 +50,15 @@ func (b *routeBuilder) slashless(rf *routeFile, c lexis.Call, p *graph.RoutePath
 	if p == nil || p.Expr || p.Text == "" || !b.lx.RouteWord("slashless_exts", strings.ToLower(path.Ext(rf.path))) || len(c.Args) < 1 {
 		return false
 	}
-	if len(c.Callee) >= 2 && !b.lx.RouteWord("route_receivers", c.Callee[len(c.Callee)-2]) {
-		return false
+	// a path with no slash is a path when a handler follows it (`Route::post('a/b', [C::class, 'm'])`, `get "up" => ..`)
+	if len(c.Callee) >= 2 {
+		handler := false
+		for _, a := range c.Args[1:] {
+			handler = handler || a.Fn || b.isCallablePair(rf, a)
+		}
+		if !handler {
+			return false
+		}
 	}
 	return slashlessRe.MatchString(p.Text)
 }
@@ -173,4 +180,14 @@ func (b *routeBuilder) expandTokens(rf *routeFile, p *graph.RoutePath, typeScope
 		}
 		p.Text = strings.ReplaceAll(p.Text, tk.Token, val)
 	}
+}
+
+// isCallablePair says an argument is `[Target, 'method']`: a name and the string that names its method, the
+// shape of a handler written as a list (an options array has no name first and no pairs of its own).
+func (b *routeBuilder) isCallablePair(rf *routeFile, a lexis.Arg) bool {
+	if len(a.Items) != 2 || len(a.Items[0].Pairs) > 0 || a.Items[0].Str >= 0 || a.Items[1].Str < 0 {
+		return false
+	}
+	_, ok := lexis.ParseRef(a.Items[0].Text, rf.f.Family)
+	return ok
 }

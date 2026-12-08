@@ -181,7 +181,7 @@ func TestRouteRows(t *testing.T) {
 			t.Errorf("RouteVerbOfAnnot(%s) = %q, want none", r.lookalike, got)
 		}
 	}
-	for _, w := range []string{"use", "nest", "Group", "route"} {
+	for _, w := range []string{"use", "nest", "register", "route"} {
 		if !lx.RouteWord("mount_callers", w) {
 			t.Errorf("%s should mount", w)
 		}
@@ -283,5 +283,18 @@ func TestConfigDocsAndSkipDirs(t *testing.T) {
 	}
 	if !lx.OperationMethod("Query") || lx.OperationMethod("GET") {
 		t.Error("operation methods")
+	}
+}
+
+func TestPrefixNames(t *testing.T) {
+	lx := Default()
+	for name, want := range map[string]bool{
+		"prefix": true, "url_prefix": true, "basePath": true, "base_path": true, "root-path": true, "rootPath": true,
+		"UsePathBase": true, "setGlobalPrefix": true, "contextPath": true, "mountPoint": true, "path": true,
+		"routing": false, "handler": false, "baseline": false, "pathology": false, "url": false,
+	} {
+		if got := lx.PrefixName(name); got != want {
+			t.Errorf("PrefixName(%q) = %v, want %v (tokens %v)", name, got, want, NameTokens(name))
+		}
 	}
 }

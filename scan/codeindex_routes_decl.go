@@ -19,6 +19,10 @@ import (
 // as registrations made on recv, the way the call `recv.verb("/x", f)` is.
 func (b *routeBuilder) decoratorSites(rf *routeFile) {
 	for _, a := range rf.f.Annots {
+		if a.Target >= 0 && a.Target < len(rf.f.Scopes) && !strings.Contains(a.Name, ".") {
+			b.freeFuncSite(rf, a)
+			continue
+		}
 		if !strings.Contains(a.Name, ".") || a.Target < 0 || a.Target >= len(rf.f.Scopes) {
 			continue
 		}
@@ -120,7 +124,7 @@ func (b *routeBuilder) moduleRouters() {
 		}
 		for _, v := range b.varsOf[n.File] {
 			if _, inFunc := b.varFunc[v]; !inFunc && b.nodeUsed(v) && len(b.incoming(v)) == 0 {
-				b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: ni, To: v})
+				b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: ni, To: v, Via: true})
 			}
 		}
 	}
@@ -131,8 +135,9 @@ var rootOffRe = regexp.MustCompile(`=\s*False`)
 // rootRoute: a router created by a root_routers constructor serves a route of its own at its root.
 func (b *routeBuilder) rootRoute(rf *routeFile, a lexis.Assign) {
 	vs := b.lx.Routes.ResourceTypes
-	for _, c := range rf.f.Calls {
-		if c.Decl || c.Off < a.ExprOff || c.Off >= a.ExprOff+len(a.Expr) || !b.lx.RouteWord("root_routers", c.Name()) {
+	for _, ci := range rf.callsIn(a.ExprOff, a.ExprOff+len(a.Expr)) {
+		c := &rf.f.Calls[ci]
+		if c.Decl || !b.lx.RouteWord("root_routers", c.Name()) {
 			continue
 		}
 		off := false
@@ -308,4 +313,20 @@ func isTrueLiteral(text string, spellings []string) bool {
 		t = strings.TrimSpace(t[i+1:])
 	}
 	return hasKey(spellings, t)
+}
+
+// freeFuncSite reads a verb decorator on a function that lives outside any type (`@get("/ping")`): the function
+// is the scope of its own route, served where it stands and under whatever mounts the function (spec W8 B6).
+func (b *routeBuilder) freeFuncSite(rf *routeFile, a lexis.Annot) {
+	sc := rf.f.Scopes[a.Target]
+	verb := b.lx.RouteVerbOfAnnot(a.Name)
+	if sc.Kind != lexis.ScopeFunc || verb == "" || rf.enclosing(sc.Parent, lexis.ScopeType) >= 0 || len(a.Args) == 0 {
+		return
+	}
+	p := b.annotPath(rf, a)
+	if p == nil {
+		return
+	}
+	b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: a.Line, Text: rf.lineText(a.Line), Node: b.funcNode(rf, a.Target),
+		Verbs: []string{verb}, Local: p, Registrar: a.Name, Annot: a.Name})
 }

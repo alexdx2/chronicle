@@ -87,7 +87,20 @@ type Arg struct {
 	Text     string
 	Name     string // keyword / named argument: `name=v`, `name: v`
 	Str      int    // index into File.Strs when the value is exactly one literal, else -1
+	// Lambda is the scope id when the argument is a lambda, closure or function literal with a
+	// brace body (or a block that is the argument), else -1. Fn says the argument is a function
+	// literal at all; FnParams are its parameter names and [BodyOff, BodyEnd) the byte span of
+	// its body (also for an expression body, which has no scope).
+	Lambda           int
+	Fn               bool
+	FnParams         []string
+	BodyOff, BodyEnd int
+	Items            []Arg  // elements of a list/array/tuple literal argument
+	Pairs            []Pair // entries of a map/dict/hash/object literal; `"k" => v` makes one pair
 }
+
+// Pair is one `key: value` entry of a map literal.
+type Pair struct{ Key, Val Arg }
 
 // Call is a call expression `callee(args)`.
 type Call struct {
@@ -99,6 +112,8 @@ type Call struct {
 	End     int  // offset after the closing parenthesis
 	Scope   int  // innermost scope id
 	Chained bool // the receiver is itself a call or an index: `a(x).b(y)`
+	Recv    int  // index in File.Calls of the call this one is chained on (`a(x).b(y)`: b.Recv = a), -1
+	Block   int  // scope id of a trailing block or lambda (`f(x) { }`, `f(x) do .. end`), -1
 	Decl    bool // a declaration that looks like a call: `fun get(id: Int)`, `String get(int id) {`
 }
 
@@ -148,6 +163,7 @@ type Scope struct {
 type Assign struct {
 	Name    string
 	Recv    string // `self`, `this` or another receiver of `a.b = x`
+	Root    string // the first name of the target `a.b.c = x`: a
 	Kind    string // decl | assign | member
 	Expr    string // the right-hand side as written
 	ExprOff int
@@ -220,6 +236,14 @@ func (f *File) LineText(n int) string {
 		b = a + MaxLineText
 	}
 	return strings.TrimSpace(string(f.Src[a:b]))
+}
+
+// LineStartOffset returns the byte offset where a 1-based line starts, -1 past the last line.
+func (f *File) LineStartOffset(n int) int {
+	if f == nil || n < 1 || n > len(f.lineStart) {
+		return -1
+	}
+	return f.lineStart[n-1]
 }
 
 // LineEnd returns the byte offset just after line n (its newline included), clipped to the source.

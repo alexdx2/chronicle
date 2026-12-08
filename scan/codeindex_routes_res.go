@@ -156,39 +156,6 @@ func (b *routeBuilder) resourceCall(rf *routeFile, c lexis.Call) (int, bool) {
 	return node, true
 }
 
-// chainHeadPrefix finds the prefix a chained call gets from a prefix_head_calls call before it in its chain.
-func (b *routeBuilder) chainHeadPrefix(rf *routeFile, c lexis.Call) *graph.RoutePath {
-	if !c.Chained {
-		return nil
-	}
-	pos := c.Off - 1
-	for depth := 0; depth < 8; depth++ {
-		for pos >= 0 && strings.IndexByte(" \t\r\n.-?>", rf.raw[pos]) >= 0 {
-			pos--
-		}
-		if pos < 0 {
-			return nil
-		}
-		var prev *lexis.Call
-		for i := range rf.f.Calls {
-			if rf.f.Calls[i].End == pos+1 {
-				prev = &rf.f.Calls[i]
-			}
-		}
-		if prev == nil {
-			return nil
-		}
-		if b.lx.RouteWord("prefix_head_calls", prev.Name()) && len(prev.Args) > 0 {
-			if p := b.pathOfArg(rf, prev.Args[0]); p != nil && !p.Expr {
-				return p
-			}
-			return nil
-		}
-		pos = prev.Off - 1
-	}
-	return nil
-}
-
 // routeFilesOf lists the repository files that end with a path written in an argument (`__DIR__.'/../routes/api.php'`).
 func (b *routeBuilder) routeFilesOf(from, text string) []string {
 	ms := quotedAny.FindAllStringSubmatch(text, -1)

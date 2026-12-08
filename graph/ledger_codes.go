@@ -129,3 +129,23 @@ const (
 	CodeBindSelf         = "W7-BIND-SELF"          // a binding of a unit to itself: no edge
 	CodeBindUntrackedEnv = "W7-BIND-UNTRACKED-ENV" // a .env that exists on disk but is not in scope (untracked): its values are not read
 )
+
+// Round W8: routes, calls and channels read from structure and data flow (spec W8).
+const (
+	CodeMountAmbiguous   = "W8-MOUNT-AMBIGUOUS"      // a mount whose prefix is two different paths, or a type with several prefix members: no prefix applied
+	CodePrefixEnvAmbig   = "W8-PREFIX-ENV-AMBIGUOUS" // a prefix read from an environment variable that has several different values: none applied
+	CodeEpUnreached      = "W8-EP-UNREACHED"         // an endpoint claim matched to a site no root reaches through mounts and calls: it serves nothing
+	CodeReachNoRoot      = "W8-REACH-NO-ROOT"        // a unit with registration sites and no root: everything stays served
+	CodeEpClaimPrefix    = "W8-EP-CLAIM-PREFIX"      // a claim whose path is longer than the composed one by segments the code shows: the claim's path stands
+	CodeEpDocOnly        = "W8-EP-DOC-ONLY"          // an endpoint claim from a document, in a unit whose code registers routes: it only confirms a route
+	CodeCallFlowSink     = "W8-CALL-FLOW-SINK"       // a call of code outside the repository that receives an address and whose result is used: a request sink
+	CodeValNoEntry       = "W8-VAL-NO-ENTRY"         // a table indexed by a key it has no entry for: the address is unknown
+	CodeDeadBranch       = "W8-DEAD-BRANCH"          // code after an early exit guarded by a constant, or the body of a constant-false branch: no call or route is read there
+	CodeCallReanchor     = "W8-CALL-REANCHOR"        // a model call claim made on the declaration of a client value moved to the calls made on that value
+	CodeCallDeclOnly     = "W8-CALL-DECL-ONLY"       // a model call claim on the declaration of a client value that makes no call: dropped
+	CodeCallForward      = "W8-CALL-FORWARD"         // a route handler passes its request to a sink whose address ends with a value read from it: a forwarded request (ANY or the route's verbs, path + /*)
+	CodeCallForwardNamed = "W8-CALL-FORWARD-NAMED"   // a handler's call whose address ends with the read of a named parameter of its route: an ordinary call, not a forwarded request
+	CodeCallFlowNotHTTP  = "W8-CALL-FLOW-NOT-HTTP"   // a call of code outside the repository that receives a value that is no http(s) address (a connection string, a name nothing binds): no request
+	CodeChannelNoSite    = "W8-CH-NO-SITE"           // a channel claim whose name is no argument of a call of its file (or only of a call on a route handler's request or response)
+	CodeChannelExpr      = "W8-CH-EXPR"              // a channel claim whose name is a call expression, not a name
+)

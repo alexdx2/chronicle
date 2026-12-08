@@ -43,6 +43,16 @@ type RouteNode struct {
 	// registration annotation inside a type that carries none of the holder annotations): nothing
 	// registers it, so it serves nothing.
 	Inert bool
+	// Ctor is the callee that created a value node (`new Crate(..)`: Crate); Gen: made by the
+	// data-flow reader (spec W8), dropped from the model when it ends up holding nothing.
+	Ctor string
+	Gen  bool
+	// Unreached: an imperative scope no root reaches through mounts and calls (spec W8 B6): a value that
+	// the repository shows to be a part (its constructor also makes values that are mounted) or a function
+	// that registers on its parameter and nothing calls. It serves nothing until something mounts it.
+	Unreached bool
+	// ParamFn: a function whose routes are registered on one of its parameters.
+	ParamFn bool
 }
 
 // RouteSite is a place that registers a route.
@@ -84,6 +94,25 @@ type RouteMount struct {
 	Prefix   *RoutePath
 	Replace  bool
 	Site     PrefixSite
+	// Inner: the mount joins two parts of one value (a prefix link of a chain), not a mount by the
+	// code of another scope: it never makes a scope "mounted". Gen: made by the data-flow reader.
+	Inner bool
+	Gen   bool
+	// Via: the scope is reached by the place it is declared in (a router built inside a function, a router of
+	// a module that is mounted), not by a mount in the code: it does not make a scope "mounted" for the roots.
+	Via bool
+}
+
+// RouteLedger is a decision of the route reader that no model claim carries: it reaches the ledger
+// when the model is applied (spec W8).
+type RouteLedger struct {
+	File   string
+	Line   int
+	Text   string
+	Code   string
+	Detail string
+	// Outcome is what the decision did (Kept when empty).
+	Outcome string
 }
 
 // RouteModel is what the scan read of the routes of a repository.
@@ -91,6 +120,9 @@ type RouteModel struct {
 	Nodes  []RouteNode
 	Sites  []RouteSite
 	Mounts []RouteMount
+	Ledger []RouteLedger
+	// UnitDirs are the directories of the repository's units (modules); a file belongs to the deepest one above it.
+	UnitDirs []string
 
 	in      map[int][]int
 	byFile  map[string][]int
@@ -152,8 +184,17 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 	n := m.Nodes[node]
 	ownSegs, ownSites, ownOK := c.resolve(n.Own, n.OwnSite)
 	var out []RootChain
+	realMount := false
+	for _, mi := range m.in[node] {
+		if mt := m.Mounts[mi]; !mt.Via && mt.From != node {
+			realMount = true
+		}
+	}
 	for _, mi := range m.in[node] {
 		mt := m.Mounts[mi]
+		if mt.Via && realMount {
+			continue // a scope that code mounts is served where it is mounted, not also where it is declared
+		}
 		if mt.From == node || mt.From >= 0 && visiting[mt.From] {
 			continue // a cycle serves nothing new
 		}
@@ -161,6 +202,11 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 		if !preOK {
 			if !mt.Prefix.Guess {
 				c.note(mt.Site.File, "the prefix of a mount ("+mt.Prefix.Text+") is not a literal; no prefix applied")
+			}
+			if c.row != nil {
+				// a prefix the value resolver reads as no path (an identifier in the position of a prefix, a
+				// parameter, an unknown call): never guessed, the mount applies none
+				c.row(mt.Site.File, mt.Site.Line, CodeMountAmbiguous, "the prefix "+mt.Prefix.Text+" reads as no path; no prefix applied")
 			}
 			preSegs, preSites = nil, nil
 		}
@@ -172,7 +218,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			}
 		}
 		for _, b := range bases {
-			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: true, Dead: b.Dead}
+			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
 			if !mt.Replace && ownOK {
 				ch.Own = ownSegs
@@ -214,6 +260,8 @@ func dedupChains(in []RootChain) []RootChain {
 type routeComposer struct {
 	res   *Resolver
 	notes func(file, reason string)
+	// row writes a decision of the composer into the ledger (spec W8); nil in tools that read no ledger
+	row   func(file string, line int, code, detail string)
 	cache map[RoutePath][]string
 }
 
@@ -320,4 +368,28 @@ func segsHaveSuffix(all, suf []string) bool {
 		}
 	}
 	return true
+}
+
+// UnitOf names the unit a file belongs to: the deepest unit directory above it ("" when none).
+func (m *RouteModel) UnitOf(file string) string {
+	best := ""
+	for _, d := range m.UnitDirs {
+		if d == "." || d == "" {
+			continue
+		}
+		if (file == d || strings.HasPrefix(file, d+"/")) && len(d) > len(best) {
+			best = d
+		}
+	}
+	return best
+}
+
+// UnitHasSites says some code route site (a server one) belongs to the unit.
+func (m *RouteModel) UnitHasSites(unit string) bool {
+	for _, s := range m.Sites {
+		if !s.Client && s.File != "" && m.UnitOf(s.File) == unit {
+			return true
+		}
+	}
+	return false
 }

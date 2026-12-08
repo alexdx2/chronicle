@@ -99,7 +99,7 @@ func (s *structure) paramNames(open int) []string {
 	}
 	var out []string
 	// the name comes before its type in these files (`r chi.Router`)
-	nameFirst := strings.HasSuffix(s.f.Path, ".go")
+	nameFirst := nameFirst(s.f.Path)
 	for _, seg := range s.splitTop(open+1, cl) {
 		name := ""
 		depth := 0
@@ -248,6 +248,33 @@ func (s *structure) classifyBrace(i int) Scope {
 		}
 		h = j
 	}
+	// a brace inside an unclosed parenthesis is an argument (a destructuring pattern, an object, a lambda
+	// body): its header starts after the last top-level comma, so the declaration the parenthesis belongs
+	// to (`function f(a, { b }) {`) is not the header of the pattern
+	for j := i - 1; j >= h; j-- {
+		if s.is(j, ")") || s.is(j, "]") {
+			if m := s.match[j]; m >= h && m < j {
+				j = m
+			}
+			continue
+		}
+		if s.is(j, "(") && s.match[j] > i {
+			h = j + 1
+			for q := i - 1; q >= h; q-- {
+				if s.is(q, ")") || s.is(q, "]") {
+					if m := s.match[q]; m >= h && m < q {
+						q = m
+					}
+					continue
+				}
+				if s.is(q, ",") {
+					h = q + 1
+					break
+				}
+			}
+			break
+		}
+	}
 	// 1. a type declaration
 	for k := h; k < i; k++ {
 		tk := s.t[k]
@@ -310,7 +337,7 @@ func (s *structure) classifyBrace(i int) Scope {
 		open := -1
 		name := ""
 		nameTok := -1
-		if s.is(n, "(") && s.match[n] > 0 && s.match[n]+1 < i { // Go receiver: func (r *T) Name(
+		if nameFirst(s.f.Path) && s.is(n, "(") && s.match[n] > 0 && s.match[n]+1 < i { // Go receiver: func (r *T) Name(
 			if nm, ok := s.ident(s.match[n] + 1); ok && s.is(s.match[n]+2, "(") {
 				name, nameTok, open = nm, s.match[n]+1, s.match[n]+2
 			}
@@ -581,11 +608,11 @@ func (s *structure) calls() {
 		if i > 0 && s.is(i-1, "@") { // an annotation, read by annots()
 			continue
 		}
-		c := Call{Line: tk.Line, EndLine: s.t[cl].Line, Off: tk.Off, End: s.t[cl].End, Scope: s.tokScope[i]}
+		c := Call{Line: tk.Line, EndLine: s.t[cl].Line, Off: tk.Off, End: s.t[cl].End, Scope: s.tokScope[i], Recv: -1, Block: -1}
 		// receiver chain
 		chain := []string{tk.Text}
 		j := i
-		for j >= 2 && (s.is(j-1, ".") || s.is(j-1, "::") || s.is(j-1, "->") || s.is(j-1, "?.")) {
+		for j >= 2 && (s.is(j-1, ".") || s.is(j-1, "::") || (s.is(j-1, "->") && s.memberArrow()) || s.is(j-1, "?.")) {
 			if nm, ok := s.ident(j - 2); ok {
 				chain = append([]string{nm}, chain...)
 				j -= 2
@@ -617,6 +644,10 @@ func (s *structure) calls() {
 			}
 		}
 		c.Args = s.args(op, cl)
+		c.Block = s.blockOf(cl+1, c)
+		if c.Block >= 0 {
+			s.blockParams(cl+1, c.Block)
+		}
 		s.f.Calls = append(s.f.Calls, c)
 	}
 	if syn, ok := s.lx.Syntax(s.fam); ok && syn.CommandCalls {
@@ -626,6 +657,7 @@ func (s *structure) calls() {
 		s.blockCalls()
 	}
 	sort.SliceStable(s.f.Calls, func(a, b int) bool { return s.f.Calls[a].Off < s.f.Calls[b].Off })
+	s.chainLinks()
 }
 
 // blockCalls reads the calls that are only a trailing block: `name { }`, `recv.name { }`,
@@ -663,7 +695,9 @@ func (s *structure) blockCalls() {
 				continue // `class Foo {`, `object : Bar {`: the word is part of a declaration head
 			}
 		}
-		c := Call{Callee: []string{tk.Text}, Chained: chained, Line: tk.Line, EndLine: s.t[s.match[i+1]].Line, Off: tk.Off, End: s.t[i+1].End, Scope: s.tokScope[i]}
+		c := Call{Callee: []string{tk.Text}, Chained: chained, Line: tk.Line, EndLine: s.t[s.match[i+1]].Line, Off: tk.Off, End: s.t[i+1].End, Scope: s.tokScope[i], Recv: -1, Block: -1}
+		c.Block = s.blockScopeAt(i + 1)
+		s.blockParams(i+1, c.Block)
 		if len(chain) > 1 {
 			c.Callee = chain
 			c.Off, c.Line = s.t[j].Off, s.t[j].Line
@@ -671,7 +705,7 @@ func (s *structure) blockCalls() {
 		if recv >= 0 {
 			rt := s.t[recv]
 			c.Off, c.Line = rt.Off, rt.Line
-			c.Args = []Arg{{Off: rt.Off, End: rt.End, Line: rt.Line, Text: string(s.f.Src[rt.Off:rt.End]), Str: rt.Str}}
+			c.Args = []Arg{{Off: rt.Off, End: rt.End, Line: rt.Line, Text: string(s.f.Src[rt.Off:rt.End]), Str: rt.Str, Lambda: -1}}
 		}
 		s.f.Calls = append(s.f.Calls, c)
 	}
@@ -721,15 +755,21 @@ func (s *structure) commandCalls() {
 			}
 			end = k + 1
 		}
-		c := Call{Callee: chain, Line: tk.Line, Off: tk.Off, Scope: s.tokScope[i]}
+		c := Call{Callee: chain, Line: tk.Line, Off: tk.Off, Scope: s.tokScope[i], Recv: -1, Block: -1}
 		if nt.Kind == Ident && nt.Text == "do" {
 			c.EndLine, c.End = nt.Line, s.t[j].End
+			c.Block = s.blockOf(n, c)
+			s.blockParams(n, c.Block)
 		} else {
 			if end <= n {
 				continue
 			}
 			c.Args = s.args(j, end)
 			c.EndLine, c.End = s.t[end-1].Line, s.t[end-1].End
+			if end < len(s.t) && s.t[end].Kind == Ident && s.t[end].Text == "do" {
+				c.Block = s.blockOf(end, c)
+				s.blockParams(end, c.Block)
+			}
 		}
 		s.f.Calls = append(s.f.Calls, c)
 	}
@@ -795,7 +835,7 @@ func (s *structure) args(open, cl int) []Arg {
 			break
 		}
 		a, b := seg[0], seg[1]
-		arg := Arg{Off: s.t[a].Off, End: s.t[b-1].End, Line: s.t[a].Line, Str: -1}
+		arg := Arg{Off: s.t[a].Off, End: s.t[b-1].End, Line: s.t[a].Line, Str: -1, Lambda: -1}
 		arg.Text = s.argText(arg.Off, arg.End)
 		v := a
 		if nm, ok := s.ident(a); ok && b-a > 1 && (s.is(a+1, "=") || (s.is(a+1, ":") && !s.is(a+1, "::"))) {
@@ -805,6 +845,7 @@ func (s *structure) args(open, cl int) []Arg {
 		if v < b && b-v == 1 && s.t[v].Kind == Str {
 			arg.Str = s.t[v].Str
 		}
+		s.decorate(&arg, a, b, 0)
 		out = append(out, arg)
 	}
 	return out
@@ -937,11 +978,28 @@ func (s *structure) stmtStart(i int) bool {
 	if p.Kind == Punct && (p.Text == ";" || p.Text == "{" || p.Text == "}") {
 		return true
 	}
+	if p.Kind == Op && p.Text == "->" && p.Line < s.t[i].Line && s.lambdaHeader(i-1) {
+		return true
+	}
 	if p.Line < s.t[i].Line && (p.Kind == Punct && p.Text == ":" || !((p.Kind == Punct || p.Kind == Op) && contOps[p.Text])) {
 		return true
 	}
 	if p.Kind == Punct && p.Text == "," && s.f.Scopes[s.tokScope[i]].Kind == ScopeObject {
 		return true
+	}
+	return false
+}
+
+// lambdaHeader says the arrow at token k closes a block header: `{ a, b ->` on one line.
+func (s *structure) lambdaHeader(k int) bool {
+	for m := k - 1; m >= 0 && s.t[m].Line == s.t[k].Line; m-- {
+		switch {
+		case s.t[m].Kind == Ident || s.is(m, ","):
+		case s.is(m, "{"):
+			return true
+		default:
+			return false
+		}
 	}
 	return false
 }
@@ -1042,6 +1100,9 @@ func (s *structure) assigns() {
 			continue
 		}
 		a.Name = s.t[nameIdx].Text
+		if len(idents) > 1 && !hasColon {
+			a.Root = idents[0]
+		}
 		if nameIdx-2 >= k && (s.is(nameIdx-1, ".") || s.is(nameIdx-1, "->") || s.is(nameIdx-1, "::") || s.is(nameIdx-1, "?.")) {
 			if rc, ok := s.ident(nameIdx - 2); ok {
 				a.Recv = rc
@@ -1303,4 +1364,13 @@ func (s *structure) useStmt(i int) {
 		}
 	}
 	s.f.Imports = append(s.f.Imports, im)
+}
+
+// nameFirst: the file writes a parameter's name before its type and has receivers (Go).
+func nameFirst(path string) bool { return strings.HasSuffix(path, ".go") }
+
+// memberArrow says `->` selects a member in the family (PHP `$a->b`); elsewhere it opens a lambda body.
+func (s *structure) memberArrow() bool {
+	syn, ok := s.lx.Syntax(s.fam)
+	return ok && syn.MemberArrow
 }

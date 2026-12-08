@@ -42,6 +42,7 @@ const (
 	PartEnv                     // an environment variable (Default: the literal default)
 	PartKey                     // a config key no file of the repository binds
 	PartEntry                   // a config entry of the table (Text: its address)
+	PartIndex                   // a keyed table indexed by a parameter: Text the table, Key the parameter, Table where it is written
 )
 
 // Part is one piece of a Value.
@@ -49,6 +50,10 @@ type Part struct {
 	Kind    PartKind
 	Text    string
 	Default string
+	// Key and Table: a PartIndex is `table[key]` where key is a parameter a caller fills in; a wrapper summary
+	// resolves it with the caller's literal (tableEntry).
+	Key   string
+	Table PrefixSite
 }
 
 // ValueNote is one thing the resolver could not decide, with a ledger code.
@@ -67,7 +72,7 @@ type Value struct {
 // literal, an env variable, a key, an entry), not only parameters.
 func (v Value) Bound() bool {
 	for _, p := range v.Parts {
-		if p.Kind != PartParam && p.Kind != PartUnknown {
+		if p.Kind != PartParam && p.Kind != PartUnknown && p.Kind != PartIndex {
 			return true
 		}
 	}
@@ -77,7 +82,7 @@ func (v Value) Bound() bool {
 // Known says no piece is unknown.
 func (v Value) Known() bool {
 	for _, p := range v.Parts {
-		if p.Kind == PartUnknown {
+		if p.Kind == PartUnknown || p.Kind == PartIndex {
 			return false
 		}
 	}
@@ -98,6 +103,8 @@ func (v Value) Canonical() string {
 			b.WriteString("{" + p.Text + "}")
 		case PartUnknown:
 			b.WriteString("{?}")
+		case PartIndex:
+			b.WriteString("{" + p.Text + "[" + p.Key + "]}")
 		default:
 			b.WriteString(p.Text)
 		}
@@ -861,6 +868,12 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 			return Value{Parts: []Part{{Kind: PartEnv, Text: key.Parts[0].Text}}, Sites: []PrefixSite{{File: p.c.file, Line: p.c.line}}}
 		}
 	}
+	// a zero-argument function of the same type that returns a named base (spec W8 K8)
+	if len(args) == 0 && recv == nil {
+		if v, ok := r.localBase(p.c, callee); ok {
+			return v
+		}
+	}
 	// an accessor the config pass reads (config('services.x.url'), @Value, viper-style getters)
 	if text != "" {
 		if v, ok := r.configValue(p.c, text); ok {
@@ -972,6 +985,9 @@ func (p *px) index(chain []string, key Value) Value {
 	lx := p.r.lx()
 	if _, ok := lx.DottedSuffix("env_roots", chain); ok && len(key.Parts) == 1 && key.Parts[0].Kind == PartLit {
 		return Value{Parts: []Part{{Kind: PartEnv, Text: key.Parts[0].Text}}}
+	}
+	if v, ok := p.indexTable(chain, key); ok {
+		return v
 	}
 	if len(key.Parts) == 1 && key.Parts[0].Kind == PartLit {
 		if v, ok := p.r.configValue(p.c, strings.Join(chain, ".")+`["`+key.Parts[0].Text+`"]`); ok {

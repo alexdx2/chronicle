@@ -29,6 +29,24 @@ type Syntax struct {
 	CommandCalls bool `yaml:"command_calls"`
 	// BlockCalls: a call may be only a trailing block, `name { }` or `"text".name { }` (Kotlin, Groovy, Scala DSLs).
 	BlockCalls bool `yaml:"block_calls"`
+	// PairArrow: `=>` separates a key from a value (Ruby, PHP, Elixir); elsewhere it opens a lambda body.
+	PairArrow bool `yaml:"pair_arrow"`
+	// LambdaWords: words that open an anonymous function without a declaration keyword (`lambda v: ..`).
+	LambdaWords []string `yaml:"lambda_words"`
+	// RefSeparators: what joins the segments of a reference to a declaration (`a.b`, `a::b`, `$a->b`, `A\B`).
+	RefSeparators []string `yaml:"ref_separators"`
+	// RefLeaders: what may stand before a reference without being part of it (`&f`, `$x`, `\A`, `::f`, `@x`).
+	RefLeaders []string `yaml:"ref_leaders"`
+	// NewPrefix: the word that builds a value before its type (`new A(..)`); NewMember: the member that builds
+	// one after it (`A.new`, `A::new`).
+	NewPrefix []string `yaml:"new_prefix"`
+	NewMember []string `yaml:"new_member"`
+	// BlockWords: a word that opens a block handed to the call before it (`f(x) do ... end`).
+	BlockWords []string `yaml:"block_words"`
+	// MemberArrow: `->` selects a member (`$a->b`); elsewhere it opens a lambda body (`x -> ..`).
+	MemberArrow bool `yaml:"member_arrow"`
+	// SelfWords: the names of the receiver a method gets implicitly (`self`, `this`, `cls`, `$this`).
+	SelfWords []string `yaml:"self_words"`
 }
 
 // Families maps files to a family name.
@@ -312,6 +330,7 @@ type Lexicon struct {
 	Values          Values           `yaml:"values"`
 	Calls           Calls            `yaml:"calls"`
 	Routes          Routes           `yaml:"routes"`
+	Concepts        Concepts         `yaml:"concepts"`
 	DeployEnvForms  DeployEnvForms   `yaml:"deploy_env_forms"`
 	DeployUnitKeys  DeployUnitKeys   `yaml:"deploy_unit_keys"`
 	SeedSourceExts  []string         `yaml:"seed_source_exts"`
@@ -322,6 +341,69 @@ type Lexicon struct {
 	blockNon                            map[string]bool
 	valSets                             map[string]map[string]bool
 	importRule                          map[string]int
+}
+
+// Concepts are generic words of the code that stand for an idea, not for a framework.
+type Concepts struct {
+	// PrefixWords: a name with one of these tokens (camelCase, snake_case, kebab-case split) holds the
+	// path every route below some scope is served under: url_prefix, basePath, root_path, setGlobalPrefix.
+	PrefixWords []string `yaml:"prefix_words"`
+}
+
+// PrefixName says an identifier names a path prefix: one of its tokens is a prefix word, or `path`.
+func (lx *Lexicon) PrefixName(name string) bool {
+	for _, t := range NameTokens(name) {
+		if t == "path" {
+			return true
+		}
+		for _, w := range lx.Concepts.PrefixWords {
+			if t == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PrefixCall says a callee name states a prefix by a word of its own (setMountPoint, withBasePath): a token of the
+// name is a prefix word. `path` alone does not (it names a route, not a scope).
+func (lx *Lexicon) PrefixCall(name string) bool {
+	for _, t := range NameTokens(name) {
+		for _, w := range lx.Concepts.PrefixWords {
+			if t == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NameTokens splits an identifier at case changes, underscores, dashes and dots, lower-cased.
+func NameTokens(name string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	rs := []rune(name)
+	for i, r := range rs {
+		switch {
+		case r == '_' || r == '-' || r == '.' || r == '$' || r == ' ' || r == '@':
+			flush()
+		case r >= 'A' && r <= 'Z':
+			if len(cur) > 0 && (!(rs[i-1] >= 'A' && rs[i-1] <= 'Z') || i+1 < len(rs) && rs[i+1] >= 'a' && rs[i+1] <= 'z') {
+				flush()
+			}
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+	}
+	flush()
+	return out
 }
 
 // ImportRuleOf returns the import rule that governs a file, its index (a
@@ -394,29 +476,7 @@ func Parse(b []byte) (*Lexicon, error) {
 			}
 		}
 	}
-	lx.funcKw, lx.typeKw, lx.ctlKw = set(lx.DeclKeywords.Func), set(lx.DeclKeywords.Type), set(lx.ControlKeywords)
-	lx.modKw, lx.impKw = set(lx.AssignModifiers), set(lx.ImportCalls)
-	lx.blockNon = set(lx.BlockNonCalls)
-	v := lx.Values
-	lx.valSets = map[string]map[string]bool{
-		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
-		"replace_methods": set(v.ReplaceMethods), "path_appenders": set(v.PathAppenders), "format_calls": set(v.FormatCalls),
-		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls), "constructor_names": set(v.ConstructorNames),
-	}
-	lx.verbOf = map[string]string{}
-	for v, names := range lx.Calls.Verbs {
-		for _, n := range names {
-			lx.verbOf[n] = strings.ToUpper(v)
-		}
-	}
-	c := lx.Calls
-	lx.callSet = map[string]map[string]bool{
-		"chain_urls": set(c.ChainURLs), "url_keys": set(c.URLKeys), "method_keys": set(c.MethodKeys),
-		"link_calls": set(c.LinkSinks.Calls), "link_assigns": set(c.LinkSinks.Assigns),
-		"base_keys": set(c.BaseSetters.Keys), "ctor_keys": set(c.BaseSetters.CtorKeys), "base_calls": set(c.BaseSetters.Calls),
-		"base_ctors": set(c.BaseSetters.Constructors), "base_clients": set(c.BaseSetters.Clients),
-		"non_client": set(c.NonClientReceivers), "non_client_lower": lowerSet(c.NonClientReceivers),
-	}
+	lx.buildSets()
 	for i := range lx.Declarations.Models {
 		r := &lx.Declarations.Models[i]
 		var err error
@@ -452,6 +512,34 @@ func Parse(b []byte) (*Lexicon, error) {
 		}
 	}
 	lx.initDeploy()
+	return &lx, nil
+}
+
+// buildSets derives the lookup tables from the rows; Stripped builds them again after emptying lists.
+func (lx *Lexicon) buildSets() {
+	lx.funcKw, lx.typeKw, lx.ctlKw = set(lx.DeclKeywords.Func), set(lx.DeclKeywords.Type), set(lx.ControlKeywords)
+	lx.modKw, lx.impKw = set(lx.AssignModifiers), set(lx.ImportCalls)
+	lx.blockNon = set(lx.BlockNonCalls)
+	v := lx.Values
+	lx.valSets = map[string]map[string]bool{
+		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
+		"replace_methods": set(v.ReplaceMethods), "path_appenders": set(v.PathAppenders), "format_calls": set(v.FormatCalls),
+		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls), "constructor_names": set(v.ConstructorNames),
+	}
+	lx.verbOf = map[string]string{}
+	for v, names := range lx.Calls.Verbs {
+		for _, n := range names {
+			lx.verbOf[n] = strings.ToUpper(v)
+		}
+	}
+	c := lx.Calls
+	lx.callSet = map[string]map[string]bool{
+		"chain_urls": set(c.ChainURLs), "url_keys": set(c.URLKeys), "method_keys": set(c.MethodKeys),
+		"link_calls": set(c.LinkSinks.Calls), "link_assigns": set(c.LinkSinks.Assigns),
+		"base_keys": set(c.BaseSetters.Keys), "ctor_keys": set(c.BaseSetters.CtorKeys), "base_calls": set(c.BaseSetters.Calls),
+		"base_ctors": set(c.BaseSetters.Constructors), "base_clients": set(c.BaseSetters.Clients),
+		"non_client": set(c.NonClientReceivers), "non_client_lower": lowerSet(c.NonClientReceivers),
+	}
 	r := &lx.Routes
 	r.sets = map[string]map[string]bool{
 		"engine_exts": set(r.EngineExts), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),
@@ -474,7 +562,6 @@ func Parse(b []byte) (*Lexicon, error) {
 			r.verbMeth[w] = strings.ToUpper(v)
 		}
 	}
-	return &lx, nil
 }
 
 // VerbOf returns the HTTP verb a callee name states ("" when it states none).
@@ -516,6 +603,7 @@ func set(xs []string) map[string]bool {
 }
 
 var (
+	forTest     *Lexicon
 	defaultOnce sync.Once
 	defaultLx   *Lexicon
 	defaultErr  error
@@ -524,6 +612,9 @@ var (
 // Default is the embedded lexicon. It panics only if the shipped file is
 // broken, which the tests of this package catch.
 func Default() *Lexicon {
+	if forTest != nil {
+		return forTest
+	}
 	defaultOnce.Do(func() { defaultLx, defaultErr = Parse(builtin.LexiconYAML) })
 	if defaultErr != nil {
 		panic(defaultErr)
@@ -549,6 +640,16 @@ func (lx *Lexicon) FamilyOf(p string) string {
 func (lx *Lexicon) Syntax(family string) (Syntax, bool) {
 	s, ok := lx.FamiliesSyntax[family]
 	return s, ok
+}
+
+// HasWord says w is one of the words.
+func HasWord(words []string, w string) bool {
+	for _, x := range words {
+		if x == w {
+			return true
+		}
+	}
+	return false
 }
 
 // IsFuncKeyword, IsTypeKeyword and IsControlKeyword classify an identifier.
@@ -595,6 +696,18 @@ func (lx *Lexicon) IsTestPath(p string) bool {
 			if strings.HasSuffix(base, mid+ext) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// TestName says a word of a name (a module, a function, an annotation) is one that marks test code: the
+// words the test paths rows list as directories (`tests`, `spec`).
+func (lx *Lexicon) TestName(word string) bool {
+	l := strings.ToLower(word)
+	for _, s := range lx.TestPaths.DirExact {
+		if l == s {
+			return true
 		}
 	}
 	return false

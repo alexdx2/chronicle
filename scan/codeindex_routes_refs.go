@@ -274,6 +274,7 @@ func (b *routeBuilder) moduleVarNode(file, name string) int {
 	}
 	id := b.node(key, graph.RouteNode{File: file, Kind: "var", Name: name})
 	b.varsOf[file] = append(b.varsOf[file], id)
+	b.varScope[id] = 0
 	return id
 }
 

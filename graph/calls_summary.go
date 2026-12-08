@@ -44,6 +44,7 @@ func (g *Graph) allSites(file string) []*CallSite {
 	}
 	out = append(out, g.derived[file]...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Line < out[j].Line })
+	g.applyForwarding(file, out)
 	return out
 }
 
@@ -194,6 +195,14 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 	site := &CallSite{File: cc.File, Line: cc.Line, Kind: "summary", Method: method, Scope: cc.Scope,
 		Text: clipText(lineText(cf, cc.Line)), Func: "", Recv: ""}
 	site.Func, site.Params = enclosingFunc(cf, cc.Scope)
+	// the names the call passes in place of the ones the sink received whole (K4)
+	for _, id := range sm.site.argIdents {
+		if arg, ok := argFor(call, sm.params, id); ok && plainNameRe.MatchString(strings.TrimSpace(arg)) {
+			site.argIdents = append(site.argIdents, strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(arg), "this."), "self."), "@"))
+		}
+	}
+	site.endsRead = sm.site.endsRead
+	site.readKey = sm.site.readKey
 	if sm.site.Kind == "wrapper" {
 		site.Kind = "wrapper"
 	}
@@ -201,6 +210,19 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 	url := Value{Sites: sm.site.URL.Sites, Entry: sm.site.URL.Entry}
 	generatedSink := cfs != nil && g.callSites(sm.site.File).generated
 	for _, p := range sm.site.URL.Parts {
+		if p.Kind == PartIndex && !generatedSink {
+			// a keyed table indexed by a parameter: the caller's literal picks the entry
+			if arg, ok := argFor(call, sm.params, p.Key); ok {
+				if kv := res.Resolve(cc.File, unwrapURL(arg), cc.Line); len(kv.Parts) == 1 && kv.Parts[0].Kind == PartLit {
+					ev := res.tableEntryAt(p, kv.Parts[0].Text)
+					url = appendValue(url, ev)
+					g.noteValueNotes(cc.File, cc.Line, ev)
+					continue
+				}
+			}
+			url.Parts = append(url.Parts, Part{Kind: PartUnknown})
+			continue
+		}
 		if p.Kind != PartParam || generatedSink {
 			url.Parts = append(url.Parts, p)
 			continue

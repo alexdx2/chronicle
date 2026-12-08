@@ -72,6 +72,7 @@ type Ledger struct {
 	mu       sync.Mutex
 	rows     []Disposition
 	overflow int
+	once     map[string]bool
 }
 
 // NewLedger returns an empty ledger.
@@ -89,6 +90,26 @@ func (l *Ledger) Add(d Disposition) {
 		return
 	}
 	l.rows = append(l.rows, d)
+}
+
+// AddOnce appends d unless a row with the same code, file, line and detail is already held: a decision
+// that several resolves of one repository make again (a route model is read once per repository) is one row.
+func (l *Ledger) AddOnce(d Disposition) {
+	if l == nil {
+		return
+	}
+	key := d.Code + "|" + d.File + "|" + itoa(d.Line) + "|" + d.Detail
+	l.mu.Lock()
+	if l.once == nil {
+		l.once = map[string]bool{}
+	}
+	if l.once[key] {
+		l.mu.Unlock()
+		return
+	}
+	l.once[key] = true
+	l.mu.Unlock()
+	l.Add(d)
 }
 
 // Overflow is how many rows were not kept for want of room.

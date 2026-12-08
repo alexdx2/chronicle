@@ -67,40 +67,79 @@ families:
 # `interp` says which quotes carry interpolation and in which form:
 #   dollar_brace  "${expr}"     (JS template, Kotlin, Groovy, Scala s"")
 #   hash_brace    "#{expr}"     (Ruby, Elixir)
+#
+# ref_separators, ref_leaders, new_prefix, new_member, block_words, self_words: the words of the family that
+# the structure readers use (a reference `a::b`, `$a->b`; `new A()`, `A.new`; `f(x) do .. end`; the implicit receiver).
 #   brace         {expr}        (Python f"", C# $"", PHP "{$x}")
 families_syntax:
   clike:
     line: ["//"]
     block: [["/*", "*/"]]
     interp: {"`": dollar_brace}
+    ref_separators: [".", "::"]
+    ref_leaders: ["&", "::"]
+    new_prefix: [new]
+    self_words: [this]
   dollar:
     block_calls: true
     line: ["//"]
     block: [["/*", "*/"]]
     interp: {'"': dollar_brace, "`": dollar_brace}
+    ref_separators: [".", "::"]
+    ref_leaders: ["&", "::", "$"]
+    new_prefix: [new]
+    new_member: [new]
+    self_words: [this]
   csharp:
     line: ["//"]
     block: [["/*", "*/"]]
+    ref_separators: [".", "::"]
+    ref_leaders: ["&"]
+    new_prefix: [new]
+    self_words: [this]
   rust:
     line: ["//"]
     block: [["/*", "*/"]]
     nested: true
+    ref_separators: [".", "::"]
+    ref_leaders: ["&"]
+    new_member: [new]
+    self_words: [self]
   php:
+    pair_arrow: true
     line: ["//", "#"]
     block: [["/*", "*/"]]
     attr_opener: "#["
     interp: {'"': brace}
+    member_arrow: true
+    ref_separators: [".", "::", "->", "\\"]
+    ref_leaders: ["$", "\\", "&"]
+    new_prefix: [new]
+    self_words: ["$this"]
   python:
+    lambda_words: [lambda]
     line: ["#"]
+    ref_separators: ["."]
+    self_words: [self, cls]
   ruby:
+    pair_arrow: true
     command_calls: true
     line: ["#"]
     block: [["=begin", "=end"]]
     interp: {'"': hash_brace, "`": hash_brace}
+    ref_separators: [".", "::"]
+    ref_leaders: ["&", "@", "::"]
+    new_member: [new]
+    block_words: [do]
+    self_words: [self]
   elixir:
+    pair_arrow: true
     command_calls: true
     line: ["#"]
     interp: {'"': hash_brace}
+    ref_separators: ["."]
+    ref_leaders: ["&", "@"]
+    block_words: [do]
   hash:
     line: ["#"]
     hash_needs_space: true
@@ -224,10 +263,9 @@ calls:
   # that hold the verb. Without a listed method the verb is found among the arguments
   # (a string or a member named like a verb) and else `default`.
   request_sinks:
-    - {names: [fetch, fetchJson, ofetch, $fetch, fetchWithTimeout], default: GET}
-    - {names: [request, Request, requestRaw, exchange, execute, urlopen, open_uri, Open], default: GET}
-    - {names: [NewRequest, NewRequestWithContext, newRequest, HttpRequestMessage, new_request, Request.new], default: GET}
-    - {names: [axios, got, ky, superagent, needle], default: GET}
+    - {names: [fetch], default: GET}
+    - {names: [request, Request, exchange], default: GET}
+    - {names: [NewRequest], default: GET}
     - {names: [request, rawRequest, query, mutate], graphql: true, receiver_ctors: [GraphQLClient, ApolloClient, Client, GraphQLRequestClient]}
   url_keys: [url, uri, path, endpoint, href, target]
   method_keys: [method, verb, httpMethod, http_method]
@@ -249,7 +287,7 @@ calls:
     # a bean or factory function that returns a client is followed by its own name
     clients: [WebClient, RestClient, RestTemplate, HttpClient, Retrofit, GraphQLClient, Client, Session, axios, Faraday, Agent]
   # Words in a receiver name that make a verb call a request (client.get, httpClient.post, session.get).
-  client_words: [client, http, rest, request, axios, fetch, api, session, conn, agent, faraday, guzzle, resty, got, ky, curl, template, webclient, requests, httpx, urllib]
+  client_words: [client, http, rest, requests, api, session, ky, got]
   # A `.get(` on one of these receivers reads a collection, not a service.
   non_client_receivers: [registry, map, Map, dict, Dict, headers, Headers, params, cache, Cache, store, env, config, Config, searchParams, query, session, localStorage, sessionStorage, settings, options, opts, formData, FormData, cookies, props, state, context, ctx, registry, mapping, lookup, memo, byId, byName, cacheMap, os.environ, process.env, request.args, request.headers, req.headers, req.query, req.params]
   # Declarative clients: an interface (no implementation in the repository) whose bodyless
@@ -280,6 +318,12 @@ calls:
 # Routes (graph/routes.go, scan/codeindex_routes.go; spec W7 B4): what registers a route,
 # what mounts one scope under a prefix, where a unit-wide prefix is written. A row is a
 # spelling of a mechanism; the engine knows no framework.
+# Generic words of the code (concepts), not framework names. prefix_words: a name that has one of
+# these tokens holds a path prefix (library evidence: url_prefix, basePath, base_path, root_path,
+# UsePathBase, setGlobalPrefix).
+concepts:
+  prefix_words: [prefix, base, root, context, mount]
+
 routes:
   # File extensions the route engine reads. A family migrates by joining this list; the
   # per-framework collectors of the others keep their own files until their deletion.
@@ -317,7 +361,7 @@ routes:
   route_head_calls: [route, Route]
   # A verb word as the callee name registers a route when its first argument is a path.
   # A call that mounts: a path or a prefix option, and the routers / lambdas it holds.
-  mount_callers: [use, mount, Mount, nest, include, include_router, register, register_blueprint, route, Route, Group, MapGroup, group, scope, namespace, router, Handle, merge, member, collection]
+  mount_callers: [use, Mount, nest, include_router, register, register_blueprint, route, Route, namespace, Handle, member]
   # A registrar whose first argument is "VERB /path": mux.HandleFunc("GET /x", h).
   verb_path_calls: [Handle, HandleFunc]
   # A call that carries the prefix and the handler: StripPrefix("/v3", inner).
@@ -330,10 +374,6 @@ routes:
   replace_mounts: [register_blueprint]
   # Words that name a path as a symbol (`namespace :api`, `post :close`).
   symbol_path_exts: [.rb]
-  # A chained call that gives the prefix of the group it heads: Route::prefix('v1')->group(...).
-  prefix_head_calls: [prefix]
-  # Constructors of a part of an application: what such an object registers is served only where it is mounted.
-  sub_router_ctors: [Router, APIRouter, Blueprint]
   # Path annotations that only mark a type as a holder of routes: they register none.
   type_marker_annots: [Controller]
   # Declarations by which a module exports its default function.
@@ -348,7 +388,6 @@ routes:
   operation_methods: [QUERY, MUTATION, SUBSCRIPTION]
   # The attribute of a router object that holds its route table, handed to an including call.
   table_attrs: [urls]
-  router_ctors: [express, Hono, FastAPI, Flask, Koa, Fastify, fastify, Default, NewRouter, NewServeMux, Elysia, Sanic, Quart, Starlette, Bottle]
   # A call that names a route file of the repository: group(base_path('routes/api.php')).
   file_calls: [base_path]
   # A call that registers the conventional routes of a named resource.
@@ -423,19 +462,11 @@ routes:
   # Extensions whose route paths may be written without the leading slash, and the
   # receivers of the registrars that do so.
   slashless_exts: [.py, .rb, .php, .ex, .exs]
-  route_receivers: [Route, router, Router]
   # The module path a manifest states: an import path under it names a directory below the manifest's.
   module_manifests:
     - {file: go.mod, pattern: '(?m)^module\s+(\S+)'}
-  # A call that wraps a path predicate: nest(path("/api"), ...).
-  path_wrappers: [path, pathPrefix, Path]
-  # Keys of an options object or keyword arguments that hold a scope's prefix.
-  scope_prefix_args: [prefix, url_prefix, basePath, base_path]
   # Keys of an options object that hold a route's address and verb (route({method, url})).
   route_object_keys: {path: [url, path], method: [method, methods]}
-  # Assigned `x = recv.Group("/p")`: x is mounted on recv under /p. `x = new Hono().basePath("/p")`: /p is x's own prefix.
-  derive_calls: [Group, MapGroup, group]
-  own_prefix_calls: [basePath]
   # Types that are served through no registration of their own: only a mapping reaches them.
   # A filesystem route: the file's place is the path, the exported names are the verbs.
   filesystem_routes:

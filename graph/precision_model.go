@@ -177,6 +177,9 @@ func (g *Graph) precisionChannel(filePath, raw, name string, fromConfig bool, or
 	if fromConfig || origin == configUseOrigin {
 		return name, false
 	}
+	if g.precisionChannelSite(filePath, raw, name) {
+		return name, true
+	}
 	if isSettingsAttr(name) {
 		g.precisionResolve(filePath, OutcomeDropped, CodeChSettingsAttr, "channel "+name, "an attribute of a settings object that no settings default or env file defines")
 		return name, true

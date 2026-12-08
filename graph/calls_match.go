@@ -444,6 +444,9 @@ func (g *Graph) unmatchedClaim(file string, fs *fileSites, fact Fact, out []Fact
 			return append(out, fact)
 		}
 	}
+	if out2, ok := g.reanchorClientClaim(file, fs, fact, out); ok {
+		return out2
+	}
 	if len(lits) > 0 && fs.baseLns[lits[0].Line] {
 		g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeCallBaseOnly,
 			fmt.Sprintf("line %d gives a client its base; no sink of the file sends to it", lits[0].Line))

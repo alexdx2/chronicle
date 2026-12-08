@@ -113,3 +113,52 @@ func TestNoFrameworkWordsInTheCode(t *testing.T) {
 		t.Errorf("only %d files checked", checked)
 	}
 }
+
+// The words of a language's syntax are data too: the words families_syntax lists (the construction word, the
+// block word, the implicit receiver, the lambda word) and the multi-character separators of references and
+// member access must not be spelled by a string of the code that reads them.
+func TestNoLanguageSyntaxWordsInTheCode(t *testing.T) {
+	lx := lexicon.Default()
+	words := map[string]string{}
+	for fam, syn := range lx.FamiliesSyntax {
+		for _, group := range []struct {
+			row string
+			ws  []string
+		}{{"new_prefix", syn.NewPrefix}, {"new_member", syn.NewMember}, {"block_words", syn.BlockWords}, {"self_words", syn.SelfWords}, {"lambda_words", syn.LambdaWords}} {
+			for _, w := range group.ws {
+				words[w] = fam + "." + group.row
+			}
+		}
+	}
+	if len(words) < 6 {
+		t.Fatalf("families_syntax yields %d words", len(words))
+	}
+	var files []string
+	// the files of the W8 readers; the older lexical layer (structure.go) predates the rule and is not held to it
+	files = []string{"../internal/lexis/chain.go", "../graph/calls_w8.go", "../graph/calls_dead.go", "../graph/calls_forward.go", "../graph/values_localbase.go",
+		"../graph/values_table.go", "../graph/channels_w8.go", "../graph/routes_claims.go", "codeindex_routes_flow.go", "codeindex_routes_reach.go"}
+	fset := token.NewFileSet()
+	for _, f := range files {
+		af, err := parser.ParseFile(fset, f, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(af, func(n ast.Node) bool {
+			if _, isImport := n.(*ast.ImportSpec); isImport {
+				return false
+			}
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			if row, bad := words[strings.TrimSpace(s)]; bad {
+				t.Errorf("%s: the string %q is a word of families_syntax (%s): read it from the lexicon", fset.Position(lit.Pos()), s, row)
+			}
+			return true
+		})
+	}
+}

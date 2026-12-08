@@ -51,7 +51,13 @@ type CallSite struct {
 	BaseFile string
 	BaseLine int
 
-	claimed   bool
+	claimed bool
+	// forwarding (spec W8 K4): the plain names the sink call receives whole, and whether the address ends
+	// with a value read from one of them; for a call of a wrapper, the names the call passes in their place
+	argIdents []string
+	endsRead  bool
+	readKey   string // the literal key of the read the address ends with (`c.Param("id")`: id), "" when none
+	fwdDone   bool
 	methodVar string // the parameter of the enclosing function that holds the verb
 	collapsed bool   // a pass-through wrapper whose callers reach one service: the sink is the call
 	order     int
@@ -59,7 +65,28 @@ type CallSite struct {
 
 // Target writes the address in the one spelling the call classifier reads.
 func (s *CallSite) Target() string {
-	return strings.ReplaceAll(s.URL.Canonical(), "{?}", "{_}")
+	return strings.ReplaceAll(piecesTarget(s.URL).Canonical(), "{?}", "{_}")
+}
+
+// piecesTarget (spec W8 K6): an address whose scheme, host and port are separate config keys or
+// environment variables names its target by the HOST piece; the scheme and port pieces are dropped.
+func piecesTarget(v Value) Value {
+	ps := v.Parts
+	isCfg := func(k PartKind) bool { return k == PartEnv || k == PartKey || k == PartEntry }
+	if len(ps) < 3 || !isCfg(ps[0].Kind) || ps[1].Kind != PartLit || !strings.HasPrefix(ps[1].Text, "://") || !isCfg(ps[2].Kind) {
+		return v
+	}
+	tail := ps[3:]
+	if len(tail) >= 2 && tail[0].Kind == PartLit && tail[0].Text == ":" && isCfg(tail[1].Kind) {
+		tail = tail[2:]
+	} else if len(tail) >= 1 && tail[0].Kind == PartLit && strings.HasPrefix(tail[0].Text, ":") {
+		t := strings.TrimLeft(tail[0].Text[1:], "0123456789")
+		tail = append([]Part{{Kind: PartLit, Text: t}}, tail[1:]...)
+	}
+	rest := append([]Part{ps[2]}, tail...)
+	out := v
+	out.Parts = append([]Part{}, rest...)
+	return out
 }
 
 // sinkSpan is the byte range of the arguments of one sink call.
@@ -88,6 +115,9 @@ type fileSites struct {
 	// pass-through and generated sinks, followed by calls_summary.go
 	summaries []sinkSummary
 	generated bool
+	// assignsByName: the indexes of the file's assignments by the name they bind, built on first use
+	assignsByName map[string][]int
+	memberRoots   map[string]bool // names some assignment sets a member of (`r.url = ..`)
 }
 
 type sinkSummary struct {
@@ -282,12 +312,39 @@ func (g *Graph) readSites(file string) *fileSites {
 	type span struct{ a, b int }
 	var sinkArgs []span
 
+	w8 := g.requestObjects(fs, res)
+	dead := deadLineSet(DeadRanges(f))
+	deadNoted := map[*DeadRange]bool{}
 	for ci, c := range f.Calls {
 		if c.Decl || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] {
 			continue
 		}
+		if r := dead[c.Line]; r != nil {
+			if !deadNoted[r] {
+				deadNoted[r] = true
+				g.note(Disposition{File: file, Line: r.Guard, Kind: "call_site", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeDropped, Code: CodeDeadBranch,
+					Detail: r.Why + " (lines " + itoa(r.From) + "-" + itoa(r.To) + ")"})
+			}
+			continue
+		}
+		if w8.isExcluded(c.Off) || w8.skip[ci] {
+			continue // the construction of a request object, or a link of the chain its sink ends
+		}
 		name := c.Name()
-		site := g.sinkOf(fs, ci, c, masked, res)
+		site := w8.sinks[ci]
+		if site == nil {
+			site = g.sinkOf(fs, ci, c, masked, res)
+		}
+		if site == nil {
+			site = g.flowSink(fs, ci, c, res)
+		}
+		if site != nil {
+			site.argIdents = wholeIdents(c)
+			site.endsRead = endsOnRead(site)
+			if site.endsRead {
+				site.readKey = readKeyOf(f, c)
+			}
+		}
 		if site != nil {
 			if site.Kind == "opaque" {
 				fs.opaque = append(fs.opaque, site)
@@ -423,7 +480,7 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 		return nil
 	}
 	if len(recv) == 0 || isRecv(recv[len(recv)-1]) {
-		name = g.sinkAlias(f, name)
+		name = g.sinkAlias(fs, name)
 	}
 	verb := lx.VerbOf(name)
 	rows := lx.SinkOf(name)
@@ -563,13 +620,16 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 
 // sinkAlias follows a name bound to a sink (`const doFetch = opts.fetchImpl ?? fetch`,
 // `this.send = fetch`): the sink name it stands for, else the name itself.
-func (g *Graph) sinkAlias(f *lexis.File, name string) string {
+func (g *Graph) sinkAlias(fs *fileSites, name string) string {
+	f := fs.f
+	fs.indexAssigns()
 	lx := g.lex()
 	if lx.VerbOf(name) != "" || len(lx.SinkOf(name)) > 0 {
 		return name
 	}
-	for _, a := range f.Assigns {
-		if a.Name != name || a.Expr == "" {
+	for _, i := range fs.assignsByName[name] {
+		a := &f.Assigns[i]
+		if a.Expr == "" {
 			continue
 		}
 		for _, w := range identRe.FindAllString(a.Expr, -1) {
@@ -710,6 +770,14 @@ func (g *Graph) finishSite(fs *fileSites, site *CallSite, c lexis.Call, verbCall
 func (g *Graph) paramsOfFunc(site *CallSite, v Value) bool {
 	n := 0
 	for _, p := range v.Parts {
+		if p.Kind == PartIndex {
+			for _, fp := range site.Params {
+				if fp == p.Key {
+					n++
+				}
+			}
+			continue
+		}
 		if p.Kind != PartParam {
 			continue
 		}
@@ -826,24 +894,30 @@ func lastIdent(e string) string {
 
 var plainRefRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)*$`)
 
-// routerVariable says name is, in file, assigned the result of a constructor or
-// derivation the lexicon lists as making routing objects (routes.router_ctors,
-// sub_router_ctors, derive_calls, own_prefix_calls).
+// routerVariable says name is, in file, a value the route model registers routes on and mounts or is mounted
+// by: a router the code builds, whatever constructor made it (spec W8).
 func (g *Graph) routerVariable(file, name string) bool {
-	idx := g.resolver().Index
-	lx := g.lex()
-	for _, d := range idx.DefsNamed(name) {
-		if d.File != file {
+	c := g.domainConfig
+	if c == nil || c.RouteModel == nil {
+		return false
+	}
+	m := c.RouteModel
+	for n, nd := range m.Nodes {
+		if nd.File != file || nd.Name != name || nd.Kind != "var" && nd.Kind != "value" {
 			continue
 		}
-		for _, m := range calleeNameRe.FindAllStringSubmatch(d.Expr, -1) {
-			n := m[1]
-			if i := strings.LastIndexAny(n, ".:"); i >= 0 {
-				n = n[i+1:]
+		hasSite, touched := false, nd.Own != nil || nd.Sub
+		for _, s := range m.Sites {
+			if s.Node == n {
+				hasSite = true
+				break
 			}
-			if lx.RouteWord("router_ctors", n) || lx.RouteWord("sub_router_ctors", n) || lx.RouteWord("derive_calls", n) || lx.RouteWord("own_prefix_calls", n) {
-				return true
-			}
+		}
+		for _, mt := range m.Mounts {
+			touched = touched || mt.From == n || mt.To == n
+		}
+		if hasSite && touched {
+			return true
 		}
 	}
 	return false
