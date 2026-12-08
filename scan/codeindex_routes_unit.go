@@ -430,6 +430,22 @@ var placeholderRe2 = regexp.MustCompile(`\$\{\s*([A-Za-z0-9_.\-]+)\s*(?::[^}]*)?
 
 // units turns what the files declare outside their routes into prefixes.
 func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, modFiles map[string][]string, moduleDir func(string) string) {
+	// a prefix written in code no entry point reaches applies to nothing (spec W10 D5): dropped when it is the only
+	// prefix its application shows; several different ones stay, the ambiguity rule decides
+	var live []unitGlobal
+	distinct := map[string]bool{}
+	for _, g := range b.globals {
+		distinct[g.prefix] = true
+	}
+	for _, g := range b.globals {
+		if ok, why := b.m.Reach.At(g.file, g.site.Line); !ok && len(distinct) == 1 {
+			b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: g.file, Line: g.site.Line, Text: g.site.Text, Code: graph.CodeEpUnreached,
+				Detail: g.row.Name + " is no application-wide prefix: " + why, Outcome: graph.OutcomeDropped})
+			continue
+		}
+		live = append(live, g)
+	}
+	b.globals = live
 	lx := b.lx
 	up := lx.Routes.UnitPrefix
 	props := readRouteProps(root, files, moduleDir)

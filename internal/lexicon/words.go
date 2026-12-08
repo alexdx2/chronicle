@@ -106,3 +106,43 @@ func (lx *Lexicon) LiteralWord(w string) bool {
 // TrueWord and FalseWord say the word is the boolean of that value.
 func (lx *Lexicon) TrueWord(w string) bool  { return HasWord(lx.Values.TrueWords, w) }
 func (lx *Lexicon) FalseWord(w string) bool { return HasWord(lx.Values.FalseWords, w) }
+
+// LambdaArrowsAll are the separators between the parameters and the body of a function literal, of any family.
+func (lx *Lexicon) LambdaArrowsAll() []string {
+	return lx.syntaxWords(func(s Syntax) []string { return s.LambdaArrows })
+}
+
+// IsSelfWord says the name is the implicit receiver of some family (`this`, `self`, `$this`).
+func (lx *Lexicon) IsSelfWord(name string) bool {
+	return lx.selfSet[name]
+}
+
+// BareName cuts the variable sigil of a family off a name (`$ctx` is `ctx`). An unknown family cuts the sigils of any.
+func (lx *Lexicon) BareName(fam, name string) string {
+	var sigils []string
+	if syn, ok := lx.Syntax(fam); ok {
+		sigils = syn.VarSigils
+	} else {
+		sigils = lx.syntaxWords(func(s Syntax) []string { return s.VarSigils })
+	}
+	for cut := true; cut; {
+		cut = false
+		for _, g := range sigils {
+			if g != "" && strings.HasPrefix(name, g) && len(name) > len(g) {
+				name, cut = name[len(g):], true
+			}
+		}
+	}
+	return name
+}
+
+// SelfLeaderField reads `@root`: a field named with a leader that stands for the implicit receiver of the family.
+func (lx *Lexicon) SelfLeaderField(fam, expr string) (string, bool) {
+	syn, _ := lx.Syntax(fam)
+	for _, l := range syn.SelfLeaders {
+		if strings.HasPrefix(expr, l) && len(expr) > len(l) {
+			return expr[len(l):], true
+		}
+	}
+	return "", false
+}

@@ -171,3 +171,13 @@ const (
 	CodeScopeNotSite = "W9-SCOPE-NOT-SITE" // a registrar the vocabulary read as a leaf site is a scope: its argument holds routes
 	CodeUnitCallSkip = "W9-UNIT-CALL-SKIP" // a call the lexicon names as an application-wide prefix is no such prefix here: it builds a value, takes a function or mounts a declaration
 )
+
+// Round W10: claims anchored in the code, one path evaluator, reachability from the entry points (spec W10).
+const (
+	CodeEpAnchored      = "W10-EP-ANCHORED"        // a model endpoint claim in a file with no site: its anchor is written in the file and the holder is reached
+	CodeEpPrefixAsRoute = "W10-EP-PREFIX-AS-ROUTE" // an ANY claim whose path is a strict prefix of another endpoint of its unit: it names a mount
+	CodeSiteCatchAll    = "W10-SITE-CATCH-ALL"     // a chain whose prefix link is followed by a handler link with no path: ANY prefix/*
+	CodePathUnresolved  = "W10-PATH-UNRESOLVED"    // a path expression has a part nothing fixes: the path stops there
+	CodeCallVerbArg     = "W10-CALL-VERB-ARG"      // a string argument whose value is a verb word is the method of a wrapper, never the address
+	CodeCallCtorSink    = "W10-CALL-CTOR-SINK"     // the configured address passed to a constructor whose type has a sink in the repository: no call of its own
+)

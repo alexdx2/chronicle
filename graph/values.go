@@ -807,6 +807,23 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 		}
 		return *recv
 	}
+	// an accessor: `cfg.ctx()` where the method returns one field of its own value (spec W10 D3)
+	if len(callee) == 2 && len(args) == 0 && r.Index != nil && r.Load != nil && !isRecv(callee[0]) {
+		for _, fn := range r.Index.FuncsNamed(callee[1]) {
+			ff := r.Load(fn.File)
+			if ff == nil || fn.Scope < 0 || fn.Scope >= len(ff.Scopes) || typeScopeOf(ff, fn.Scope) < 0 {
+				continue
+			}
+			s := ff.Scopes[fn.Scope]
+			if ret, _ := returnExpr(ff, &s); ret != "" {
+				if field := accessorField(ret, ff.Family); field != "" {
+					if v := r.lookupChain(p.c, []string{callee[0], field}); v.Known() && len(v.Parts) > 0 && v.Bound() {
+						return v
+					}
+				}
+			}
+		}
+	}
 	// a method of a name chain: baseUrl.replace(...), builder.path(x)
 	if len(callee) > 1 {
 		if lx.ValueWord("replace_methods", name) || lx.ValueWord("transparent_methods", name) {
@@ -861,6 +878,23 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 	if lx.ValueWord("transparent_methods", name) && len(args) > 0 {
 		a, _ := arg(0)
 		return a
+	}
+	// a module-level normaliser: a call whose first argument is an address value and whose other arguments are only
+	// literals (a separator, a flag, a pattern) gives the address back (spec W10 C)
+	if len(args) > 1 && recv == nil && len(callee) == 1 {
+		if first, _ := arg(0); first.Bound() && !first.Empty() && (first.Parts[0].Kind == PartEnv || first.Parts[0].Kind == PartKey || first.Parts[0].Kind == PartEntry ||
+			first.Parts[0].Kind == PartLit && strings.Contains(first.Parts[0].Text, "://")) {
+			literalRest := true
+			for i := 1; i < len(args); i++ {
+				a, _ := arg(i)
+				if len(a.Parts) != 1 || a.Parts[0].Kind != PartLit {
+					literalRest = false
+				}
+			}
+			if literalRest {
+				return first
+			}
+		}
 	}
 	// a function of the repository that reads the environment by the name it is given
 	if len(args) > 0 {
@@ -1103,4 +1137,32 @@ func (r *Resolver) Placeholder(file, inner string) (val string, site *PrefixSite
 		return def, nil, true
 	}
 	return "", nil, false
+}
+
+// accessorField reads `this.root`, `self.root`, `@root` and `$this->root`: the field an accessor returns ("" otherwise).
+// The receiver words, the separators and the leader that stands for the receiver are the family's (lexicon).
+func accessorField(expr, fam string) string {
+	lx := lexicon.Default()
+	e := strings.TrimSuffix(strings.TrimSpace(expr), ";")
+	if f, ok := lx.SelfLeaderField(fam, e); ok && !strings.ContainsAny(f, ".:>( ") {
+		return f
+	}
+	ref, ok := lexis.ParseRef(e, fam)
+	if !ok || ref.Call || len(ref.Parts) != 2 {
+		return ""
+	}
+	if self := ref.Parts[0]; lx.IsSelfWord(self) || lx.IsSelfWord(lx.BareName(fam, self)) || isSelfBare(lx, fam, self) {
+		return lx.BareName(fam, ref.Parts[1])
+	}
+	return ""
+}
+
+// isSelfBare says a name is a receiver word once the family's sigil is cut off both (`$this` and `this`).
+func isSelfBare(lx *lexicon.Lexicon, fam, name string) bool {
+	for _, w := range lx.SelfWordsAll() {
+		if lx.BareName(fam, w) == name {
+			return true
+		}
+	}
+	return false
 }

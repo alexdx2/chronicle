@@ -271,6 +271,37 @@ func (b *routeBuilder) structuralSite(rf *routeFile, c lexis.Call) bool {
 			return true
 		}
 	}
+	// 1b. keyword arguments: a path literal, a keyword whose value is a verb word or a list of them, and a function or a
+	// reference (`Leaf("/", run=a, verbs=["GET"])`), whatever the keywords are named (spec W10 D4)
+	if len(c.Args) >= 2 {
+		var verbs []string
+		var p *graph.RoutePath
+		handler, named := false, 0
+		for _, a := range c.Args {
+			if a.Name == "" {
+				if v, interp, ok := rf.strOf(a); ok && !interp && p == nil && (strings.HasPrefix(v, "/") || v == "") && !strings.Contains(v, "://") {
+					p = &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
+				}
+				continue
+			}
+			named++
+			if ws := verbWordsOf(b, rf, valueArg(a)); len(ws) > 0 && len(verbs) == 0 {
+				verbs = ws
+				continue
+			}
+			if v, interp, ok := rf.strOf(valueArg(a)); ok && !interp && p == nil && (strings.HasPrefix(v, "/") || v == "") && !strings.Contains(v, "://") {
+				p = &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
+				continue
+			}
+			if a.Fn || a.Str < 0 && len(a.Items) == 0 && len(a.Pairs) == 0 && b.isHandlerArg(rf, valueArg(a)) {
+				handler = true
+			}
+		}
+		if named >= 2 && len(verbs) > 0 && p != nil && handler {
+			b.addSite(rf, c, verbs, p, c.Line)
+			return true
+		}
+	}
 	// 2. a verb in a nested argument
 	if len(c.Args) >= 2 {
 		var p *graph.RoutePath
@@ -287,25 +318,158 @@ func (b *routeBuilder) structuralSite(rf *routeFile, c lexis.Call) bool {
 				if a.Str >= 0 || a.Fn {
 					continue
 				}
-				verb, takes := "", false
+				// every verb link of the chain is a site when some link takes a function or a reference (spec W10 D6.4)
+				var verbs []string
+				takes := false
 				for _, ci := range rf.callsIn(a.Off, a.End) {
 					x := rf.f.Calls[ci]
 					if x.Decl || x.End > a.End {
 						continue
 					}
-					if w := b.lx.RouteVerb(x.Name()); w != "" && w != "ANY" && verb == "" {
-						verb = w
+					if w := b.lx.RouteVerb(x.Name()); w != "" && w != "ANY" {
+						verbs = append(verbs, w)
 					}
 					for _, xa := range x.Args {
 						takes = takes || xa.Fn || b.isHandlerArg(rf, xa)
 					}
 				}
-				if verb != "" && takes {
-					b.addSite(rf, c, []string{verb}, p, c.Line)
+				if !takes {
+					verbs = nil
+				}
+				if len(verbs) > 0 {
+					b.addSite(rf, c, verbs, p, c.Line)
 					return true
 				}
 			}
 		}
 	}
+	// 3. a path, a handler, and a trailing link of the chain that states the verbs (spec W10 D6.3)
+	if vs := b.trailingVerbs(rf, c); len(vs) > 0 {
+		b.addSite(rf, c, vs, b.firstPath(rf, c), c.Line)
+		return true
+	}
 	return false
+}
+
+// firstPath is the path literal a call takes first (nil when none).
+func (b *routeBuilder) firstPath(rf *routeFile, c lexis.Call) *graph.RoutePath {
+	for _, a := range c.Args {
+		if a.Name == "" {
+			if v, interp, ok := rf.strOf(a); ok && !interp && (strings.HasPrefix(v, "/") || v == "") {
+				return &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
+			}
+		}
+	}
+	return nil
+}
+
+// trailingVerbs reads `x("/p", h).verbs(GET)`: the call takes a path and a handler and a later link of its chain
+// takes nothing but verb words. Those are the verbs of the call's site.
+func (b *routeBuilder) trailingVerbs(rf *routeFile, c lexis.Call) []string {
+	if len(c.Args) < 2 || b.firstPath(rf, c) == nil {
+		return nil
+	}
+	handler := false
+	for _, a := range c.Args[1:] {
+		handler = handler || a.Fn || b.isHandlerArg(rf, a)
+	}
+	if !handler {
+		return nil
+	}
+	if rf.nextLink == nil {
+		rf.nextLink = make([]int, len(rf.f.Calls))
+		for i := range rf.nextLink {
+			rf.nextLink[i] = -1
+		}
+		for i, x := range rf.f.Calls {
+			if x.Recv >= 0 {
+				rf.nextLink[x.Recv] = i
+			}
+		}
+	}
+	ci := -1
+	for _, i := range rf.callsAtSpan(c.Off, c.End) {
+		if rf.f.Calls[i].Line == c.Line && !rf.f.Calls[i].Decl {
+			ci = i
+			break
+		}
+	}
+	for k := 0; ci >= 0 && k < 8; k++ {
+		ci = rf.nextLink[ci]
+		if ci < 0 {
+			break
+		}
+		x := rf.f.Calls[ci]
+		if len(x.Args) == 0 {
+			continue
+		}
+		var vs []string
+		all := true
+		for _, a := range x.Args {
+			ws := verbWordsOf(b, rf, a)
+			if len(ws) == 0 {
+				all = false
+				break
+			}
+			vs = append(vs, ws...)
+		}
+		if all && len(vs) > 0 {
+			return uniqStrings(vs)
+		}
+	}
+	return nil
+}
+
+// verbWordsOf reads an argument made only of verb words: a name, a string, a list of them.
+func verbWordsOf(b *routeBuilder, rf *routeFile, a lexis.Arg) []string {
+	one := func(t string) string {
+		t = strings.Trim(strings.TrimSpace(t), "\"'`")
+		if t == "" || t != strings.ToUpper(t) && t != strings.ToLower(t) {
+			return ""
+		}
+		if v := b.lx.RouteVerb(strings.ToUpper(t)); v != "" && v != "ANY" {
+			return v
+		}
+		return ""
+	}
+	if len(a.Items) > 0 {
+		var out []string
+		for _, it := range a.Items {
+			v := one(it.Text)
+			if v == "" {
+				return nil
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	if v := one(a.Text); v != "" {
+		return []string{v}
+	}
+	return nil
+}
+
+// valueArg is a keyword argument as the value alone: `run=a` reads as `a`.
+func valueArg(a lexis.Arg) lexis.Arg {
+	if a.Name == "" {
+		return a
+	}
+	t := strings.TrimSpace(a.Text)
+	t = strings.TrimSpace(strings.TrimPrefix(t, a.Name))
+	t = strings.TrimSpace(strings.TrimLeft(t, "=:"))
+	a.Text, a.Name = t, ""
+	return a
+}
+
+// keywordVerbs reads the verb words a keyword argument of a call states, under any keyword name.
+func (b *routeBuilder) keywordVerbs(rf *routeFile, c lexis.Call) []string {
+	for _, a := range c.Args {
+		if a.Name == "" {
+			continue
+		}
+		if ws := verbWordsOf(b, rf, valueArg(a)); len(ws) > 0 {
+			return uniqStrings(ws)
+		}
+	}
+	return nil
 }

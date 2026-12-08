@@ -55,7 +55,7 @@ func typeScopeOf(f *lexis.File, scope int) int {
 	return -1
 }
 
-func isRecv(s string) bool { return s == "this" || s == "self" || s == "$this" }
+func isRecv(s string) bool { return lexicon.Default().IsSelfWord(s) }
 
 func (r *Resolver) defKey(file string, line int, name string) string {
 	return file + "|" + name + "|" + itoa(line)
@@ -227,6 +227,17 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 			if v, ok := r.thisParamMember(c, names[1:]); ok {
 				return v
 			}
+			// self.s.root: the field of the value a factory or a constructor built into `s` (spec W10 D3)
+			if len(names) == 3 && c.f != nil {
+				ts := typeScopeOf(c.f, c.scope)
+				for _, a := range c.f.Assigns {
+					if a.Name == names[1] && isRecv(a.Recv) && a.Expr != "" && (ts < 0 || within(c.f, a.Scope, ts)) {
+						if v, ok := r.ctorField(c.file, a.Expr, a.Line, names[2], 0); ok {
+							return v
+						}
+					}
+				}
+			}
 		}
 		return unknownValue()
 	}
@@ -239,6 +250,15 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 	}
 	if defs := r.callMemberDefs(c, names, owner, member); len(defs) > 0 {
 		return r.evalDefs(c, owner+"."+member, defs)
+	}
+	// a field of the value a factory or a constructor built (spec W10 D3)
+	if len(names) == 2 {
+		ods, _, _ := r.nameDefs(c, owner)
+		for _, od := range ods {
+			if v, ok := r.ctorField(od.file, od.expr, od.line, member, 0); ok {
+				return v
+			}
+		}
 	}
 	if _, fn, _ := r.nameDefs(c, names[0]); fn != nil {
 		// a member of a parameter (opts.baseUrl): the caller supplies it, no
@@ -407,8 +427,15 @@ func (r *Resolver) callMemberDefs(c vctx, names []string, owner, member string) 
 			if ff == nil {
 				continue
 			}
+			retVar := ""
+			if fn.Scope >= 0 && fn.Scope < len(ff.Scopes) {
+				sc := ff.Scopes[fn.Scope]
+				retVar, _ = returnExpr(ff, &sc)
+				retVar = strings.TrimSpace(retVar)
+			}
 			for _, a := range ff.Assigns {
-				if a.Name == member && (a.Kind == "member" || isRecv(a.Recv)) && within(ff, a.Scope, fn.Scope) {
+				// `c.root = ..` on the local the function returns is a member of the value it builds (spec W10 D3)
+				if a.Name == member && (a.Kind == "member" || isRecv(a.Recv) || a.Recv != "" && a.Recv == retVar) && within(ff, a.Scope, fn.Scope) {
 					defs = append(defs, defRef{fn.File, a.Expr, a.Scope, a.Line})
 				}
 			}
@@ -431,21 +458,31 @@ func (r *Resolver) paramValue(c vctx, fn lexis.Scope, idx int, name string) Valu
 	if r.holdParams.on && r.holdParams.file == c.file && r.holdParams.scope == fn.ID {
 		return pv
 	}
-	callee := fn.Name
+	callee, class := fn.Name, ""
 	if f := c.f; f != nil {
-		if ts := typeScopeOf(f, fn.ID); ts >= 0 && (isCtorName(fn.Name) || f.Scopes[ts].Name == fn.Name) {
-			callee = f.Scopes[ts].Name
+		if ts := typeScopeOf(f, fn.ID); ts >= 0 {
+			if isCtorName(fn.Name) || f.Scopes[ts].Name == fn.Name {
+				callee = f.Scopes[ts].Name
+			} else {
+				class = f.Scopes[ts].Name
+			}
 		}
 	}
 	params := fn.Params
 	skip := 0
-	for skip < len(params) && (params[skip] == "self" || params[skip] == "cls" || params[skip] == "$this") {
+	for skip < len(params) && isRecv(params[skip]) {
 		skip++
 	}
 	var vals []Value
-	sites := r.Index.Calls[callee]
-	if len(sites) > 8 {
-		sites = sites[:8]
+	var sites []CodeCall
+	for _, s := range r.Index.Calls[callee] {
+		// a call of the same name on an unrelated receiver, or in a file that does not reach the function, passes nothing to it
+		if s.File == c.file && s.Scope == fn.ID || r.Index.CallReaches(s, c.file, class, callee) {
+			sites = append(sites, s)
+		}
+		if len(sites) == 8 {
+			break
+		}
 	}
 	for _, s := range sites {
 		var arg *CodeArg

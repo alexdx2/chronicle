@@ -341,11 +341,26 @@ func (g *Graph) readSites(file string) *fileSites {
 			}
 			continue
 		}
+		if why, un := g.domainConfig.reachHolder(file, c.Line, false); un {
+			// a call inside a function or a type nothing references sends nothing (spec W10 D5): positive evidence only
+			if !g.unreachedNoted[file+"\x00"+why] {
+				if g.unreachedNoted == nil {
+					g.unreachedNoted = map[string]bool{}
+				}
+				g.unreachedNoted[file+"\x00"+why] = true
+				g.note(Disposition{File: file, Line: c.Line, Kind: "call_site", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeDropped, Code: CodeCallUnreached, Detail: why})
+			}
+			continue
+		}
 		if w8.isExcluded(c.Off) || w8.skip[ci] {
 			continue // the construction of a request object, or a link of the chain its sink ends
 		}
 		name := c.Name()
 		site := w8.sinks[ci]
+		if site == nil && !fs.generated && !c.Decl {
+			// a handler that hands its request parameter and an address to a call: a forwarded request, whatever the call is named
+			site = g.optionForward(fs, c, res)
+		}
 		if site == nil {
 			site = g.sinkOf(fs, ci, c, masked, res)
 		}
@@ -1153,4 +1168,12 @@ func identTokens(s string) []string {
 		out = append(out, m)
 	}
 	return out
+}
+
+// reachHolder asks the route reach (spec W10 D5) whether a line lies in a holder nothing references.
+func (c *ConfigHosts) reachHolder(file string, line int, functions bool) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	return c.RouteReach.HolderAt(file, line, functions)
 }

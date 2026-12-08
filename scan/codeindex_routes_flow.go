@@ -77,6 +77,11 @@ func (b *routeBuilder) carriedPathOf(rf *routeFile, c lexis.Call) carried {
 				cands = append(cands, carried{p: &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}, arg: ai})
 				continue
 			}
+			// a concatenation that writes a path piece (`c + "/s"`): the value resolver reads it where the route is composed
+			if a.Str < 0 && len(c.Args) >= 2 && concatPathRe.MatchString(strings.TrimSpace(a.Text)) {
+				cands = append(cands, carried{p: &graph.RoutePath{Text: strings.TrimSpace(a.Text), Expr: true, File: rf.path, Line: a.Line}, arg: ai})
+				continue
+			}
 		}
 		b.optionPaths(rf, a, 0, ai, &cands, lift)
 	}
@@ -240,6 +245,7 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	}
 	rf.callCtx = map[int]int{}
 	rf.bound = map[int]bool{}
+	b.listValues(rf)
 	annotAt := map[int]bool{}
 	for _, a := range f.Annots {
 		annotAt[a.Off] = true
@@ -396,9 +402,31 @@ func (b *routeBuilder) flow(rf *routeFile) {
 		for li, l := range links {
 			c := f.Calls[l]
 			cp := b.carriedPath(rf, c)
+			if cp.p == nil && !cp.ambiguous && (!b.lexHandled(rf, c) || b.inlineTable(rf, c)) {
+				// a path by keyword in a call that hands a reference or a list over by keyword is the call's prefix (spec W10 D4.2)
+				if kp, ai, ok := b.keywordPath(rf, c); ok {
+					cp = carried{p: kp, arg: ai}
+				}
+			}
 			if cp.p == nil && !cp.ambiguous && li+1 < len(links) && b.siteAfter(links[li+1:], site) {
 				if lp, ok := b.looseOptionPath(rf, c, true); ok {
 					cp = lp
+				}
+			}
+			// a handler-taking link with no path after a prefix link: it serves everything under the prefix (spec W10 D6.2)
+			if li > 0 && prefixed && cp.p == nil && !cp.ambiguous && cur >= 0 && !site[l] && b.lx.RouteVerb(c.Name()) == "" && !b.fileOrResource(rf, c) {
+				takes, scope := false, false
+				for _, a := range c.Args {
+					scope = scope || a.Fn || len(a.Pairs) > 0 || len(a.Items) > 0
+					if r, ok := lexis.ParseRef(a.Text, rf.f.Family); ok && !r.Call && b.isHandlerArg(rf, a) {
+						takes = true // a name handed over; a call's result is no handler
+					}
+				}
+				if takes && !scope && c.Block < 0 {
+					b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Node: cur,
+						Verbs: []string{"ANY"}, Local: &graph.RoutePath{Text: "/*", File: rf.path, Line: c.Line}, Registrar: c.Name(), CatchAll: true})
+					b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Code: graph.CodeSiteCatchAll,
+						Detail: "a handler follows the prefix link with no path of its own: ANY <prefix>/*"})
 				}
 			}
 			if b.lexHandled(rf, c) && (b.fileOrResource(rf, c) || cp.p == nil && !cp.ambiguous) {
@@ -424,6 +452,10 @@ func (b *routeBuilder) flow(rf *routeFile) {
 					continue
 				}
 				hasFn = hasFn || a.Fn
+				// a call's result is a value, not a handler: `nest("/v", f(root()))` names a prefix and a value (spec W10 D4.3)
+				if r, ok := lexis.ParseRef(a.Text, rf.f.Family); ok && r.Call && !a.Fn && len(r.Parts) > 0 && !b.declaredAnywhere(r.Parts[len(r.Parts)-1]) {
+					continue // unless it calls a function of the repository (it may return what registers)
+				}
 				handler = handler || b.isHandlerArg(rf, a)
 			}
 			prefixLink := !site[l] && cp.p != nil && !handler && !hasFn
@@ -513,6 +545,10 @@ func (b *routeBuilder) flow(rf *routeFile) {
 			if b.dupMount(nm.from, to, nm.prefix, nm.site) {
 				continue
 			}
+			// the value the call builds already holds the prefix the call carries: a mount of it would say it twice (spec W10 D4.5)
+			if own := b.m.Nodes[to].Own; own != nil && nm.prefix != nil && own.Text == nm.prefix.Text && own.Line == nm.prefix.Line && own.File == nm.prefix.File {
+				continue
+			}
 			b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: nm.from, To: to, Prefix: nm.prefix, Site: nm.site, Gen: true})
 		}
 	}
@@ -570,8 +606,19 @@ func (b *routeBuilder) flowArgs(rf *routeFile, ci int, from int, cp carried, nes
 			cp = lp
 		}
 	}
+	// a keyword argument whose value is a path literal, in a call that also hands a reference over by keyword: the
+	// call's prefix (spec W10 D4.2); the key is any name, the structure decides
+	kwPrefix := false
+	if cp.p == nil && !cp.ambiguous && !b.lexHandled(rf, c) {
+		if kp, ai, ok := b.keywordPath(rf, c); ok {
+			cp, kwPrefix = carried{p: kp, arg: ai}, true
+		}
+	}
 	var walk func(a lexis.Arg, prefix *graph.RoutePath, depth int)
 	walk = func(a lexis.Arg, prefix *graph.RoutePath, depth int) {
+		if a.Name != "" {
+			a = valueArg(a)
+		}
 		if a.Fn || a.Str >= 0 {
 			return
 		}
@@ -599,7 +646,7 @@ func (b *routeBuilder) flowArgs(rf *routeFile, ci int, from int, cp carried, nes
 		if !ok || len(r.Parts) == 0 || isParamAt(c, r.Parts[0]) {
 			return
 		}
-		b.pending = append(b.pending, routeRef{file: rf.path, from: from, name: r.Parts[0], text: a.Text, parts: r.Parts, site: rf.site(c.Line), prefix: prefix, gen: true, callee: c.Callee, ownp: ownp})
+		b.pending = append(b.pending, routeRef{file: rf.path, from: from, name: r.Parts[0], text: a.Text, parts: r.Parts, site: rf.site(c.Line), prefix: prefix, gen: true, callee: c.Callee, ownp: ownp, kwPrefix: kwPrefix})
 	}
 	for ai, a := range c.Args {
 		if ai == cp.arg && !cp.opt {
@@ -696,6 +743,9 @@ func (b *routeBuilder) genRefs() {
 			}
 			if !ok || to == r.from || !has[to] {
 				continue
+			}
+			if r.kwPrefix && !b.listNodes[to] {
+				r.prefix = nil // the keyword path is the prefix of a table of routes only
 			}
 			if reach(to, r.from) {
 				done[i] = true
@@ -864,7 +914,7 @@ func (b *routeBuilder) envOfExpr(rf *routeFile, a lexis.Assign) (vals []string, 
 	if name == "getenv" || name == "env" || name == "environ" {
 		return nil, "", false
 	}
-	vals = b.envValues(name)
+	vals = b.envValues(rf.path, name)
 	// a literal fallback written beside the read (`?: "/r"`, `?? "/r"`, `|| "/r"`, `get("K", "/r")`) is one more value
 	if fb := fallbackLiteral(src, name); fb != "" {
 		vals = append(append([]string{}, vals...), fb)
@@ -1039,37 +1089,12 @@ func paramDefaultAt(raw []byte, start int, f string) (string, bool) {
 	return "", false
 }
 
-// envValues lists the distinct values the repository's dotenv files give a variable.
-func (b *routeBuilder) envValues(name string) []string {
-	if v, ok := b.envVals[name]; ok {
-		return v
+// envValues lists the distinct values the dotenv files of the unit of a file give a variable.
+func (b *routeBuilder) envValues(file, name string) []string {
+	if b.envDirs == nil {
+		b.envDirs = b.envTable()
 	}
-	if b.envVals == nil {
-		b.envVals = map[string][]string{}
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, f := range b.envFiles {
-		raw, ok := readSmall(b.root, f)
-		if !ok {
-			continue
-		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
-			k, v, ok := strings.Cut(line, "=")
-			if !ok || strings.TrimSpace(k) != name {
-				continue
-			}
-			v = strings.Trim(strings.TrimSpace(v), "\"'")
-			if v != "" && !seen[v] {
-				seen[v] = true
-				out = append(out, v)
-			}
-		}
-	}
-	sort.Strings(out)
-	b.envVals[name] = out
-	return out
+	return graph.EnvValuesAt(b.envDirs, file, b.unitDir(file), name)
 }
 
 func hasWord(l []string, w string) bool {
@@ -1251,6 +1276,10 @@ func (b *routeBuilder) scopeCalls(rf *routeFile, site map[int]bool, skip func(in
 				}
 				scope = scope || holds(a.BodyOff, a.BodyEnd, param, i)
 			}
+			// a list argument whose elements register sites is a scope too (spec W10 D4.1)
+			if va := valueArg(a); len(va.Items) > 0 {
+				scope = scope || holds(va.Off, va.End, "", i)
+			}
 		}
 		if !scope && c.Block > 0 && c.Block < len(f.Scopes) {
 			param := ""
@@ -1324,7 +1353,7 @@ func (b *routeBuilder) scopeNotSite(r routeRef) {
 
 // withdrawSite turns a verb-less site at file:line into a scope, with a row.
 func (b *routeBuilder) withdrawSite(s *graph.RouteSite, file string, line int, why string) {
-	if s.File == file && s.Line == line && len(s.Verbs) == 0 && !s.Client {
+	if s.File == file && s.Line == line && (len(s.Verbs) == 0 || s.CatchAll) && !s.Client {
 		s.Client = true
 		s.Registrar = "scope"
 		b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: s.File, Line: s.Line, Text: s.Text, Code: graph.CodeScopeNotSite, Detail: "a registrar read as a leaf site is a scope: " + why})
@@ -1351,4 +1380,132 @@ func (b *routeBuilder) withdrawScopeSites() {
 			b.withdrawSite(&b.m.Sites[i], sc.site.File, sc.site.Line, "the lambda it takes holds routes")
 		}
 	}
+}
+
+// keywordPath finds the one keyword argument of a call that is a path literal, when the call also passes a
+// reference by keyword (a holder to mount): that path is the prefix of what the references name.
+func (b *routeBuilder) keywordPath(rf *routeFile, c lexis.Call) (*graph.RoutePath, int, bool) {
+	var found *graph.RoutePath
+	idx, refs := -1, 0
+	for ai, a := range c.Args {
+		if a.Name == "" {
+			return nil, -1, false // a call that also takes positional arguments is read by its own rules
+		}
+		va := valueArg(a)
+		if v, interp, ok := rf.strOf(va); ok && !interp && strings.HasPrefix(v, "/") && !strings.Contains(v, "://") {
+			if found != nil {
+				return nil, -1, false // two paths: nothing says which is the prefix
+			}
+			found, idx = &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}, ai
+			continue
+		}
+		if va.Fn {
+			refs++
+			continue
+		}
+		if len(va.Items) > 0 {
+			// a list of references or calls (a table of routes), not a list of words
+			for _, it := range va.Items {
+				if it.Str < 0 && !isNumberText(it.Text) {
+					refs++
+					break
+				}
+			}
+			continue
+		}
+		if va.Str < 0 && len(va.Pairs) == 0 && b.isHandlerArg(rf, va) {
+			refs++
+		}
+	}
+	if found == nil || refs == 0 {
+		return nil, -1, false
+	}
+	return found, idx, true
+}
+
+// listValues makes a value node of every variable bound to a list or map literal that holds calls: the sites among
+// its elements belong to it, never to the file (spec W10 D4.1).
+func (b *routeBuilder) listValues(rf *routeFile) {
+	for _, a := range rf.f.Assigns {
+		if a.Recv != "" || a.Expr == "" || a.Name == "" || (a.Kind != "decl" && a.Kind != "assign") {
+			continue
+		}
+		e := strings.TrimSpace(a.Expr)
+		if !strings.HasPrefix(e, "[") && !strings.HasPrefix(e, "{") {
+			continue
+		}
+		inside := rf.callsIn(a.ExprOff, a.ExprOff+len(a.Expr))
+		var mine []int
+		for _, i := range inside {
+			if !rf.f.Calls[i].Decl {
+				mine = append(mine, i)
+			}
+		}
+		if len(mine) == 0 {
+			continue
+		}
+		node := b.varNode(rf, a.Scope, a.Name)
+		if b.listNodes == nil {
+			b.listNodes = map[int]bool{}
+		}
+		b.listNodes[node] = true
+		for _, i := range mine {
+			rf.callCtx[rf.f.Calls[i].Off] = node
+		}
+	}
+	// a call that carries its own prefix by keyword and a list of sites: the call builds a value that holds them; the
+	// variable the call is assigned to is that value
+	for ci, c := range rf.f.Calls {
+		if c.Decl || c.Off >= len(rf.f.Mask) || rf.f.Mask[c.Off] {
+			continue
+		}
+		kp, _, ok := b.keywordPath(rf, c)
+		if !ok {
+			continue
+		}
+		var inner []int
+		for _, a := range c.Args {
+			if va := valueArg(a); a.Name != "" && len(va.Items) > 0 {
+				for _, i := range rf.callsIn(va.Off, va.End) {
+					if !rf.f.Calls[i].Decl && i != ci && rf.f.Calls[i].End <= va.End {
+						inner = append(inner, i)
+					}
+				}
+			}
+		}
+		if len(inner) == 0 {
+			continue
+		}
+		id := b.node(rf.path+"#value#"+itoaR(c.Off), graph.RouteNode{File: rf.path, Kind: "value", Name: c.Name(), Ctor: c.Name(), Gen: true})
+		if _, ok := b.valScope[id]; !ok {
+			b.valScope[id] = c.Scope
+		}
+		b.m.Nodes[id].Own, b.m.Nodes[id].OwnSite = kp, rf.site(c.Line)
+		for _, i := range inner {
+			rf.callCtx[rf.f.Calls[i].Off] = id
+		}
+		for _, a := range rf.f.Assigns {
+			if a.Recv == "" && a.Expr != "" && a.ExprOff+len(a.Expr) == c.End && (a.Kind == "decl" || a.Kind == "assign") {
+				b.bindVar(rf, a, id)
+			}
+		}
+	}
+}
+
+// inlineTable says a call carries a list of calls by keyword: a table of routes written in place.
+func (b *routeBuilder) inlineTable(rf *routeFile, c lexis.Call) bool {
+	for _, a := range c.Args {
+		if va := valueArg(a); a.Name != "" && len(va.Items) > 0 && len(rf.callsIn(va.Off, va.End)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// declaredAnywhere says a function of the name is declared in the repository (the code index covers files not read yet).
+func (b *routeBuilder) declaredAnywhere(name string) bool {
+	if len(b.funcDecls[name]) > 0 {
+		return true
+	}
+	return b.code != nil && len(b.code.FuncsNamed(name)) > 0
 }

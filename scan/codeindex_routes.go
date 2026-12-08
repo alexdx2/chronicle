@@ -51,7 +51,9 @@ type routeBuilder struct {
 	scopeCands  []scopeCand
 	unresolved  map[string]bool
 	calledNames map[string]bool
-	valScope    map[int]int // a value a chain made -> the lexical scope of its head call (spec W9 R8)
+	kwCtors     []kwCtor     // constructors that carry a path by keyword (spec W10 D3)
+	listNodes   map[int]bool // variables bound to a list or map literal that holds calls (spec W10 D4.1)
+	valScope    map[int]int  // a value a chain made -> the lexical scope of its head call (spec W9 R8)
 	plain       []plainCall
 	methods     []pendingMethod
 	noted       map[string]bool
@@ -68,8 +70,9 @@ type routeBuilder struct {
 	servlets  []servletRow
 	dry       bool // a dry run reads what is a site without making a scope
 	root      string
-	envFiles  []string // dotenv files of the repository (`.env`, `.env.prod`, `dev.env`)
-	envVals   map[string][]string
+	envFiles  []string                       // dotenv files of the repository (`.env`, `.env.prod`, `dev.env`)
+	envDirs   map[string]map[string][]string // dotenv values by the directory of the file that holds them
+	unitDir   func(string) string
 }
 
 type funcDecl struct {
@@ -104,6 +107,8 @@ type routeFile struct {
 	scopeCalls map[int]bool
 	// decided: what the data-flow pass decided for a call, by offset ("region", "ref", "prefix"): a lexicon reader runs only on a call it decided nothing for (spec W9 R1.2).
 	decided map[int]string
+	// nextLink: the call chained on each call (by index), -1 for none; built on first use.
+	nextLink []int
 }
 
 // callsIn lists the indexes of the calls whose offset lies in [from, to), by offset.
@@ -158,6 +163,8 @@ type routeRef struct {
 	ownp   bool // the scope the reference is mounted in carries a prefix of its own
 	parts  []string
 	prefix *graph.RoutePath
+	// kwPrefix: the prefix is the call's keyword path (spec W10 D4.2): it applies only to a list value
+	kwPrefix bool
 }
 
 type plainCall struct {
@@ -340,8 +347,16 @@ func (b *routeBuilder) pathOfArg(rf *routeFile, a lexis.Arg) *graph.RoutePath {
 		}
 		return &graph.RoutePath{Text: v, File: rf.path, Line: a.Line}
 	}
+	// a concatenation that writes a path piece (`ctx + "/s"`, `base . '/x'`): the value resolver reads it where the
+	// route is composed (spec W10 D3)
+	if t := strings.TrimSpace(a.Text); a.Name == "" && a.Str < 0 && !a.Fn && len(a.Items) == 0 && len(a.Pairs) == 0 && concatPathRe.MatchString(t) {
+		return &graph.RoutePath{Text: t, Expr: true, File: rf.path, Line: a.Line}
+	}
 	return nil
 }
+
+// concatPathRe: an expression of names and string literals joined by an operator, one literal holding a slash.
+var concatPathRe = regexp.MustCompile(`^[\w$.@\[\]()]*\s*(?:\+|\.|<>)\s*["'` + "`" + `][^"'` + "`" + `]*/[^"'` + "`" + `]*["'` + "`" + `]|^["'` + "`" + `][^"'` + "`" + `]*/[^"'` + "`" + `]*["'` + "`" + `]\s*(?:\+|\.|<>)\s*[\w$.@\[\]()]+$`)
 
 func shapedPath(p *graph.RoutePath, nargs int) bool {
 	return p != nil && !p.Expr && (strings.HasPrefix(p.Text, "/") || p.Text == "" && nargs >= 2)
@@ -465,6 +480,12 @@ func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, mo
 		notes: func(fw, file, reason string) { t.NoteRoute(fw, file, reason) }}
 	root := ss.root
 	b.root = root
+	b.unitDir = func(f string) string {
+		if d := moduleDir(f); d != "." {
+			return d
+		}
+		return ""
+	}
 	fileSet := map[string]bool{}
 	for _, p := range files {
 		fileSet[p] = true
@@ -473,6 +494,7 @@ func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, mo
 		}
 	}
 	b.readManifests(root, files)
+	t.EnvDirs = b.envTable()
 	var engine []string
 	for _, p := range files {
 		if lx.EngineFile(p) && isRouteScanned(p) {
@@ -513,8 +535,12 @@ func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, mo
 		b.files[p] = rf
 	}
 	b.resolve(t, fileSet)
+	b.applyKwCtors()
 	b.pruneFlow()
 	b.reach(moduleDir)
+	b.holders()
+	b.reachGraph(files, fileSet, moduleDir)
+	t.RouteReach = b.m.Reach
 	b.units(t, root, files, modFiles, moduleDir)
 	b.m.Mounts = append(b.m.Mounts, b.servletMounts(root, files, moduleDir)...)
 	if len(b.m.Sites) > 0 || len(b.m.Mounts) > 0 {
@@ -757,6 +783,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 			b.ctrlVersion(rf, a, s)
 		}
 		b.typePrefixMember(rf, s, id)
+		b.superPrefix(rf, s, id)
 		b.resourceSites(rf, s, id, annotsOf)
 		if !s.Interface {
 			for _, sup := range supertypes(f, s) {
@@ -779,6 +806,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 		}
 	}
 	b.unitCalls(rf)
+	b.kwCtorPrefixes(rf)
 	// 3. chains, lambda regions and references from structure; then regions of mounting calls and assignments that make scopes
 	b.flow(rf)
 	b.assigns(rf)
@@ -961,7 +989,7 @@ func (b *routeBuilder) mountCall(rf *routeFile, c lexis.Call) (int, bool) {
 			prefix = w
 			break
 		}
-		if p := b.pathOfArg(rf, arg); p != nil && (strings.HasPrefix(p.Text, "/") || p.Text == "" && !p.Expr || b.slashlessMount(rf, c, p)) {
+		if p := b.pathOfArg(rf, arg); p != nil && (strings.HasPrefix(p.Text, "/") || p.Text == "" && !p.Expr || b.slashlessMount(rf, c, p) || p.Expr && concatPathRe.MatchString(p.Text)) {
 			prefix = p
 			viaOption = arg.Name != "" && b.lx.PrefixCall(arg.Name)
 			break
@@ -1180,6 +1208,12 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 		}
 	}
 	if vs, p, ok := b.registrarSite(rf, c); ok {
+		if len(vs) == 0 {
+			vs = b.trailingVerbs(rf, c) // `x("/p", h).verbs(GET)` (spec W10 D6.3)
+		}
+		if len(vs) == 0 {
+			vs = b.keywordVerbs(rf, c) // `Leaf("/", run=a, verbs=["GET"])` (spec W10 D4)
+		}
 		b.addSite(rf, c, vs, p, c.Line)
 		return true
 	}
@@ -1199,7 +1233,7 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 				continue
 			}
 		}
-		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) || b.slashless(rf, c, p) || b.decoratedEmpty(rf, c, p) {
+		if p := b.pathOfArg(rf, arg); shapedPath(p, len(c.Args)) || b.slashless(rf, c, p) || b.decoratedEmpty(rf, c, p) || b.exprPath(rf, c, p) {
 			b.addSite(rf, c, []string{verb}, p, c.Line)
 			return true
 		}
@@ -1453,6 +1487,7 @@ func (b *routeBuilder) resolve(t *graph.ConfigHosts, fileSet map[string]bool) {
 		if b.files[d.file] == nil {
 			continue
 		}
+		b.invokedLambdas(rf, pc, d)
 		key := d.file + "#func#" + itoaR(d.scope)
 		to, ok := b.nodes[key]
 		if !ok || to == pc.from || !(hasSites[to] || b.hasRegionIn(to)) {
@@ -1894,4 +1929,211 @@ func hasShorthandKey(obj string) bool {
 		}
 	}
 	return false
+}
+
+// superPrefix: a type whose supertype is constructed with a path (`class K : Base("/p")`) gives that path to every
+// route its methods register (spec W10 D4.4).
+func (b *routeBuilder) superPrefix(rf *routeFile, s lexis.Scope, node int) {
+	if b.m.Nodes[node].Own != nil || s.Interface {
+		return
+	}
+	sups := supertypes(rf.f, s)
+	if len(sups) == 0 {
+		return
+	}
+	for _, c := range rf.f.Calls {
+		if c.Decl || c.Line != s.Line || len(c.Args) == 0 || len(c.Callee) != 1 {
+			continue
+		}
+		for _, sup := range sups {
+			if sup != c.Name() {
+				continue
+			}
+			if v, interp, ok := rf.strOf(c.Args[0]); ok && !interp && strings.HasPrefix(v, "/") {
+				b.m.Nodes[node].Own = &graph.RoutePath{Text: v, File: rf.path, Line: c.Line}
+				b.m.Nodes[node].OwnSite = rf.site(c.Line)
+				// the methods of the type are served under it
+				for _, ms := range rf.f.Scopes {
+					if ms.Kind == lexis.ScopeFunc && ms.Parent == s.ID {
+						b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: node, To: b.funcNode(rf, ms.ID), Inner: true, Via: true, Gen: true,
+							Site: rf.site(c.Line)})
+					}
+				}
+				return
+			}
+		}
+	}
+}
+
+// exprPath says a verb call's path is an expression the value resolver reads where the route is composed: a template
+// or a concatenation that writes a slash, in a call that goes on to take a handler (spec W10 D3). A path no part of
+// which the resolver can fix gives no route.
+func (b *routeBuilder) exprPath(rf *routeFile, c lexis.Call, p *graph.RoutePath) bool {
+	if p == nil || !p.Expr || len(c.Args) < 2 || !strings.Contains(p.Text, "/") || strings.ContainsAny(p.Text, "\n") {
+		return false
+	}
+	for _, a := range c.Args[1:] {
+		if a.Fn || b.isHandlerArg(rf, a) {
+			return true
+		}
+	}
+	return false
+}
+
+type kwCtor struct {
+	key  string // the node key of the variable: made only when something registers on it
+	p    *graph.RoutePath
+	site graph.PrefixSite
+}
+
+// kwCtorPrefixes notes a variable built by a constructor that carries a path by keyword (`pack = Pack("a", lead="/x")`):
+// when routes are registered on the variable later, the path is its own prefix, whatever the key is named.
+func (b *routeBuilder) kwCtorPrefixes(rf *routeFile) {
+	for _, a := range rf.f.Assigns {
+		if a.Recv != "" || a.Expr == "" || a.Name == "" || (a.Kind != "decl" && a.Kind != "assign") {
+			continue
+		}
+		for _, i := range rf.callsAtSpan(a.ExprOff, a.ExprOff+len(a.Expr)) {
+			c := rf.f.Calls[i]
+			if c.Decl || c.Chained || len(c.Callee) != 1 || b.inlineTable(rf, c) || b.handsHolders(rf, c) {
+				continue
+			}
+			var found *graph.RoutePath
+			many := false
+			for _, ar := range c.Args {
+				if ar.Name == "" {
+					continue
+				}
+				va := valueArg(ar)
+				if v, interp, ok := rf.strOf(va); ok && !interp && strings.HasPrefix(v, "/") && !strings.Contains(v, "://") {
+					many = many || found != nil
+					found = &graph.RoutePath{Text: v, File: rf.path, Line: ar.Line}
+				} else if ok && interp && strings.Contains(va.Text, "/") && !strings.Contains(va.Text, "://") {
+					// an interpolated path: the value resolver reads it where the route is composed
+					many = many || found != nil
+					found = &graph.RoutePath{Text: strings.TrimSpace(va.Text), Expr: true, File: rf.path, Line: ar.Line}
+				}
+			}
+			if found != nil && !many {
+				b.kwCtors = append(b.kwCtors, kwCtor{key: rf.path + "#var#" + itoaR(a.Scope) + "#" + a.Name, p: found, site: rf.site(found.Line)})
+			}
+		}
+	}
+}
+
+// applyKwCtors gives the keyword path of a constructor to the variable it built when routes are registered on it.
+func (b *routeBuilder) applyKwCtors() {
+	for _, k := range b.kwCtors {
+		node, ok := b.nodes[k.key]
+		if !ok {
+			continue
+		}
+		if own := b.m.Nodes[node].Own; (own == nil || !strings.HasPrefix(own.Text, "/")) && b.nodeUsed(node) {
+			b.m.Nodes[node].Own, b.m.Nodes[node].OwnSite = k.p, k.site
+		}
+	}
+}
+
+// handsHolders says a call hands references or tables over by keyword: its keyword path is the prefix of what it
+// hands (flowArgs reads it), not the own prefix of the variable the call is assigned to.
+func (b *routeBuilder) handsHolders(rf *routeFile, c lexis.Call) bool {
+	_, _, ok := b.keywordPath(rf, c)
+	return ok
+}
+
+// invokedLambdas: a parameter the function calls (`f(root())`) runs the lambda each caller passes there, so the
+// sites of that lambda join the scope the call stands in (spec W10 D4.3).
+func (b *routeBuilder) invokedLambdas(rf *routeFile, pc plainCall, d funcDecl) {
+	df := b.files[d.file]
+	if df == nil || d.scope < 0 || d.scope >= len(df.f.Scopes) {
+		return
+	}
+	fs := df.f.Scopes[d.scope]
+	pos := 0
+	for _, a := range pc.args {
+		if a.Name != "" {
+			continue
+		}
+		k := pos
+		pos++
+		if !a.Fn || a.BodyEnd <= a.BodyOff || k >= len(fs.Params) {
+			continue
+		}
+		to, ok := b.nodes[rf.path+"#fnregion#"+itoaR(a.Off)]
+		if !ok {
+			// the lexicon read the call: what stands in the lambda is mounted where the call stands; move it to where the
+			// function invokes the parameter
+			b.moveLambdaMounts(rf, pc, df, fs, fs.Params[k], a)
+			continue
+		}
+		for _, c2 := range df.f.Calls {
+			if c2.Decl || len(c2.Callee) != 1 || c2.Name() != fs.Params[k] || c2.Line < fs.Line || c2.Line > maxInt(fs.EndLine, fs.Line) {
+				continue
+			}
+			from := df.regionAt(c2)
+			if from < 0 {
+				// the call stands in the arguments of a chain link that opened a value (`root().nest("/v", f(root()))`)
+				for _, c1 := range df.f.Calls {
+					if c1.Decl || c1.Off == c2.Off || c1.Line < fs.Line || c1.Line > maxInt(fs.EndLine, fs.Line) {
+						continue
+					}
+					for _, a1 := range c1.Args {
+						if c2.Off >= a1.Off && c2.End <= a1.End {
+							if id, ok := b.nodes[df.path+"#value#"+itoaR(c1.Off)]; ok {
+								from = id
+							}
+						}
+					}
+				}
+			}
+			if from < 0 {
+				from = b.funcNode(df, d.scope)
+			}
+			if from == to {
+				continue
+			}
+			dup := false
+			for _, mt := range b.m.Mounts {
+				dup = dup || mt.From == from && mt.To == to
+			}
+			if !dup {
+				b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: from, To: to, Gen: true, Site: pc.site})
+				// the lambda runs where the function calls it, not where the caller wrote it
+				kept := b.m.Mounts[:0]
+				for _, mt := range b.m.Mounts {
+					if mt.To == to && mt.From != from && mt.From == pc.from {
+						continue
+					}
+					kept = append(kept, mt)
+				}
+				b.m.Mounts = kept
+			}
+		}
+	}
+}
+
+// moveLambdaMounts re-roots the mounts of the regions inside a lambda argument at the place its function calls it.
+func (b *routeBuilder) moveLambdaMounts(rf *routeFile, pc plainCall, df *routeFile, fs lexis.Scope, param string, a lexis.Arg) {
+	var from = -1
+	for _, c2 := range df.f.Calls {
+		if c2.Decl || len(c2.Callee) != 1 || c2.Name() != param || c2.Line < fs.Line || c2.Line > maxInt(fs.EndLine, fs.Line) {
+			continue
+		}
+		from = df.regionAt(c2)
+	}
+	if from < 0 {
+		return
+	}
+	inside := map[int]bool{}
+	for _, r := range rf.regions {
+		if r.start >= a.BodyOff && r.start < a.BodyEnd {
+			inside[r.node] = true
+		}
+	}
+	for i := range b.m.Mounts {
+		mt := &b.m.Mounts[i]
+		if mt.From == pc.from && inside[mt.To] && mt.To != from {
+			mt.From = from
+		}
+	}
 }

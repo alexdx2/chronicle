@@ -40,3 +40,20 @@ func TestChannelsW9_PositiveEvidence(t *testing.T) {
 		}
 	})
 }
+
+// W10 D5: a channel call inside a type the entry points never reach is dropped (W9-CH-UNREACHED); the same call
+// in a referenced one stays.
+func TestChannelsW10_CallInAnUnreferencedFunction(t *testing.T) {
+	eachLexicon3(t, []string{"drop"}, func(t *testing.T) {
+		files := map[string]string{"app/c.py": "import pika\nch = pika.connect().channel()\n\nclass Old(Base):\n    def go(self):\n        ch.drop(EX, \"orders.created\", msg)\n"}
+		g, _ := sitesOf(t, files, "app/c.py")
+		if code, _ := g.channelPositive("app/c.py", "orders.created"); code != "" {
+			t.Fatalf("a call at the top level of a module stays: %q", code)
+		}
+		g.domainConfig.RouteReach = &RouteReach{Files: map[string]bool{"app/c.py": true},
+			Spans: map[string][]ReachSpan{"app/c.py": {{Lo: 4, Hi: 6, Name: "Old", Kind: "type"}}}}
+		if code, _ := g.channelPositive("app/c.py", "orders.created"); code != CodeChUnreached {
+			t.Errorf("a call in an unreferenced type: %q", code)
+		}
+	})
+}

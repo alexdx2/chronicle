@@ -46,6 +46,12 @@ type Syntax struct {
 	BlockWords []string `yaml:"block_words"`
 	// MemberArrow: `->` selects a member (`$a->b`); elsewhere it opens a lambda body (`x -> ..`).
 	MemberArrow bool `yaml:"member_arrow"`
+	// SelfLeaders: what stands before a field name to mean the field of the implicit receiver (`@root`).
+	SelfLeaders []string `yaml:"self_leaders"`
+	// VarSigils: what stands before the name of a variable or a parameter without being part of the name (`$ctx`).
+	VarSigils []string `yaml:"var_sigils"`
+	// LambdaArrows: what separates the parameters of a function literal from its body (`(a) => ..`, `(a) -> ..`).
+	LambdaArrows []string `yaml:"lambda_arrows"`
 	// SelfWords: the names of the receiver a method gets implicitly (`self`, `this`, `cls`, `$this`).
 	SelfWords []string `yaml:"self_words"`
 	// AmbientImports: an import that binds no name makes the names of its module available (`using A.B;`, `require "x"`).
@@ -121,6 +127,8 @@ type Values struct {
 	TrueWords  []string `yaml:"true_words"`
 	FalseWords []string `yaml:"false_words"`
 	NullWords  []string `yaml:"null_words"`
+	// ReturnWords open the statement that returns a value from a function.
+	ReturnWords []string `yaml:"return_words"`
 }
 
 // SinkRow is one row of calls.request_sinks.
@@ -366,6 +374,7 @@ type Lexicon struct {
 	funcKw, typeKw, ctlKw, modKw, impKw map[string]bool
 	blockNon                            map[string]bool
 	valSets                             map[string]map[string]bool
+	selfSet                             map[string]bool
 	importRule                          map[string]int
 }
 
@@ -546,6 +555,7 @@ func (lx *Lexicon) buildSets() {
 	lx.funcKw, lx.typeKw, lx.ctlKw = set(lx.DeclKeywords.Func), set(lx.DeclKeywords.Type), set(lx.ControlKeywords)
 	lx.modKw, lx.impKw = set(lx.AssignModifiers), set(lx.ImportCalls)
 	lx.blockNon = set(lx.BlockNonCalls)
+	lx.selfSet = set(lx.SelfWordsAll())
 	v := lx.Values
 	lx.valSets = map[string]map[string]bool{
 		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
@@ -568,8 +578,8 @@ func (lx *Lexicon) buildSets() {
 	}
 	r := &lx.Routes
 	r.sets = map[string]map[string]bool{
-		"engine_exts": set(r.EngineExts), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),
-		"entry_funcs": set(r.EntryFuncs), "path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
+		"engine_exts": set(r.EngineExts), "mention_exts": set(r.MentionExts), "process_files": set(r.ProcessFiles), "verb_affixes": set(r.VerbAffixes), "path_annots": set(r.PathAnnots),
+		"entry_funcs": set(r.EntryFuncs), "entry_values": set(r.EntryValues), "path_args": set(r.PathArgs), "verb_args": set(r.VerbArgs), "verb_arg_calls": set(r.VerbArgCalls),
 		"route_head_calls": set(r.RouteHeadCalls), "mount_callers": set(r.MountCallers), "path_wrappers": set(r.PathWrappers),
 		"scope_prefix_args": set(r.ScopePrefixArgs), "derive_calls": set(r.DeriveCalls), "own_prefix_calls": set(r.OwnPrefixCalls),
 		"verb_path_calls": set(r.VerbPathCalls), "mount_wrappers": set(r.MountWrappers), "verbless_calls": set(r.VerblessCalls),
@@ -1086,34 +1096,39 @@ type ModuleManifest struct {
 
 // Routes is the routes section.
 type Routes struct {
-	EngineExts      []string            `yaml:"engine_exts"`
-	VerbWords       map[string][]string `yaml:"verb_words"`
-	VerbAffixes     []string            `yaml:"verb_affixes"`
-	VerbMethods     map[string][]string `yaml:"verb_methods"`
-	PathAnnots      []string            `yaml:"path_annots"`
-	PathArgs        []string            `yaml:"path_args"`
-	VerbArgs        []string            `yaml:"verb_args"`
-	EntryFuncs      []string            `yaml:"entry_funcs"`
-	VerbArgCalls    []string            `yaml:"verb_arg_calls"`
-	RouteHeadCalls  []string            `yaml:"route_head_calls"`
-	MountCallers    []string            `yaml:"mount_callers"`
-	PathWrappers    []string            `yaml:"path_wrappers"`
-	ScopePrefixArgs []string            `yaml:"scope_prefix_args"`
-	RouteObjectKeys ObjectKeys          `yaml:"route_object_keys"`
-	DeriveCalls     []string            `yaml:"derive_calls"`
-	OwnPrefixCalls  []string            `yaml:"own_prefix_calls"`
-	VerbPathCalls   []string            `yaml:"verb_path_calls"`
-	MountWrappers   []string            `yaml:"mount_wrappers"`
-	VerblessCalls   []string            `yaml:"verbless_calls"`
-	SlashlessExts   []string            `yaml:"slashless_exts"`
-	RouteReceivers  []string            `yaml:"route_receivers"`
-	IncludeCalls    []string            `yaml:"include_calls"`
-	ReplaceMounts   []string            `yaml:"replace_mounts"`
-	ResourceTypes   ResourceTypes       `yaml:"resource_types"`
-	SymbolPathExts  []string            `yaml:"symbol_path_exts"`
-	PrefixHeadCalls []string            `yaml:"prefix_head_calls"`
-	SubRouterCtors  []string            `yaml:"sub_router_ctors"`
-	RouterCtors     []string            `yaml:"router_ctors"`
+	EngineExts  []string `yaml:"engine_exts"`
+	MentionExts []string `yaml:"mention_exts"`
+	// ProcessFiles: files by base name that name the files a process starts (a package manifest's scripts).
+	ProcessFiles []string            `yaml:"process_files"`
+	VerbWords    map[string][]string `yaml:"verb_words"`
+	VerbAffixes  []string            `yaml:"verb_affixes"`
+	VerbMethods  map[string][]string `yaml:"verb_methods"`
+	PathAnnots   []string            `yaml:"path_annots"`
+	PathArgs     []string            `yaml:"path_args"`
+	VerbArgs     []string            `yaml:"verb_args"`
+	EntryFuncs   []string            `yaml:"entry_funcs"`
+	// EntryValues: module-level names a runtime reads by convention: no reference of the repository is needed (spec W10 D5).
+	EntryValues     []string      `yaml:"entry_values"`
+	VerbArgCalls    []string      `yaml:"verb_arg_calls"`
+	RouteHeadCalls  []string      `yaml:"route_head_calls"`
+	MountCallers    []string      `yaml:"mount_callers"`
+	PathWrappers    []string      `yaml:"path_wrappers"`
+	ScopePrefixArgs []string      `yaml:"scope_prefix_args"`
+	RouteObjectKeys ObjectKeys    `yaml:"route_object_keys"`
+	DeriveCalls     []string      `yaml:"derive_calls"`
+	OwnPrefixCalls  []string      `yaml:"own_prefix_calls"`
+	VerbPathCalls   []string      `yaml:"verb_path_calls"`
+	MountWrappers   []string      `yaml:"mount_wrappers"`
+	VerblessCalls   []string      `yaml:"verbless_calls"`
+	SlashlessExts   []string      `yaml:"slashless_exts"`
+	RouteReceivers  []string      `yaml:"route_receivers"`
+	IncludeCalls    []string      `yaml:"include_calls"`
+	ReplaceMounts   []string      `yaml:"replace_mounts"`
+	ResourceTypes   ResourceTypes `yaml:"resource_types"`
+	SymbolPathExts  []string      `yaml:"symbol_path_exts"`
+	PrefixHeadCalls []string      `yaml:"prefix_head_calls"`
+	SubRouterCtors  []string      `yaml:"sub_router_ctors"`
+	RouterCtors     []string      `yaml:"router_ctors"`
 	// TableAttrs name the attribute of a router object that is its route table (`include(router.urls)`).
 	TableAttrs []string `yaml:"table_attrs"`
 	// OperationMethods are "methods" that name an operation served through one endpoint, not a route.

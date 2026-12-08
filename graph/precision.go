@@ -226,13 +226,37 @@ func nameAsPath(src, p string) string {
 			return ""
 		}
 		q := regexp.QuoteMeta(s)
-		if routeLiteralRe(s).MatchString(src) {
-			return ""
+		// every pattern below spells the segment itself: they are tried on the few lines around each place the file
+		// writes it, never on the whole file
+		var local [3]*regexp.Regexp
+		compile := func() {
+			if local[0] == nil {
+				local[0] = routeLiteralRe(s)
+				local[1] = regexp.MustCompile(paramAccessorRe + `\s*[(\[.]\s*[("']*\s*["'` + "`" + `]` + q + `["'` + "`" + `]`)
+				local[2] = regexp.MustCompile(`\b(?:function|def|fun|func|fn)\s+` + q + `\s*[(<]`)
+			}
+		}
+		lit, acc, fn := false, false, false
+		for from := 0; ; {
+			i := strings.Index(src[from:], s)
+			if i < 0 {
+				break
+			}
+			i += from
+			from = i + len(s)
+			compile()
+			win := src[lineWindowStart(src, i, 4):lineWindowEnd(src, i+len(s), 2)]
+			lit = lit || local[0].MatchString(win)
+			acc = acc || local[1].MatchString(win)
+			fn = fn || local[2].MatchString(win)
+			if lit {
+				return ""
+			}
 		}
 		switch {
-		case regexp.MustCompile(paramAccessorRe + `\s*[(\[.]\s*[("']*\s*["'` + "`" + `]` + q + `["'` + "`" + `]`).MatchString(src):
+		case acc:
 			why = "a path parameter's name (the argument of its accessor), written as a literal route segment"
-		case regexp.MustCompile(`\b(?:function|def|fun|func|fn)\s+` + q + `\s*[(<]`).MatchString(src):
+		case fn:
 			why = "a method name written as a route segment; no route declaration spells it"
 		default:
 			return ""
@@ -515,7 +539,20 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				}
 				verdictSet = true
 			}
-			if verdict == ServerNo {
+			anchoredOK := false
+			if verdict == ServerNo && c != nil && g.lex().EngineFile(fp) {
+				// the text rules no longer decide alone for a file of a family the engine reads (spec W10 D1.4): a claim
+				// whose anchor the file writes, beside a registration, in code the entry points reach, stands as a site of
+				// its own. A file of any other family stays judged by the text rules: nothing there says what is served.
+				if line, _, ok := g.claimAnchor(fp, f, endpointFactPath(f), c); ok {
+					if reached, _ := c.RouteReach.At(fp, line); reached {
+						g.note(Disposition{File: fp, Line: f.Line, Kind: "endpoint", Origin: OriginModelAnchored, Stage: StagePrecision, Raw: rawFact(f), Outcome: OutcomeKept, Code: CodeEpAnchored,
+							Detail: "the file shows no server evidence (" + verdictWhy + ") but writes the route's anchor at line " + itoa(line)})
+						anchoredOK = true
+					}
+				}
+			}
+			if verdict == ServerNo && !anchoredOK {
 				g.precisionFact(fp, f, OutcomeDropped, CodeEpNoServerEvidence, "endpoint "+label, "no server route evidence in the file ("+verdictWhy+"): a client, script or page router calls or names routes, it serves none")
 				continue
 			}
@@ -611,4 +648,31 @@ func (g *Graph) resolveConstEndpoint(fp string, f Fact, p string, readSrc func()
 	f.ComposedRoute = true
 	f.PrefixSites = append(f.PrefixSites, sites...)
 	return f, ""
+}
+
+// lineWindowStart is the offset of the start of the line n lines above the one holding off.
+func lineWindowStart(src string, off, n int) int {
+	for ; n >= 0 && off > 0; n-- {
+		j := strings.LastIndexByte(src[:off], '\n')
+		if j < 0 {
+			return 0
+		}
+		if n == 0 {
+			return j + 1
+		}
+		off = j
+	}
+	return off
+}
+
+// lineWindowEnd is the offset of the end of the line n lines below the one holding off.
+func lineWindowEnd(src string, off, n int) int {
+	for ; n >= 0 && off < len(src); n-- {
+		j := strings.IndexByte(src[off:], '\n')
+		if j < 0 {
+			return len(src)
+		}
+		off += j + 1
+	}
+	return minI(off, len(src))
 }

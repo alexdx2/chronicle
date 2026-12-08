@@ -47,6 +47,8 @@ const (
 	OriginAST    = "ast"
 	OriginConfig = "config"
 	OriginDeps   = "deps"
+	// OriginModelAnchored: a model claim the engine checked in the code and kept as a site of its own (spec W10 D1)
+	OriginModelAnchored = "model-anchored"
 )
 
 // Disposition is one decision about one fact.

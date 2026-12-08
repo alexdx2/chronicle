@@ -55,6 +55,8 @@ type CodeCall struct {
 	Line  int
 	Scope int
 	Args  []CodeArg
+	// Recv is the receiver chain of the callee (`a.b.f(x)`: a, b); empty for a bare call.
+	Recv []string
 }
 
 // CodeArg is one argument of a call site.
@@ -501,6 +503,11 @@ func (x *CodeIndex) AddFile(f *lexis.File, types indexTypes) {
 			continue
 		}
 		cc := CodeCall{File: f.Path, Line: c.Line, Scope: c.Scope}
+		if len(c.Callee) > 1 && !c.Chained {
+			cc.Recv = c.Callee[:len(c.Callee)-1]
+		} else if c.Chained {
+			cc.Recv = []string{"()"} // the receiver is the value of another call: nothing names it
+		}
 		for _, a := range c.Args {
 			t := a.Text
 			if len(t) > 240 {
@@ -549,3 +556,85 @@ func (x *CodeIndex) Finish(types indexTypes) {
 
 // NewIndexTypes returns the scratch set AddFile and Finish share.
 func NewIndexTypes() indexTypes { return indexTypes{} }
+
+// CallReaches says a call of the name fn is a call of the function declared in file (inside the type class when it
+// is a method): the call is in the same file, in a file that imports the declaring file, or in the same directory,
+// and its receiver is the file's own, an import of the file, the type, or a variable built from the type. The same
+// name on an unrelated receiver is another function.
+func (x *CodeIndex) CallReaches(cc CodeCall, file, class, fn string) bool {
+	if x == nil {
+		return true
+	}
+	imports := func() bool {
+		for _, im := range x.ImportsOf(cc.File) {
+			for _, f := range x.ResolveImport(cc.File, im.Path) {
+				if f == file {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	same := cc.File == file
+	// a bare call of a name that the repository declares once (a function, or the constructor of a type) is a call of it,
+	// however the package reaches it (a workspace alias, an ambient import)
+	if len(cc.Recv) == 0 && len(x.FuncsNamed(fn))+len(x.TypeFiles[fn]) <= 1 {
+		return true
+	}
+	if !same && path.Dir(cc.File) != path.Dir(file) && !imports() {
+		return false
+	}
+	if len(cc.Recv) == 0 {
+		if same || path.Dir(cc.File) == path.Dir(file) {
+			return true
+		}
+		// a bare call of another file: the name is imported from it, or the import brings the module's names
+		for _, f := range x.ImportedFiles(cc.File, fn) {
+			if f == file {
+				return true
+			}
+		}
+		for _, im := range x.ImportsOf(cc.File) {
+			if len(im.Names) == 0 {
+				for _, f := range x.ResolveImport(cc.File, im.Path) {
+					if f == file {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	root := cc.Recv[0]
+	for _, w := range lexicon.Default().SelfWordsAll() {
+		if root == w {
+			return same || class == ""
+		}
+	}
+	if class != "" && (root == class || len(cc.Recv) == 1 && x.builtFrom(cc.File, root, class)) {
+		return true
+	}
+	if class != "" && len(x.FuncsNamed(fn)) == 1 {
+		return true // a method nothing else declares: the receiver's type is not needed
+	}
+	if class == "" {
+		// a function of a module: reached through the module's name
+		for _, f := range x.ImportedFiles(cc.File, root) {
+			if f == file {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// builtFrom says a definition of name in the file is written from a construction of the type.
+func (x *CodeIndex) builtFrom(file, name, class string) bool {
+	re := regexp.MustCompile(`(?:^|[^A-Za-z0-9_$])` + regexp.QuoteMeta(class) + `(?:$|[^A-Za-z0-9_$])`)
+	for _, d := range x.DefsNamed(name) {
+		if d.File == file && re.MatchString(d.Expr) {
+			return true
+		}
+	}
+	return false
+}

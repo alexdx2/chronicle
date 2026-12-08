@@ -76,6 +76,7 @@ families:
 #   brace         {expr}        (Python f"", C# $"", PHP "{$x}")
 families_syntax:
   clike:
+    lambda_arrows: ["=>", "->"]
     line: ["//"]
     block: [["/*", "*/"]]
     interp: {"`": dollar_brace}
@@ -86,6 +87,8 @@ families_syntax:
     supertype_words: [extends, implements, where]
     default_export: ['export\s+default', 'module\.exports\s*=']
   dollar:
+    lambda_arrows: ["=>", "->"]
+    var_sigils: ["$"]
     block_calls: true
     line: ["//"]
     block: [["/*", "*/"]]
@@ -97,6 +100,7 @@ families_syntax:
     self_words: [this]
     supertype_words: [extends, implements, where]
   csharp:
+    lambda_arrows: ["=>"]
     line: ["//"]
     block: [["/*", "*/"]]
     ref_separators: [".", "::"]
@@ -114,6 +118,8 @@ families_syntax:
     new_member: [new]
     self_words: [self]
   php:
+    lambda_arrows: ["=>"]
+    var_sigils: ["$"]
     pair_arrow: true
     line: ["//", "#"]
     block: [["/*", "*/"]]
@@ -131,6 +137,8 @@ families_syntax:
     self_words: [self, cls]
     bases_in_parens: true
   ruby:
+    lambda_arrows: ["->"]
+    self_leaders: ["@"]
     pair_arrow: true
     command_calls: true
     line: ["#"]
@@ -239,6 +247,8 @@ generated_markers:
 # Every list is matched on the LAST name of a call (or a suffix of the dotted
 # callee) and never on a framework: a row here is a spelling of a mechanism.
 values:
+  # The words that open the statement returning a value from a function.
+  return_words: [return]
   # f(x) is x: the text of its argument stands through it.
   transparent_calls: [encodeURIComponent, encodeURI, String, str, strval, toString, to_s, ToString, quote, quote_plus, quoteplus, escape, urlencode, rawurlencode, Sprint, Itoa, number_to_string]
   # recv.m(...) is recv: the text of the receiver stands through it.
@@ -345,6 +355,13 @@ routes:
   # per-framework collectors of the others keep their own files until their deletion.
   # Functions a program starts at: nothing calls them, the runtime does (spec W9 R8).
   entry_funcs: [main, Main, init, __main__]
+  # Module-level names a runtime reads by convention: a value of such a name needs no reference in the repository.
+  entry_values: [urlpatterns, routes, router, routers, app, application, handler, handlers, routing]
+  # Files that are no source the engine reads but name functions and types of it by a word (configuration, deploy
+  # scripts, bean files): a name written there is a reference (spec W10 D5).
+  # Files by base name that name the files a process starts (the scripts of a package manifest).
+  process_files: [package.json]
+  mention_exts: [.yaml, .yml, .toml, .cfg, .ini, .sh, .json, .conf, .mk, .cmake, .gradle, .xml, .properties]
   engine_exts: [.java, .kt, .kts, .scala, .groovy, .ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts, .go, .rs, .py, .rb, .ex, .exs, .php, .cs]
   # A word that is an HTTP verb, by verb. `ANY` words register every verb.
   verb_words:

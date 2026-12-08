@@ -991,7 +991,9 @@ func (g *Graph) channelPositive(filePath, name string) (code, detail string) {
 			sawCall = true
 			continue
 		}
-		if ok, sure := c.reached(cf, cf.f.Calls[p[0]].Scope); !ok {
+		if _, un := c.g.domainConfig.reachHolder(filePath, cf.f.Calls[p[0]].Line, true); un {
+			sawUnreached = true // the function or the type that holds the call is referenced by nothing (spec W10 D5)
+		} else if ok, sure := c.reached(cf, cf.f.Calls[p[0]].Scope); !ok {
 			sawUnreached = true
 		} else if ev == "ext" {
 			return "", ""

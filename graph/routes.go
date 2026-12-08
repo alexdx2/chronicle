@@ -39,6 +39,10 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 	cand := routeCand{site: si}
 	local, lsites, ok := comp.resolve(s.Local, PrefixSite{})
 	if !ok {
+		if comp.row != nil && s.Local != nil {
+			// an unresolvable part stops the path; it never yields "/" (spec W10 D3)
+			comp.row(s.File, s.Line, CodePathUnresolved, "the path "+s.Local.Text+" has a part nothing fixes: no route")
+		}
 		return cand
 	}
 	var chains []RootChain
@@ -194,6 +198,8 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 		verb        string
 	}
 	claimed := map[claimKey]bool{}
+	anchored := map[claimKey2]bool{}
+	var served map[string]map[string]bool
 	var scanned map[string]bool
 	outOfScope := map[string]bool{}
 
@@ -205,6 +211,12 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 			continue
 		}
 		sidx := m.SitesOf(fp)
+		serverSites := 0
+		for _, si := range sidx {
+			if st := m.Sites[si]; !st.Client && (len(st.Verbs) > 0 || st.FS) {
+				serverSites++
+			}
+		}
 		var out []Fact
 		for _, f := range files[i].facts {
 			if f.Kind != "endpoint" || f.Origin == configUseOrigin || !httpPrefixable(f.Method) {
@@ -212,6 +224,11 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				continue
 			}
 			path := endpointFactPath(f)
+			if why := g.deadClaimLine(fp, f.Line); why != "" {
+				// a claim in a range the file's own constants rule out is dropped, whether or not a site matched (spec W10 D5)
+				g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeDeadBranch, why)
+				continue
+			}
 			sawUnmounted := false
 			sawUnreached := ""
 			best, bestD := -1, 1<<30
@@ -253,6 +270,52 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				}
 				if d < bestD {
 					best, bestD = si, d
+				}
+			}
+			if best < 0 && serverSites == 0 {
+				// no site of the file backs the claim: its anchor is checked in the text (spec W10 D1). The engine's own
+				// sites stay first: a claim that is the tail of a route the engine composes in its unit is that route
+				if served == nil {
+					served = servedSuffixes(m, cand)
+				}
+				if served[m.UnitOf(fp)][strings.Join(routeSegs(path), "/")] {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint; the engine composes the route from a site of its unit")
+					continue
+				}
+				if line, why, ok := g.claimAnchor(fp, f, path, c); !ok {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint; "+why)
+					continue
+				} else if routeSeg(lastSeg(path)) != ":" && mountLine(m, fp, line) {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpPrefixAsRoute, "the anchor line mounts a part of the application: the claim names a mount, not a route")
+					continue
+				} else if reached, rwhy := c.RouteReach.At(fp, line); !reached {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpUnreached, rwhy)
+					continue
+				} else {
+					targets, tsites, unreached := g.anchoredTargets(fp, path, line, m, comp, c)
+					if unreached != "" {
+						g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpUnreached, unreached)
+						continue
+					}
+					for ti, target := range targets {
+						nf := f
+						if target != path || len(tsites[ti]) > 0 {
+							nf.InFilePath = path
+							nf.Target = target
+							if nf.To != "" && f.Target == "" {
+								nf.To = target
+							}
+							nf.PrefixSites = append(append([]PrefixSite{}, f.PrefixSites...), dedupSites(tsites[ti])...)
+							if target != path {
+								g.noteFact(StagePrecision, fp, f, OutcomeRewritten, CodeRouteComposed, path+" -> "+target)
+							}
+						}
+						g.note(Disposition{File: fp, Line: f.Line, Kind: "endpoint", Origin: OriginModelAnchored, Stage: StagePrecision, Raw: rawFact(f), Outcome: OutcomeKept, Code: CodeEpAnchored,
+							Detail: "no site in the file; the anchor is written at line " + itoa(line) + " and the holder is reached"})
+						out = append(out, nf)
+						anchored[claimKey2{fp, strings.ToUpper(strings.TrimSpace(nf.Method)), endpointFactPath(nf)}] = true
+					}
+					continue
 				}
 			}
 			if best < 0 {
@@ -322,6 +385,8 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 		}
 		files[i].facts = out
 	}
+
+	g.dropPrefixAsRoute(files, anchored, m, cand)
 
 	// sites no claim covers
 	byFile := map[string]int{}
@@ -639,4 +704,123 @@ func segsMatch(claim, served []string) bool {
 		return len(claim) >= n-1 && strings.Join(claim[:n-1], "/") == strings.Join(served[:n-1], "/")
 	}
 	return strings.Join(claim, "/") == strings.Join(served, "/")
+}
+
+type claimKey2 struct{ file, method, path string }
+
+// dropPrefixAsRoute drops an ANY claim that was anchored and whose path is a strict prefix of another endpoint of
+// its unit: it names a mount, not a route (spec W10 D1.3).
+func (g *Graph) dropPrefixAsRoute(files []fileFacts, anchored map[claimKey2]bool, m *RouteModel, cand func(int) routeCand) {
+	if len(anchored) == 0 {
+		return
+	}
+	byUnit := map[string][][]string{}
+	for i := range files {
+		u := m.UnitOf(files[i].filePath)
+		for _, f := range files[i].facts {
+			if f.Kind == "endpoint" {
+				byUnit[u] = append(byUnit[u], routeSegs(endpointFactPath(f)))
+			}
+		}
+	}
+	for si, s := range m.Sites {
+		if s.Client {
+			continue
+		}
+		u := m.UnitOf(s.File)
+		for _, p := range cand(si).paths {
+			byUnit[u] = append(byUnit[u], routeSegs(p))
+		}
+	}
+	for i := range files {
+		fp := files[i].filePath
+		var kept []Fact
+		changed := false
+		for _, f := range files[i].facts {
+			k := claimKey2{fp, strings.ToUpper(strings.TrimSpace(f.Method)), endpointFactPath(f)}
+			if f.Kind == "endpoint" && anchored[k] && (k.method == "ANY" || k.method == "ALL") {
+				mine := routeSegs(k.path)
+				prefix := false
+				for _, other := range byUnit[m.UnitOf(fp)] {
+					if len(other) > len(mine) && strings.Join(other[:len(mine)], "/") == strings.Join(mine, "/") {
+						prefix = true
+						break
+					}
+				}
+				if prefix {
+					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpPrefixAsRoute, "an ANY claim whose path is a strict prefix of another endpoint of the unit names a mount")
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, f)
+		}
+		if changed {
+			files[i].facts = kept
+		}
+	}
+}
+
+func lastSeg(path string) string {
+	segs := splitRoute(path)
+	if len(segs) == 0 {
+		return ""
+	}
+	return segs[len(segs)-1]
+}
+
+// mountLine says a line of a file writes a mount of the route model: it names a prefix, whatever verb a claim gives it.
+func mountLine(m *RouteModel, file string, line int) bool {
+	for _, mt := range m.Mounts {
+		if mt.Site.File == file && mt.Site.Line == line && !mt.Inner {
+			return true
+		}
+	}
+	return false
+}
+
+// servedSuffixes lists, per unit, every tail of every route the engine composes (segments joined by "/").
+func servedSuffixes(m *RouteModel, cand func(int) routeCand) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	for si, s := range m.Sites {
+		if s.Client || len(s.Verbs) == 0 && !s.FS {
+			continue
+		}
+		u := m.UnitOf(s.File)
+		if out[u] == nil {
+			out[u] = map[string]bool{}
+		}
+		for _, p := range cand(si).paths {
+			segs := routeSegs(p)
+			for i := range segs {
+				out[u][strings.Join(segs[i:], "/")] = true
+			}
+		}
+	}
+	return out
+}
+
+// deadClaimLine says a line of a file lies in a dead range (code after an early exit or in a branch a constant rules out).
+func (g *Graph) deadClaimLine(fp string, line int) string {
+	if line <= 0 {
+		return ""
+	}
+	cf := g.codeFile(fp)
+	if cf == nil {
+		return ""
+	}
+	if g.deadCache == nil {
+		g.deadCache = map[string][]DeadRange{}
+	}
+	rs, ok := g.deadCache[fp]
+	if !ok {
+		rs = DeadRanges(cf)
+		g.deadCache[fp] = rs
+	}
+	for _, r := range rs {
+		if line >= r.From && line <= r.To {
+			return r.Why
+		}
+	}
+	return ""
 }

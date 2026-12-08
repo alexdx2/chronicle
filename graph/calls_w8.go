@@ -266,6 +266,9 @@ func (g *Graph) flowSink(fs *fileSites, ci int, c lexis.Call, res *Resolver) *Ca
 	if len(idx.FuncsNamed(name)) > 0 || !g.externalCallee(fs, c) {
 		return nil
 	}
+	if site := g.optionForward(fs, c, res); site != nil {
+		return site
+	}
 	if !resultUsed(f, ci, c) {
 		return nil
 	}
@@ -276,8 +279,14 @@ func (g *Graph) flowSink(fs *fileSites, ci int, c lexis.Call, res *Resolver) *Ca
 		if a.Name != "" || a.Fn || isLambda(a.Text) || isObjectLiteral(a.Text) || a.Str >= 0 && len(a.Text) < 2 {
 			continue
 		}
-		if ai > 0 && keyLiteralArg(f, c.Args[ai-1]) {
+		if ai > 0 && keyLiteralArg(f, c.Args[ai-1]) && methodOfText(c.Args[ai-1].Text) == "" {
 			continue // a name and its value (a setter), not an address sent somewhere
+		}
+		if a.Str >= 0 && !strings.Contains(a.Text, "/") && methodOfText(a.Text) != "" {
+			// a string that is a verb word is the method of the call, never its address (spec W10 C)
+			g.note(Disposition{File: fs.file, Line: c.Line, Kind: "http_call", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeKept, Code: CodeCallVerbArg,
+				Detail: name + " takes " + a.Text + " as its method: not the address"})
+			continue
 		}
 		site := &CallSite{File: fs.file, Line: c.Line, Kind: "sink", Scope: c.Scope, Text: clipText(lineText(f, c.Line))}
 		site.Func, site.Params = enclosingFunc(f, c.Scope)
@@ -769,4 +778,66 @@ func (fs *fileSites) indexAssigns() {
 			fs.memberRoots[as.Root] = true
 		}
 	}
+}
+
+// optionForward (spec W10 C): a route handler hands its request parameter to a call of code outside the repository
+// together with an address, in an argument or under any key of an options object (`relay.web(req, res, { target: x })`):
+// the request is forwarded there. The method is the route's verbs (ANY for none or several), the path is the address
+// plus `/*`. The shape is the data flow of the handler's parameter into a call that also receives an address.
+func (g *Graph) optionForward(fs *fileSites, c lexis.Call, res *Resolver) *CallSite {
+	rs, params := g.handlerOf(fs, c)
+	if rs == nil || len(params) == 0 {
+		return nil
+	}
+	passes := false
+	for _, a := range c.Args {
+		t := strings.TrimSpace(a.Text)
+		for _, p := range params {
+			if a.Name == "" && t == strings.TrimLeft(p, "$") {
+				passes = true
+			}
+		}
+	}
+	if !passes {
+		return nil
+	}
+	f := fs.f
+	var addr []string
+	for _, a := range c.Args {
+		if a.Name == "" && a.Str < 0 && isObjectLiteral(a.Text) {
+			for _, kv := range kvPairs(a.Text) {
+				addr = append(addr, kv.Val)
+			}
+		} else if a.Str >= 0 && len(a.Text) >= 2 {
+			addr = append(addr, a.Text)
+		}
+	}
+	for _, expr := range addr {
+		site := &CallSite{File: fs.file, Line: c.Line, Kind: "sink", Scope: c.Scope, Text: clipText(lineText(f, c.Line))}
+		site.Func, site.Params = enclosingFunc(f, c.Scope)
+		if fn := funcScopeOf(f, c.Scope); fn >= 0 {
+			res.holdParams.file, res.holdParams.scope, res.holdParams.on = fs.file, fn, true
+		}
+		v := res.Resolve(fs.file, unwrapURL(expr), c.Line)
+		res.holdParams.on = false
+		if !flowAddress(v, site, g) {
+			continue
+		}
+		site.URL = g.fillParamMembers(res, fs, c, v)
+		site.URL.Parts = append(append([]Part{}, site.URL.Parts...), Part{Kind: PartLit, Text: "/*"})
+		method := "ANY"
+		if len(rs.Verbs) == 1 && !strings.EqualFold(rs.Verbs[0], "ANY") {
+			method = strings.ToUpper(rs.Verbs[0])
+		}
+		site.Method = method
+		site.fwdDone = true
+		got := g.finishSite(fs, site, c, false, expr)
+		if got == nil || got.Kind == "opaque" {
+			continue
+		}
+		g.note(Disposition{File: fs.file, Line: c.Line, Kind: "http_call", Origin: OriginAST, Stage: StageResolve, Outcome: OutcomeAdded, Code: CodeCallForward,
+			Detail: "the handler of the route at line " + itoa(rs.Line) + " hands its request and the address " + got.Target() + " to " + c.Name() + ": a forwarded request"})
+		return got
+	}
+	return nil
 }

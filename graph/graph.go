@@ -129,6 +129,9 @@ type Graph struct {
 	// lexical model of the files it follows, and the resolver of the domain.
 	codeCache      map[string]*lexis.File
 	codeCacheOrder []string
+	deadCache      map[string][]DeadRange
+	anchorIdx      map[*lexis.File]*anchorIndex
+	unreachedNoted map[string]bool
 	codeCacheBytes int
 	valRes         *Resolver
 	// siteCache holds the request sinks of each file read this resolve (calls.go).

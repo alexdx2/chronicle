@@ -25,7 +25,7 @@ func TestW8SameConstructorValueThatMountsIsARoot(t *testing.T) {
 func TestW8ConstructorIsTheOneOfTheValuesScope(t *testing.T) {
 	wantW8(t, map[string]string{
 		"src/a.ts": "const app = new Crate()\nconst books = new Crate()\nbooks.get('/', h)\napp.get('/ping', h)\napp.adopt('/books', books)\n" +
-			"export function worker() {\n  const app = makeHost()\n  app.get('/w', h)\n}\n",
+			"export function worker() {\n  const app = makeHost()\n  app.get('/w', h)\n}\nworker()\n",
 	}, "GET /ping", "GET /books", "GET /w")
 }
 

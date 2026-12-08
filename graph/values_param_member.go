@@ -35,7 +35,7 @@ func (r *Resolver) paramArgs(fn lexis.Scope, f *lexis.File, idx int) (string, []
 	}
 	params := fn.Params
 	skip := 0
-	for skip < len(params) && (params[skip] == "self" || params[skip] == "cls" || params[skip] == "$this") {
+	for skip < len(params) && isRecv(params[skip]) {
 		skip++
 	}
 	var out []paramSite

@@ -382,6 +382,11 @@ func (g *Graph) matchClaims(file string, fs *fileSites, sites []*CallSite, facts
 			g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeDeadBranch, r.Why+" (lines "+itoa(r.From)+"-"+itoa(r.To)+")")
 			continue
 		}
+		// a claim anchored in a function or a type nothing references is dropped on that evidence (spec W10 D5)
+		if why, un := g.domainConfig.reachHolder(file, fact.Line, false); un {
+			g.noteFact(StageResolve, file, fact, OutcomeDropped, CodeCallUnreached, why)
+			continue
+		}
 		// a claim at a wrapper's own sink line, naming a parameter, a table or an environment name, when the wrapper has
 		// callers that carry the facts: dropped (spec W9 K11)
 		if g.wrapperLineClaim(fs, fact) {

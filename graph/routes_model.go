@@ -84,6 +84,9 @@ type RouteSite struct {
 	Serve *PrefixSite
 	// Bare: the route is served outside the unit-wide prefixes.
 	Bare bool
+	// CatchAll: the site serves everything under its scope's prefix (spec W10 D6.2); a reference the same call hands
+	// to a declaration that holds routes withdraws it.
+	CatchAll bool
 	// Annot names the annotation that registered the site (only_annots rows of
 	// the unit prefixes), "" for a call.
 	Annot string
@@ -124,6 +127,10 @@ type RouteModel struct {
 	Sites  []RouteSite
 	Mounts []RouteMount
 	Ledger []RouteLedger
+	// Reach: what the entry points of the units reach (spec W10 D5); nil = unknown, everything reached.
+	Reach *RouteReach
+	// Holders: the scopes that have a node, by file and line span, for the claims no site backs (spec W10 D1).
+	Holders map[string][]RouteHolder
 	// UnitDirs are the directories of the repository's units (modules); a file belongs to the deepest one above it.
 	UnitDirs []string
 
@@ -292,6 +299,21 @@ func (c *routeComposer) resolve(p *RoutePath, site PrefixSite) (segs []string, s
 		if !v.Known() || len(v.Parts) == 0 {
 			return nil, nil, false
 		}
+		open := false
+		for _, pt := range v.Parts {
+			open = open || pt.Kind != PartLit
+		}
+		if open {
+			// environment reads and parameters take the values the repository gives them (spec W10 D3)
+			sv, why, ok := c.settle(p.File, p.Line, v, 0)
+			if !ok {
+				if c.row != nil {
+					c.row(p.File, p.Line, CodePathUnresolved, p.Text+": "+why)
+				}
+				return nil, nil, false
+			}
+			v = sv
+		}
 		for _, pt := range v.Parts {
 			if pt.Kind != PartLit {
 				return nil, nil, false
@@ -401,4 +423,68 @@ func (m *RouteModel) UnitHasSites(unit string) bool {
 		}
 	}
 	return false
+}
+
+// RouteReach is the reachability of files and holders from the entry points (spec W10 D5).
+type RouteReach struct {
+	// Files: an engine file and whether the entry points reach it.
+	Files map[string]bool
+	// Spans: the holders (function, type, value) of a reached file that nothing references, by line span.
+	Spans map[string][]ReachSpan
+}
+
+// ReachSpan is a holder nothing references.
+type ReachSpan struct {
+	Lo, Hi     int
+	Name, Kind string
+}
+
+// RouteHolder is a scope with a node and the lines it covers.
+type RouteHolder struct {
+	Lo, Hi int
+	Node   int
+}
+
+// At says whether a line of a file lies in code the entry points reach; why names what is not reached.
+func (r *RouteReach) At(file string, line int) (bool, string) {
+	if r == nil {
+		return true, ""
+	}
+	if ok, known := r.Files[file]; known && !ok {
+		return false, "no entry point reaches the file"
+	}
+	if line > 0 {
+		for _, sp := range r.Spans[file] {
+			if line >= sp.Lo && line <= sp.Hi {
+				return false, "the " + sp.Kind + " " + sp.Name + " is referenced by nothing"
+			}
+		}
+	}
+	return true, ""
+}
+
+// HolderAt finds the innermost holder with a node that covers a line.
+func (m *RouteModel) HolderAt(file string, line int) (int, bool) {
+	best, bestSpan := -1, 1<<30
+	for _, h := range m.Holders[file] {
+		if line >= h.Lo && line <= h.Hi && h.Hi-h.Lo < bestSpan {
+			best, bestSpan = h.Node, h.Hi-h.Lo
+		}
+	}
+	return best, best >= 0
+}
+
+// HolderAt says a line lies in a type of a reached file that nothing references (the constructor of nothing, the
+// type no code names); the file's own reachability is not judged here (a script nothing imports may still send
+// requests), and a free function may be called from outside the repository, so only a type is evidence for a call; a channel site also counts a function.
+func (r *RouteReach) HolderAt(file string, line int, functions bool) (string, bool) {
+	if r == nil || line <= 0 {
+		return "", false
+	}
+	for _, sp := range r.Spans[file] {
+		if (sp.Kind == "type" || functions && sp.Kind == "func") && line >= sp.Lo && line <= sp.Hi {
+			return "the " + sp.Kind + " " + sp.Name + " is referenced by nothing", true
+		}
+	}
+	return "", false
 }

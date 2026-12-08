@@ -423,5 +423,60 @@ func (b *routeBuilder) argNode(rf *routeFile, pc plainCall, d funcDecl, k int) i
 	if r := rf.regionAtOff(pc.scope, pc.off); r >= 0 {
 		return r
 	}
+	// a parameter of the function the call stands in: the routes land where the function's own routes do (spec W10 D4.4)
+	if fs := rf.enclosing(pc.scope, lexis.ScopeFunc); fs >= 0 && hasWord(rf.f.Scopes[fs].Params, t) {
+		n := b.funcNode(rf, fs)
+		// a function whose return value is a lambda has the lambda's body as its value (spec W10 D4.3)
+		if rf.f.Scopes[fs].Name == "" {
+			if pf := rf.enclosing(rf.f.Scopes[fs].Parent, lexis.ScopeFunc); pf >= 0 {
+				pn := b.funcNode(rf, pf)
+				dup := false
+				for _, mt := range b.m.Mounts {
+					dup = dup || mt.From == pn && mt.To == n
+				}
+				if !dup {
+					b.m.Mounts = append(b.m.Mounts, graph.RouteMount{From: pn, To: n, Via: true, Inner: true, Gen: true, Site: pc.site})
+				}
+			}
+		}
+		return n
+	}
+	// a parameter of an expression-bodied lambda the enclosing function returns: the function's value is the lambda,
+	// its body is where the function's routes are (spec W10 D4.3)
+	if fs := rf.enclosing(pc.scope, lexis.ScopeFunc); fs >= 0 && hasWord(arrowParamsBefore(rf.raw, pc.off), t) {
+		return b.funcNode(rf, fs)
+	}
 	return -1
+}
+
+// arrowParamsBefore reads the parameters of the lambda whose body starts right before off ("(a, b) => "), if one does.
+func arrowParamsBefore(raw []byte, off int) []string {
+	lo := off - 160
+	if lo < 0 {
+		lo = 0
+	}
+	if off > len(raw) {
+		off = len(raw)
+	}
+	m := lexicon.Default().Pattern("lambda_head", func() string {
+		return `(?:\(([\w\s,$:.<>\[\]]*)\)|([\w$]+))\s*(?:` + lexicon.Alt(lexicon.Default().LambdaArrowsAll()) + `)\s*(?:\{\s*)?$`
+	}).FindSubmatch(raw[lo:off])
+	if m == nil {
+		return nil
+	}
+	text := string(m[1])
+	if len(m[2]) > 0 {
+		text = string(m[2])
+	}
+	var out []string
+	for _, p := range strings.Split(text, ",") {
+		p = strings.TrimSpace(p)
+		if i := strings.IndexAny(p, ": "); i > 0 {
+			p = p[:i]
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

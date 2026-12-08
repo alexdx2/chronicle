@@ -51,7 +51,12 @@ type ClientBinding struct {
 type ConfigHosts struct {
 	// Root is the repository root the scan read the files from; source files
 	// named by repo-relative paths are read under it. Empty = ProjectRoot().
-	Root    string
+	Root string
+	// RouteReach: what the entry points of the units reach (spec W10 D5), also when the repository has no route site.
+	RouteReach *RouteReach
+	// EnvDirs: per directory that holds dotenv files ("" is the root), the distinct values those files give each variable
+	// (spec W10 D3).
+	EnvDirs map[string]map[string][]string
 	Entries []ConfigEntry
 	Clients []ClientBinding
 	Uses    []ConfigUse

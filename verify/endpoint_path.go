@@ -3,10 +3,12 @@ package verify
 import (
 	"bytes"
 	"fmt"
+	"hash/crc32"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
 )
@@ -61,17 +63,14 @@ func CheckEndpointPathForMethod(content []byte, file, claim, claimMethod string,
 			return &Result{Status: "unsupported", Reason: "the cited line is outside the path check's read limit"}
 		}
 	}
-	content = srccomment.Strip(file, content)
-	clientRouter := endpointClientRouter.Match(content) && !endpointServerForms.Match(content)
-	if strings.EqualFold(claimMethod, "WS") {
-		if result := checkWebSocketPath(content, claim, cited); result != nil {
+	ws := strings.EqualFold(claimMethod, "WS")
+	sc := endpointScanOf(content, file, ws)
+	if sc.wsResult != nil {
+		if result := sc.wsResult(claim, cited); result != nil {
 			return result
 		}
-		// Not a Node entry point: the general route rule reads the file, without
-		// the literals that are positively plain HTTP.
-		content = blankHTTPOnlyPaths(content)
 	}
-	if endpointPathConvention(file, content) {
+	if sc.convention {
 		return &Result{Status: "unsupported", Reason: "the file uses route conventions or schema declarations"}
 	}
 
@@ -79,7 +78,158 @@ func CheckEndpointPathForMethod(content []byte, file, claim, claimMethod string,
 	claimStatic := staticEndpointParts(claimParts)
 	best, bestLine := 0, 0
 	bestMethodMatch := false
-	regexRoute, mountPrefix, railsResource := false, false, false
+	// the literals that can match: those whose static parts end like the claim's, and those with none
+	var cand []int
+	if n := len(claimStatic); n > 0 {
+		cand = mergeSorted(sc.byLast[claimStatic[n-1]], sc.noStatic)
+	} else {
+		cand = sc.noStatic
+	}
+	for _, ei := range cand {
+		ev := sc.events[ei]
+		score := endpointLiteralScore(ev.literal, ev.inRegistration, ev.pathArgument, claimParts, claimStatic)
+		if ev.clientHint {
+			score = 0 // a client router's state or page, outside any registration call
+		}
+		if ev.line == cited && (score > endpointParameterMatch || score > 0 && len(claimStatic) == 0) {
+			return endpointPathMatch(cited)
+		}
+		// A mounted root cannot identify a non-root claim elsewhere
+		// in the file. The model must cite that registration.
+		if score == 0 || score == endpointRootMatch && len(claimStatic) > 0 &&
+			ev.line != cited && !(ev.enclFirst && ev.enclLine == cited) {
+			continue
+		}
+		methodMatch := claimMethod != "" && ev.method == claimMethod
+		if score > best || score == best && methodMatch && !bestMethodMatch {
+			best, bestLine, bestMethodMatch = score, ev.line, methodMatch
+		}
+	}
+	mountPrefix := false
+	if bestLine == 0 {
+		for _, ei := range sc.use {
+			ev := sc.events[ei]
+			parts := endpointParts(ev.literal)
+			mountPrefix = mountPrefix || strings.HasPrefix(ev.literal, "/") &&
+				len(parts) > 0 && len(parts) < len(claimParts) && slices.Equal(parts, claimParts[:len(parts)])
+		}
+	}
+	switch {
+	case bestLine > 0:
+		return endpointPathMatch(bestLine)
+	case incomplete:
+		return &Result{Status: "unsupported", Reason: "the end of the source file is outside the path check's read limit"}
+	case sc.regexRoute:
+		return &Result{Status: "unsupported", Reason: "the file registers a regular expression route"}
+	case mountPrefix:
+		return &Result{Status: "unsupported", Reason: "the route may be registered by a mounted router"}
+	case sc.railsResource:
+		return &Result{Status: "unsupported", Reason: "Rails generates routes from resource declarations"}
+	default:
+		return &Result{Status: "unverified", Reason: fmt.Sprintf("no matching route path for %q in the file", claim)}
+	}
+}
+
+// endpointEvent is one path literal of a file that a registration or a path argument may name: everything about it
+// that does not depend on the claim.
+type endpointEvent struct {
+	line                         int
+	literal                      string
+	inRegistration, pathArgument bool
+	method                       string
+	clientHint                   bool
+	enclFirst                    bool
+	enclLine                     int
+}
+
+// endpointScan is what one file says about its path literals; the checks of the claims of a file share it.
+type endpointScan struct {
+	events        []endpointEvent
+	byLast        map[string][]int // events whose static parts end with the word
+	noStatic      []int            // events with no static part (a root, a parameter)
+	use           []int            // the first path argument of a `use` call: a mount prefix
+	regexRoute    bool
+	railsResource bool
+	convention    bool
+	// wsResult checks a WebSocket claim against the file (nil when the file is not one the WS rule reads)
+	wsResult func(claim string, cited int) *Result
+}
+
+func mergeSorted(a, b []int) []int {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]int, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		switch {
+		case j >= len(b) || i < len(a) && a[i] <= b[j]:
+			out = append(out, a[i])
+			i++
+		default:
+			out = append(out, b[j])
+			j++
+		}
+	}
+	return out
+}
+
+var endpointScanCache struct {
+	sync.Mutex
+	keys  []endpointScanKey
+	scans []*endpointScan
+}
+
+type endpointScanKey struct {
+	file string
+	sum  uint32
+	n    int
+	ws   bool
+}
+
+// endpointScanOf reads the path literals of a file once and keeps the last few files' readings: a file with many claims
+// is read once, not once per claim.
+func endpointScanOf(content []byte, file string, ws bool) *endpointScan {
+	key := endpointScanKey{file, crc32.ChecksumIEEE(content), len(content), ws}
+	endpointScanCache.Lock()
+	for i, k := range endpointScanCache.keys {
+		if k == key {
+			sc := endpointScanCache.scans[i]
+			endpointScanCache.Unlock()
+			return sc
+		}
+	}
+	endpointScanCache.Unlock()
+	sc := scanEndpointLiterals(content, file, ws)
+	endpointScanCache.Lock()
+	endpointScanCache.keys = append(endpointScanCache.keys, key)
+	endpointScanCache.scans = append(endpointScanCache.scans, sc)
+	if len(endpointScanCache.keys) > 6 {
+		endpointScanCache.keys, endpointScanCache.scans = endpointScanCache.keys[1:], endpointScanCache.scans[1:]
+	}
+	endpointScanCache.Unlock()
+	return sc
+}
+
+func scanEndpointLiterals(content []byte, file string, ws bool) *endpointScan {
+	sc := &endpointScan{byLast: map[string][]int{}}
+	content = srccomment.Strip(file, content)
+	clientRouter := endpointClientRouter.Match(content) && !endpointServerForms.Match(content)
+	if ws {
+		whole := content
+		sc.wsResult = func(claim string, cited int) *Result { return checkWebSocketPath(whole, claim, cited) }
+		// Not a Node entry point: the general route rule reads the file, without
+		// the literals that are positively plain HTTP.
+		content = blankHTTPOnlyPaths(content)
+	}
+	if endpointPathConvention(file, content) {
+		sc.convention = true
+		return sc
+	}
+	regexRoute, railsResource := false, false
 	railsRoutesFile := strings.HasSuffix("/"+file, "/config/routes.rb")
 	var calls []endpointCall
 	fromImport := false
@@ -149,27 +299,24 @@ func CheckEndpointPathForMethod(content []byte, file, claim, claimMethod string,
 						literal = literal[len(prefix)-1:]
 					}
 				}
+				ev := endpointEvent{line: lineNumber, literal: literal, inRegistration: inRegistration, pathArgument: pathArgument,
+					method: method, enclFirst: enclosing.firstArgument, enclLine: enclosing.line}
+				ev.clientHint = clientRouter && enclosing.registration == "" && !bareRegistration && !endpointServerRouteHint.MatchString(line)
+				idx := len(sc.events)
+				sc.events = append(sc.events, ev)
 				if enclosing.registration == "use" && enclosing.firstArgument {
-					parts := endpointParts(literal)
-					mountPrefix = mountPrefix || strings.HasPrefix(literal, "/") &&
-						len(parts) > 0 && len(parts) < len(claimParts) && slices.Equal(parts, claimParts[:len(parts)])
+					sc.use = append(sc.use, idx)
 				}
-				score := endpointLiteralScore(literal, inRegistration, pathArgument, claimParts, claimStatic)
-				if clientRouter && enclosing.registration == "" && !bareRegistration && !endpointServerRouteHint.MatchString(line) {
-					score = 0 // a client router's state or page, outside any registration call
+				// the static parts the literal is scored by (a registration cuts a leading method word first)
+				scored := literal
+				if inRegistration {
+					scored = endpointHTTPMethod.ReplaceAllString(scored, "")
 				}
-				if lineNumber == cited && (score > endpointParameterMatch || score > 0 && len(claimStatic) == 0) {
-					return endpointPathMatch(cited)
-				}
-				// A mounted root cannot identify a non-root claim elsewhere
-				// in the file. The model must cite that registration.
-				if score == 0 || score == endpointRootMatch && len(claimStatic) > 0 &&
-					lineNumber != cited && !(enclosing.firstArgument && enclosing.line == cited) {
-					continue
-				}
-				methodMatch := claimMethod != "" && method == claimMethod
-				if score > best || score == best && methodMatch && !bestMethodMatch {
-					best, bestLine, bestMethodMatch = score, lineNumber, methodMatch
+				if static := staticEndpointParts(endpointParts(scored)); len(static) > 0 {
+					w := static[len(static)-1]
+					sc.byLast[w] = append(sc.byLast[w], idx)
+				} else {
+					sc.noStatic = append(sc.noStatic, idx)
 				}
 			}
 		}
@@ -178,20 +325,8 @@ func CheckEndpointPathForMethod(content []byte, file, claim, claimMethod string,
 		}
 		fromImport = endpointImportLiteral.MatchString(line[last:])
 	}
-	switch {
-	case bestLine > 0:
-		return endpointPathMatch(bestLine)
-	case incomplete:
-		return &Result{Status: "unsupported", Reason: "the end of the source file is outside the path check's read limit"}
-	case regexRoute:
-		return &Result{Status: "unsupported", Reason: "the file registers a regular expression route"}
-	case mountPrefix:
-		return &Result{Status: "unsupported", Reason: "the route may be registered by a mounted router"}
-	case railsResource:
-		return &Result{Status: "unsupported", Reason: "Rails generates routes from resource declarations"}
-	default:
-		return &Result{Status: "unverified", Reason: fmt.Sprintf("no matching route path for %q in the file", claim)}
-	}
+	sc.regexRoute, sc.railsResource = regexRoute, railsResource
+	return sc
 }
 
 type endpointCall struct {

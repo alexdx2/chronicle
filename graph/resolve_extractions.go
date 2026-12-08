@@ -7524,10 +7524,10 @@ func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fil
 			continue
 		}
 		seen[k] = true
-		if sent, by := g.addressSentBySink(domainKey, e.Host, u.Callee); sent {
+		if sent, by, code := g.addressSentBySink(domainKey, e.Host, u.Callee); sent {
 			// a sink of the repository sends to this address: the sink's call is the fact, not the client's construction (spec W9 K11)
 			g.note(Disposition{File: u.File, Line: u.Line, Kind: "http_call", Origin: OriginConfig, Stage: StageInject,
-				Outcome: OutcomeDropped, Code: CodeCallBaseOnly,
+				Outcome: OutcomeDropped, Code: code,
 				Detail: "a request sink sends to this address (" + by + "): " + u.Text})
 			continue
 		}
@@ -8232,22 +8232,39 @@ func (g *Graph) lineHolds(filePath string, line int, text string) bool {
 
 // addressSentBySink says a request sink of a code file of the domain sends to the host (spec W9 K11): the
 // construction of a client from a configured address is a fact only when nothing sends through it.
-func (g *Graph) addressSentBySink(domainKey, host, ctor string) (bool, string) {
+func (g *Graph) addressSentBySink(domainKey, host, ctor string) (sent bool, by, code string) {
 	if host == "" || ctor == "" {
-		return false, ""
+		return false, "", ""
 	}
 	declRe := regexp.MustCompile(`\b` + lexicon.Alt(g.lex().DeclKeywords.Type) + `\s+` + regexp.QuoteMeta(ctor) + `\b`)
+	// a type that lists the constructed name in its head (an implementation of a client interface registered in a container)
+	implRe := regexp.MustCompile(`\b` + lexicon.Alt(g.lex().DeclKeywords.Type) + `\s+\w+[^\n{]*\b` + regexp.QuoteMeta(ctor) + `\b`)
 	covered := g.coveredFiles(domainKey)
+	anySink := ""
 	for _, f := range sortedStringKeys(covered) {
 		fs := g.callSites(f)
-		if fs == nil || fs.f == nil || !declRe.Match(fs.f.Src) {
+		if fs == nil || fs.f == nil {
+			continue
+		}
+		decl := declRe.Match(fs.f.Src)
+		if !decl && !implRe.Match(fs.f.Src) {
 			continue // only a sink of the constructed type counts
 		}
 		for _, s := range g.allSites(f) {
-			if strings.Contains(s.Target(), host) && s.Line > 0 {
-				return true, f + ":" + itoa(s.Line)
+			if s.Line <= 0 {
+				continue
+			}
+			if decl && strings.Contains(s.Target(), host) {
+				return true, f + ":" + itoa(s.Line), CodeCallBaseOnly
+			}
+			if anySink == "" {
+				anySink = f + ":" + itoa(s.Line)
 			}
 		}
 	}
-	return false, ""
+	// the constructed type has a sink somewhere in the repository: the sink is the call, not the construction (spec W10 K11)
+	if anySink != "" {
+		return true, "the type has a sink at " + anySink, CodeCallCtorSink
+	}
+	return false, "", ""
 }

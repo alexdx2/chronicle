@@ -15,8 +15,7 @@ import (
 // the repository does not bind: the site is added deterministically, whatever the model said.
 
 var (
-	returnLineRe = regexp.MustCompile(`^\s*return\s+(.+?);?\s*$`)
-	exprBodyRe   = regexp.MustCompile(`\)\s*(?::\s*[\w<>\[\]?.,\s]+?\s*)?=>?\s*(\S.*?);?\s*$`)
+	exprBodyRe = regexp.MustCompile(`\)\s*(?::\s*[\w<>\[\]?.,\s]+?\s*)?=>?\s*(\S.*?);?\s*$`)
 )
 
 // localBase evaluates `name()` / `this.name()`: the named base the function returns.
@@ -71,7 +70,7 @@ func returnExpr(f *lexis.File, fn *lexis.Scope) (string, int) {
 	masked := strings.Split(string(f.MaskedBytes()), "\n")
 	expr, line, n := "", 0, 0
 	for l := fn.Line; l <= fn.EndLine && l-1 < len(masked); l++ {
-		if m := returnLineRe.FindStringSubmatch(masked[l-1]); m != nil {
+		if m := returnLineRe().FindStringSubmatch(masked[l-1]); m != nil {
 			expr, line = m[1], l
 			n++
 		}
@@ -82,6 +81,10 @@ func returnExpr(f *lexis.File, fn *lexis.Scope) (string, int) {
 	if n == 0 && fn.Line-1 < len(masked) {
 		if m := exprBodyRe.FindStringSubmatch(masked[fn.Line-1]); m != nil && fn.EndLine <= fn.Line+1 {
 			return m[1], fn.Line
+		}
+		// a body written on the line of the declaration: `{ return x }`
+		if m := inlineReturnRe().FindStringSubmatch(masked[fn.Line-1]); m != nil && fn.EndLine <= fn.Line {
+			return strings.TrimSpace(m[1]), fn.Line
 		}
 	}
 	return "", 0
@@ -139,4 +142,18 @@ func (c *ConfigHosts) namesPeer(lit string) bool {
 		}
 	}
 	return false
+}
+
+// returnLineRe matches a line that is a return statement; inlineReturnRe a body written on one line: `{ return x }`.
+// The word that opens the statement is the lexicon's (values.return_words).
+func returnLineRe() *regexp.Regexp {
+	lx := lexicon.Default()
+	return lx.Pattern("return_line", func() string { return `^\s*` + lexicon.Alt(lx.Values.ReturnWords) + `\s+(.+?);?\s*$` })
+}
+
+func inlineReturnRe() *regexp.Regexp {
+	lx := lexicon.Default()
+	return lx.Pattern("return_inline", func() string {
+		return `\{\s*` + lexicon.Alt(lx.Values.ReturnWords) + `\s+([^;{}]+?)\s*;?\s*\}`
+	})
 }
