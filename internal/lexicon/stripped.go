@@ -19,8 +19,16 @@ func Stripped() *Lexicon {
 	r.RouteReceivers, r.VerblessCalls, r.VerbArgCalls, r.VerbPathCalls = nil, nil, nil, nil
 	r.UnitPrefix.Calls = nil
 	lx.Calls.RequestSinks = nil
+	lx.Channels.Positional = nil // the role words and the wildcards stay: they are the structure of a key
 	lx.buildSets()
 	return lx
+}
+
+// WithChannelRows returns lx with rows appended to channels.positional (a test adds the row of an invented client).
+func WithChannelRows(lx *Lexicon, rows ...PositionalRow) *Lexicon {
+	cp := *lx
+	cp.Channels.Positional = append(append([]PositionalRow{}, lx.Channels.Positional...), rows...)
+	return &cp
 }
 
 // Poisoned is the shipped lexicon with each given word appended to every callee-name list of
@@ -44,6 +52,9 @@ func Poisoned(words ...string) *Lexicon {
 		r.UnitPrefix.Calls = append(r.UnitPrefix.Calls, UnitCall{Name: w})
 	}
 	lx.Calls.RequestSinks = append(lx.Calls.RequestSinks, SinkRow{Names: append([]string{}, words...), Default: "GET"})
+	for _, w := range words {
+		lx.Channels.Positional = append(lx.Channels.Positional, PositionalRow{Callee: w, Key: "next"})
+	}
 	lx.buildSets()
 	return lx
 }

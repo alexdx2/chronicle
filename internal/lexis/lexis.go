@@ -204,6 +204,9 @@ type File struct {
 
 	lineStart []int
 	masked    []byte
+
+	pairs  []BracketPair // the bracket pairs, by opening offset (Enclosing)
+	parent []int         // per pair: the index of the pair that holds it, -1 at the top
 }
 
 // Known says the lexicon knows the file's family.
@@ -362,6 +365,7 @@ func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure bool) *Fil
 	l.run()
 	if structure && f.Family != "xml" {
 		newStructure(f, lx).run()
+		f.buildPairs()
 	}
 	return f
 }

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"path"
 	"sort"
 	"strings"
 
@@ -174,4 +175,48 @@ func (g *Graph) bindingTargetNode(domainKey string, revisionID int64, b EnvBindi
 	}
 	key := canonicalNodeKey("service:external_system:" + domainKey + ":" + b.Target)
 	return key, g.ensureNodeID(domainKey, revisionID, key, b.Target, "")
+}
+
+// DeployEnvValue is a value a deploy document (compose, a workload, a config map) gives an environment variable to a
+// unit, whatever the value says: a path as well as an address. A key the code reads is set per deployment by it.
+type DeployEnvValue struct {
+	Unit  string
+	Var   string
+	Value string
+	Site  PrefixSite
+}
+
+// AddDeployEnv records a deploy environment value.
+func (c *ConfigHosts) AddDeployEnv(v DeployEnvValue) {
+	if v.Unit == "" || v.Var == "" || strings.TrimSpace(v.Value) == "" {
+		return
+	}
+	c.DeployEnv = append(c.DeployEnv, v)
+}
+
+// DeployEnvValuesOf lists the distinct values the deploy documents give a variable to a unit. A document that names
+// the unit of the code, or names no unit of the repository, counts; one that names another unit of the repository
+// says nothing here.
+func (c *ConfigHosts) DeployEnvValuesOf(unit string, unitDirs []string, name string) []string {
+	if c == nil {
+		return nil
+	}
+	mine := path.Base(unit)
+	other := map[string]bool{}
+	for _, d := range unitDirs {
+		if b := path.Base(d); d != "." && d != "" && b != mine {
+			other[b] = true
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range c.DeployEnv {
+		if e.Var != name || other[e.Unit] && e.Unit != mine || seen[e.Value] {
+			continue
+		}
+		seen[e.Value] = true
+		out = append(out, e.Value)
+	}
+	sort.Strings(out)
+	return out
 }

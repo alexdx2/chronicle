@@ -364,6 +364,7 @@ type Lexicon struct {
 	Values          Values           `yaml:"values"`
 	Calls           Calls            `yaml:"calls"`
 	Routes          Routes           `yaml:"routes"`
+	Channels        Channels         `yaml:"channels"`
 	Concepts        Concepts         `yaml:"concepts"`
 	DeployEnvForms  DeployEnvForms   `yaml:"deploy_env_forms"`
 	DeployUnitKeys  DeployUnitKeys   `yaml:"deploy_unit_keys"`
@@ -378,11 +379,50 @@ type Lexicon struct {
 	importRule                          map[string]int
 }
 
+// Channels is the channels section: how a channel name is spelled when a call passes both a container (an
+// exchange, a queue) and the key the messages are routed by (spec W11 B4).
+type Channels struct {
+	// KeyRoleWords: a word of an identifier (snake_case, camelCase split) that marks the argument as the key
+	// messages are routed or bound by.
+	KeyRoleWords []string `yaml:"key_role_words"`
+	// KeyWildcards: a segment of a routing key that matches any word; a key made only of these names no channel.
+	KeyWildcards []string `yaml:"key_wildcards"`
+	// Positional: calls whose key sits at a fixed position.
+	Positional []PositionalRow `yaml:"positional"`
+	// KeyedTransports: the transports whose channel is named by a routing key. A claim of another transport (a topic
+	// of a log, a subject, a stream) is never renamed by the key a call passes.
+	KeyedTransports []string `yaml:"keyed_transports"`
+	// ProduceWords and ConsumeWords: a word of a callee's name that makes the call a publish or a bind. A publish call
+	// names the key of a produced channel only, a bind call the key of a consumed one; a call with neither word serves both.
+	ProduceWords []string `yaml:"produce_words"`
+	ConsumeWords []string `yaml:"consume_words"`
+	// WildcardOne matches exactly one dot-separated word of a key, WildcardMany any number of words (also none): the
+	// topic semantics of the broker. A consumer named by a pattern joins every produced key the pattern matches.
+	WildcardOne  []string `yaml:"wildcard_one"`
+	WildcardMany []string `yaml:"wildcard_many"`
+}
+
+// PositionalRow says that in a call of Callee the key is the argument at Key ("next": the one after the container,
+// else an index), the container at Container when it is set. A row whose callee is a generic word carries Imports:
+// the call counts only in a file with an import path that holds one of them.
+type PositionalRow struct {
+	Callee    string   `yaml:"callee"`
+	Key       string   `yaml:"key"`
+	Container *int     `yaml:"container"`
+	Imports   []string `yaml:"imports"`
+	// Role: produce (a publish call) or consume (a bind call); empty serves both.
+	Role string `yaml:"role"`
+	// MinArgs: the call has at least this many arguments (a shorter form of the same name is another call).
+	MinArgs int `yaml:"min_args"`
+}
+
 // Concepts are generic words of the code that stand for an idea, not for a framework.
 type Concepts struct {
 	// PrefixWords: a name with one of these tokens (camelCase, snake_case, kebab-case split) holds the
 	// path every route below some scope is served under: url_prefix, basePath, root_path, setGlobalPrefix.
 	PrefixWords []string `yaml:"prefix_words"`
+	// ModuleIndexStems: a file of one of these base names stands for its directory as a module (index.ts, __init__.py, mod.rs).
+	ModuleIndexStems []string `yaml:"module_index_stems"`
 }
 
 // PrefixName says an identifier names a path prefix: one of its tokens is a prefix word, or `path`.

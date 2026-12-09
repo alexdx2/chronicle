@@ -67,7 +67,7 @@ func scanCheckoutBatchHandler(g *graph.Graph) server.ToolHandlerFunc {
 		}
 		batch := batches[0]
 
-		factSchema := prompts.FactSchema
+		factSchema := prompts.FactSchema + agentFactSchemaNotes
 		schemaName := "fact_schema.md"
 		if obligationType == "trace_flow" {
 			factSchema = prompts.FlowTracing
@@ -774,3 +774,27 @@ func scanReviewCandidatesHandler(g *graph.Graph) server.ToolHandlerFunc {
 		}), nil
 	}
 }
+
+// agentFactSchemaNotes is what an orchestrating agent needs to know beyond the schema the model scan reads: how to
+// write the artifact and what each file status means. The model scan gets the compact schema only (its window is
+// small and its output is parsed by the scan itself); an agent reads this file as its only guide, so the notes
+// travel with it, outside the schema's size budget.
+const agentFactSchemaNotes = `
+
+# Notes for the extracting agent (not part of the model schema)
+
+Output MUST be a valid JSON array of fact objects. Each item matches exactly one template above. Do not output
+explanations and do not invent new ` + "`kind`" + ` values.
+
+## status parameter
+
+- ` + "`\"extracted\"`" + ` - at least one architectural fact found
+- ` + "`\"type_only\"`" + ` - only type/interface declarations, no runtime code
+- ` + "`\"config_only\"`" + ` - only configuration (webpack, tsconfig, jest)
+- ` + "`\"generated\"`" + ` - auto-generated code (swagger, codegen)
+- ` + "`\"no_runtime_architecture\"`" + ` - no architectural behavior (pure UI with no service/API calls)
+
+Never mark a file as ` + "`type_only`" + ` if it contains service calls, persistence calls, HTTP calls, event publishing, or
+request handlers. A file of pure logic with no external effects has no facts: return ` + "`no_runtime_architecture`" + ` with
+an empty list.
+`

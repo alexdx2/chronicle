@@ -146,7 +146,7 @@ func TestExtractionGuide_WebSocketUpgradesAndBrokerChannels(t *testing.T) {
 	for _, text := range []string{
 		`method: "WS"`, `server.on('upgrade'`, "WebSocketServer({ path:", "handleUpgrade",
 		"WebSocket message types", "HTTP action names", "local emitter events", "file or module names",
-		"type names", "`event.name` in a message handler",
+		"`event.name`",
 	} {
 		if !strings.Contains(guide, text) {
 			t.Errorf("extraction guide is missing %q", text)

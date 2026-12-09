@@ -358,6 +358,11 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 							target, evid, kept = path, append(append([]PrefixSite{}, ev...), evid...), true
 						}
 					}
+					if target == path && ci < len(cd.chains) && cd.chains[ci].Claim {
+						if chain := append(append([]string{}, cd.chains[ci].Mount...), cd.chains[ci].Own...); len(chain) > 0 && len(stripLead(routeSegs(path), routeSegsOf(chain))) < len(routeSegs(path)) {
+							g.noteContained(fp, path, strings.Join(chain, "/"))
+						}
+					}
 					if target != path || len(evid) > 0 {
 						// what the file itself shows: the model's path when it is the site's own, else the site's
 						nf.InFilePath = path

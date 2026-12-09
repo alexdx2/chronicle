@@ -54,6 +54,14 @@ type ConfigHosts struct {
 	Root string
 	// RouteReach: what the entry points of the units reach (spec W10 D5), also when the repository has no route site.
 	RouteReach *RouteReach
+	// UnitDirs are the directories of the repository's units, also when the repository has no route model (spec W11:
+	// a mount fact may be the only thing that gives a table file a prefix).
+	UnitDirs []string
+	// mountDone: the model mount facts already decided (spec W11), by identity: a resolve reads the configuration again
+	// (another domain, a second resolve) and must not decide the same fact twice.
+	mountDone map[string]bool
+	// DeployEnv: the values deploy documents give environment variables (spec W11 review: a key is set per deployment).
+	DeployEnv []DeployEnvValue
 	// EnvDirs: per directory that holds dotenv files ("" is the root), the distinct values those files give each variable
 	// (spec W10 D3).
 	EnvDirs map[string]map[string][]string

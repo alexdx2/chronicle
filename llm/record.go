@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/alexdx2/chronicle-core/graph/prompts"
 )
 
 // The record backend ("record:<dir>:<inner spec>") wraps any backend and saves
@@ -44,6 +46,15 @@ type recordMeta struct {
 	Name          string `json:"name"`
 	Model         string `json:"model"`
 	ContextWindow int    `json:"context_window,omitempty"`
+	// PromptSHA is the sha256 (hex) of the core fact schema the recording ran
+	// with. A replay under another schema says so (see ReplayStats).
+	PromptSHA string `json:"prompt_sha,omitempty"`
+}
+
+// PromptSHA is the sha256 (hex) of the core fact schema of this binary.
+func PromptSHA() string {
+	sum := sha256.Sum256([]byte(prompts.FactSchema))
+	return hex.EncodeToString(sum[:])
 }
 
 type recordBackend struct {
@@ -56,7 +67,7 @@ func NewRecorder(dir string, inner Backend) (Backend, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "by-hash"), 0o755); err != nil {
 		return nil, fmt.Errorf("record: %w", err)
 	}
-	m := recordMeta{Name: inner.Name(), Model: inner.Model()}
+	m := recordMeta{Name: inner.Name(), Model: inner.Model(), PromptSHA: PromptSHA()}
 	if wb, ok := inner.(WindowedBackend); ok {
 		m.ContextWindow = wb.ContextWindow()
 	}

@@ -67,6 +67,7 @@ type Fact struct {
 	Version   string `json:"version,omitempty"`   // dependency version as written in the manifest
 	Ecosystem string `json:"ecosystem,omitempty"` // npm | nuget | go | python | maven | gradle
 	Line      int    `json:"line,omitempty"`      // line cited by the model or the dependencies pass
+	Key       string `json:"key,omitempty"`       // mount fact: the config or env key the path is read from
 	// UnitKind is, on a deps-pass declares_service of a workspace unit, what
 	// the unit is: "app", "worker" or "library".
 	UnitKind string `json:"unit_kind,omitempty"`
@@ -884,6 +885,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.currentDomain = ""
 		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
 	}()
+	g.applyMountFacts(allFiles, domainKey)
 	g.precisionEndpoints(allFiles)
 	allFiles = g.injectConfigUses(allFiles, domainKey)
 
@@ -1025,6 +1027,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	if err := g.applyBindings(domainKey, revisionID, result); err != nil {
 		return nil, err
 	}
+	g.joinPatternConsumers(domainKey, revisionID)
 
 	// Post-resolve: detect module nodes from graph structure and fix edge types.
 	// A module = node with ≥2 outbound import edges, 0 endpoints, 0 service actions.
@@ -1233,6 +1236,12 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 	}
 
 	switch fact.Kind {
+	case "mount":
+		// A mount fact is verified and applied by the route pre-pass; the
+		// pre-pass wrote its one ledger row, so this writes neither a node
+		// nor a row.
+		g.rc.noted = true
+		return counts, nil, nil
 	case "import":
 		// Filter: skip infrastructure and architectural deps
 		if !ShouldTrackDependency(fact.To) {
@@ -5144,6 +5153,10 @@ func factTargetField(kind string) (field, unread string) {
 		return "target", "to"
 	case "field_usage":
 		return "to", ""
+	case "mount":
+		// a mount names its path in "target" and the attached name in "to":
+		// both are kept.
+		return "target", ""
 	}
 	return "to", "target"
 }
@@ -7473,6 +7486,7 @@ func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fil
 	seen := map[string]bool{}
 	g.registerApplicationNames(domainKey)
 	files = g.injectRoutingConfig(files, idx, seen, domainKey)
+	files = g.routingKeyFacts(files)
 	files = g.injectChannelBindings(files, idx, seen)
 	files = g.injectGatewayRoutes(files, idx, seen, domainKey)
 	files = g.injectDeclaredCalls(files, idx, seen, domainKey)

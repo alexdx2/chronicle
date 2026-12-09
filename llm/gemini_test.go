@@ -167,3 +167,12 @@ func TestGemini_TextRequestHasNoMimeType(t *testing.T) {
 		t.Fatalf("text request forces JSON: %v", body)
 	}
 }
+
+func TestGeminiSkipsThoughtParts(t *testing.T) {
+	g := &gemini{model: "m"}
+	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"* reasoning","thought":true},{"text":"[]"}]},"finishReason":"STOP"}]}`)
+	resp, err := g.parse(raw)
+	if err != nil || resp.Text != "[]" {
+		t.Fatalf("got %q, %v; want the answer part only", resp.Text, err)
+	}
+}

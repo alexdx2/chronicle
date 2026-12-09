@@ -247,6 +247,13 @@ func runScanSnapshot(ctx context.Context, w io.Writer, repoRoot string, opts sca
 		"limitations": res.Limitations, "model_coverage": res.ModelCoverage, "quality_warnings": res.QualityWarnings,
 		"profile_seeded": res.Profile != nil && res.Profile.Seeded,
 	}
+	if st, ok := llm.ReplayStatsOf(backend); ok {
+		// a replay of a recorded directory says how well it matched the recording
+		report["replay_hash_misses"] = st.HashMisses
+		if st.PromptSHAMismatch != "" {
+			report["prompt_sha_mismatch"] = st.PromptSHAMismatch
+		}
+	}
 	if err := writeJSON(w, report); err != nil {
 		return 1, fmt.Errorf("chronicle scan: write report: %w", err)
 	}

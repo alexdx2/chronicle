@@ -11,7 +11,8 @@ import (
 // to read it directly without risking an import cycle (snapshot is the
 // higher-level package built on top of store), so this constant is the
 // store-side source of truth; snapshot.FactSchema is expected to equal it.
-const FactSchemaVersion = 1
+// Version 2: the compact fact schema with mount facts (spec W11); files read under version 1 are read again.
+const FactSchemaVersion = 2
 
 // Model coverage outcomes record what reached graph resolution for a file.
 const (

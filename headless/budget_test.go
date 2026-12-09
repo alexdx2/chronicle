@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"github.com/alexdx2/chronicle-core/llm"
 )
@@ -119,6 +120,9 @@ func TestRun_LongFileIsSplitToFitTheWindow(t *testing.T) {
 		}
 		if !strings.Contains(r.User, fmt.Sprintf("(part %d of %d", i+1, len(wb.reqs))) {
 			t.Errorf("request %d is not labelled as a part: %.120q", i, r.User)
+		}
+		if has := strings.Contains(r.User, partHeaderMarker); has != (i > 0) {
+			t.Errorf("request %d: file header present = %v, want %v (parts after the first carry it)", i, has, i > 0)
 		}
 	}
 	f := res.Files[0]
@@ -355,7 +359,7 @@ func TestSplit_LaterPartsCarryHeader(t *testing.T) {
 		strings.Repeat("export const filler = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';\n", 400)
 	write(t, e.root, "src/long.ts", body)
 	commitAll(t, e.root, "long")
-	wb := &windowBackend{window: 12000}
+	wb := &windowBackend{window: 8000}
 	res, err := Run(context.Background(), e.input(wb, "src/long.ts"))
 	if err != nil {
 		t.Fatal(err)
@@ -465,5 +469,45 @@ func TestRun_TightWindowReportsTheOverflow(t *testing.T) {
 	}
 	if res2.Files[0].WindowOverflow != "" || WindowOverflowLimitation(res2.Files) != "" {
 		t.Errorf("a roomy window reported %q", res2.Files[0].WindowOverflow)
+	}
+}
+
+// The fact schema is sent with every file: it must stay small enough that the
+// built-in guides leave the minimum chunk in an 8000-token window.
+func TestFactSchemaBudget(t *testing.T) {
+	if n := len(prompts.FactSchema); n > 7000 {
+		t.Fatalf("fact_schema.md is %d bytes, the cap is 7000", n)
+	}
+	cat := prompts.BuiltinCatalog()
+	for _, tech := range [][]string{nil, {"typescript"}, {"kafka"}, {"typescript", "kafka"}} {
+		guide, refs := graph.ExtractionGuideFrom(cat, tech...)
+		req := BuildPrompt(guide, "src/a/b/c.ts", nil, nil)
+		if got := windowOverflow(8000, req, refs); got != "" {
+			t.Errorf("guide %v: %s", tech, got)
+		}
+		t.Logf("guide %v: system %d bytes, ~%d tokens", tech, len(req.System), len(req.System)/charsPerToken)
+	}
+}
+
+func TestSummarize_ReplayFieldsOnlyForReplay(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := llm.NewRecorder(dir, &windowBackend{}); err != nil {
+		t.Fatal(err)
+	}
+	var res RunResult
+	summarize(&res, llm.NewFake(dir))
+	if res.ReplayHashMisses == nil || *res.ReplayHashMisses != 0 || res.PromptSHAMismatch != "" {
+		t.Fatalf("replay: misses=%v mismatch=%q", res.ReplayHashMisses, res.PromptSHAMismatch)
+	}
+	b, _ := json.Marshal(res)
+	if !strings.Contains(string(b), `"replay_hash_misses":0`) {
+		t.Fatalf("a replay with no misses must say 0: %s", b)
+	}
+	// absence: a live backend writes neither field
+	var live RunResult
+	summarize(&live, &windowBackend{})
+	b, _ = json.Marshal(live)
+	if strings.Contains(string(b), "replay_hash_misses") || strings.Contains(string(b), "prompt_sha_mismatch") {
+		t.Fatalf("live backend wrote replay fields: %s", b)
 	}
 }

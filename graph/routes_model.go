@@ -107,6 +107,8 @@ type RouteMount struct {
 	// Via: the scope is reached by the place it is declared in (a router built inside a function, a router of
 	// a module that is mounted), not by a mount in the code: it does not make a scope "mounted" for the roots.
 	Via bool
+	// Claim: the mount is a model mount fact the code showed (spec W11 B2); it counts as a real mount.
+	Claim bool
 }
 
 // RouteLedger is a decision of the route reader that no model claim carries: it reaches the ledger
@@ -179,6 +181,8 @@ type RootChain struct {
 	Mounted bool
 	// Dead: the chain starts at an inert scope.
 	Dead bool
+	// Claim: a mount of the chain is a model mount fact.
+	Claim bool
 	// Unserved: the chain starts at a scope nothing reaches (a sub-router nothing mounts, an imperative scope no
 	// root reaches), by node index + 1 (spec W9 R8): what hangs on it serves nothing.
 	Unserved int
@@ -231,7 +235,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			}
 		}
 		for _, b := range bases {
-			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead, Unserved: b.Unserved}
+			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead, Unserved: b.Unserved, Claim: b.Claim || mt.Claim}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
 			if !mt.Replace && ownOK {
 				ch.Own = ownSegs

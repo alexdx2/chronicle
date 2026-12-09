@@ -363,7 +363,7 @@ func commentedOut(path string, content []byte, mask []bool, kind string, f map[s
 	str := func(k string) string { s, _ := f[k].(string); return strings.TrimSpace(s) }
 	var anchor string
 	switch kind {
-	case "endpoint", "calls_endpoint":
+	case "endpoint", "calls_endpoint", "mount":
 		anchor = str("target")
 	case "http_call":
 		t := str("target")

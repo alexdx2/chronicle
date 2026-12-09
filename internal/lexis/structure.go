@@ -1447,3 +1447,73 @@ func (s *structure) memberArrow() bool {
 	syn, ok := s.lx.Syntax(s.fam)
 	return ok && syn.MemberArrow
 }
+
+// BracketPair is an open bracket and its close, by byte offset.
+type BracketPair struct{ Open, Close int }
+
+// Enclosing lists the bracket pairs ( ), [ ] and { } that enclose the offset off (a closing bracket is inside its own pair), outermost first. Brackets inside
+// comments and string literals are not tokens, so they never pair. An unclosed bracket encloses to the end of the file.
+// The pairs nest properly, so the answer is the innermost pair that holds off and its parents: a binary search and a walk
+// up, not a scan of every pair of the file.
+func (f *File) Enclosing(off int) []BracketPair {
+	i := f.InnermostPair(off)
+	var out []BracketPair
+	for ; i >= 0; i = f.parent[i] {
+		out = append(out, f.pairs[i])
+	}
+	for l, r := 0, len(out)-1; l < r; l, r = l+1, r-1 {
+		out[l], out[r] = out[r], out[l]
+	}
+	return out
+}
+
+// InnermostPair is the index of the innermost bracket pair that encloses off (see Enclosing), -1 when none does.
+func (f *File) InnermostPair(off int) int {
+	// the last pair that opens before off
+	i := sort.Search(len(f.pairs), func(k int) bool { return f.pairs[k].Open >= off }) - 1
+	for i >= 0 && off > f.pairs[i].Close {
+		i = f.parent[i]
+	}
+	return i
+}
+
+// ParentPair is the index of the pair that holds pair i, -1 at the top.
+func (f *File) ParentPair(i int) int { return f.parent[i] }
+
+// Pair is the bracket pair of an index InnermostPair gave.
+func (f *File) Pair(i int) BracketPair { return f.pairs[i] }
+
+// buildPairs pairs the brackets of the token stream once.
+func (f *File) buildPairs() {
+	var stack []int
+	for _, t := range f.Toks {
+		if t.Kind != Punct {
+			continue
+		}
+		switch t.Text {
+		case "(", "[", "{":
+			stack = append(stack, t.Off)
+		case ")", "]", "}":
+			if n := len(stack); n > 0 {
+				f.pairs = append(f.pairs, BracketPair{Open: stack[n-1], Close: t.Off})
+				stack = stack[:n-1]
+			}
+		}
+	}
+	for _, o := range stack {
+		f.pairs = append(f.pairs, BracketPair{Open: o, Close: len(f.Src)})
+	}
+	sort.Slice(f.pairs, func(i, j int) bool { return f.pairs[i].Open < f.pairs[j].Open })
+	f.parent = make([]int, len(f.pairs))
+	var open []int
+	for i, p := range f.pairs {
+		for len(open) > 0 && f.pairs[open[len(open)-1]].Close < p.Open {
+			open = open[:len(open)-1]
+		}
+		f.parent[i] = -1
+		if len(open) > 0 {
+			f.parent[i] = open[len(open)-1]
+		}
+		open = append(open, i)
+	}
+}

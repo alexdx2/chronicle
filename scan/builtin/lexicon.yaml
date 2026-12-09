@@ -349,6 +349,7 @@ calls:
 # UsePathBase, setGlobalPrefix).
 concepts:
   prefix_words: [prefix, base, root, context, mount]
+  module_index_stems: [index, __init__, mod]
 
 routes:
   # File extensions the route engine reads. A family migrates by joining this list; the
@@ -625,3 +626,44 @@ deploy_unit_keys:
 # languages of the families the route engine reads (routes.engine_exts) plus the schema
 # languages. A repository in a family the list lacks gets no source in scope at all.
 seed_source_exts: [.cjs, .cs, .cts, .ex, .exs, .go, .gql, .graphql, .groovy, .java, .js, .jsx, .kt, .mjs, .mts, .php, .prisma, .proto, .py, .rb, .rs, .scala, .ts, .tsx]
+
+# Channels named by a routing key (spec W11 B4). A call that passes the name of a container (an exchange, a queue)
+# also passes the key messages are routed or bound by: the channel is the key. key_role_words mark an argument or a
+# parameter as that key; positional rows give the place of the key for clients that take it by position (a key
+# after the container, or before it). A row whose callee is a word other clients use too carries `imports`.
+channels:
+  key_role_words: [routing, binding]
+  key_wildcards: ["#", "*"]
+  wildcard_one: ["*"]
+  wildcard_many: ["#"]
+  # only the claims of these transports are named by a key
+  keyed_transports: [amqp]
+  # a callee whose name holds one of these words publishes (produces) or binds (consumes)
+  produce_words: [publish, send, emit, produce]
+  consume_words: [bind, subscribe, consume]
+  positional:
+    # Python (pika)
+    - {callee: basic_publish, container: 0, key: next, role: produce, min_args: 3}
+    - {callee: queue_bind, container: 1, key: next, role: consume, min_args: 3}
+    - {callee: queue_bind, container: 0, key: 2, role: consume, min_args: 3}
+    # JavaScript (amqplib)
+    - {callee: publish, container: 0, key: next, role: produce, min_args: 3, imports: [amqplib]}
+    - {callee: bindQueue, container: 1, key: next, role: consume, min_args: 3}
+    - {callee: bindQueue, container: 0, key: 2, role: consume, min_args: 3}
+    - {callee: bindExchange, container: 1, key: next, role: consume, min_args: 3}
+    # Go (amqp091)
+    - {callee: PublishWithContext, container: 1, key: next, role: produce, min_args: 4}
+    - {callee: Publish, container: 0, key: next, role: produce, min_args: 5, imports: [amqp091, streadway]}
+    - {callee: QueueBind, container: 2, key: 1, role: consume, min_args: 4, imports: [amqp091, streadway]}
+    - {callee: QueueBind, container: 0, key: 1, role: consume, min_args: 4, imports: [amqp091, streadway]}
+    # .NET (RabbitMQ.Client)
+    - {callee: BasicPublish, container: 0, key: next, role: produce, min_args: 3}
+    - {callee: BasicPublishAsync, container: 0, key: next, role: produce, min_args: 3}
+    - {callee: QueueBind, container: 1, key: next, role: consume, min_args: 3, imports: [RabbitMQ]}
+    - {callee: QueueBind, container: 0, key: 2, role: consume, min_args: 3, imports: [RabbitMQ]}
+    - {callee: QueueBindAsync, container: 1, key: next, role: consume, min_args: 3}
+    - {callee: QueueBindAsync, container: 0, key: 2, role: consume, min_args: 3}
+    # JVM (Spring AMQP, amqp-client): the two-argument form of the template sends to the default exchange
+    - {callee: convertAndSend, container: 0, key: next, role: produce, min_args: 3, imports: [amqp, rabbit]}
+    - {callee: basicPublish, container: 0, key: next, role: produce, min_args: 3}
+    - {callee: queueBind, container: 1, key: next, role: consume, min_args: 3}

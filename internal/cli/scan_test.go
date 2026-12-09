@@ -207,6 +207,10 @@ func TestScanCmd_UsageOutWithOut(t *testing.T) {
 	if err := json.Unmarshal(raw, &rep); err != nil || rep.CodeSha == "" || len(rep.Metrics) != 3 {
 		t.Fatalf("usage report = %s (%v)", raw, err)
 	}
+	// absence: a backend that is no replay of a recording writes no replay fields
+	if strings.Contains(string(raw), "replay_hash_misses") || strings.Contains(string(raw), "prompt_sha_mismatch") {
+		t.Fatalf("hand-made fixtures wrote replay fields: %s", raw)
+	}
 }
 
 func TestScanCmd_StructuralOnlyWritesDependencies(t *testing.T) {

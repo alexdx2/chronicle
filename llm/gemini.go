@@ -41,7 +41,8 @@ func (g *gemini) Name() string  { return "gemini" }
 func (g *gemini) Model() string { return g.model }
 
 type gemPart struct {
-	Text string `json:"text"`
+	Text    string `json:"text"`
+	Thought bool   `json:"thought,omitempty"` // a reasoning part of a thinking model: never part of the answer
 }
 type gemContent struct {
 	Parts []gemPart `json:"parts"`
@@ -102,6 +103,9 @@ func (g *gemini) parse(raw []byte) (Response, error) {
 	}
 	var sb strings.Builder
 	for _, p := range out.Candidates[0].Content.Parts {
+		if p.Thought {
+			continue
+		}
 		sb.WriteString(p.Text)
 	}
 	finish := out.Candidates[0].FinishReason

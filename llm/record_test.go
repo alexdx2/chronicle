@@ -143,3 +143,77 @@ func TestOpen_Record(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func recordTwo(t *testing.T, system string) string {
+	t.Helper()
+	dir := t.TempDir()
+	inner := &scripted{fn: func(r Request) (Response, error) { return Response{Text: `[]`}, nil }}
+	rec, err := NewRecorder(dir, inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a.ts", "b.ts"} {
+		if _, err := rec.Complete(context.Background(), Request{System: system, User: "File: " + f + "\n\nbody"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func replayAll(t *testing.T, dir, system string) Backend {
+	t.Helper()
+	b := NewFake(dir)
+	for _, f := range []string{"a.ts", "b.ts"} {
+		if _, err := b.Complete(context.Background(), Request{System: system, User: "File: " + f + "\n\nbody"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+func TestReplayGuard_SamePromptHasNoMisses(t *testing.T) {
+	dir := recordTwo(t, "SYS")
+	st, ok := ReplayStatsOf(replayAll(t, dir, "SYS"))
+	if !ok || st.HashMisses != 0 || st.PromptSHAMismatch != "" || st.Limitation() != "" {
+		t.Fatalf("stats = %+v ok=%v", st, ok)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "_meta.json"))
+	if err != nil || !strings.Contains(string(b), `"prompt_sha":"`+PromptSHA()+`"`) {
+		t.Fatalf("_meta.json lacks the prompt sha: %s (%v)", b, err)
+	}
+}
+
+func TestReplayGuard_ChangedPromptCountsMissesAndMismatch(t *testing.T) {
+	dir := recordTwo(t, "SYS")
+	st, ok := ReplayStatsOf(replayAll(t, dir, "SYS CHANGED"))
+	if !ok || st.HashMisses != 2 {
+		t.Fatalf("changed system prompt: stats = %+v ok=%v, want 2 misses", st, ok)
+	}
+	// the recorded schema hash differs from this binary's
+	meta := filepath.Join(dir, "_meta.json")
+	if err := os.WriteFile(meta, []byte(`{"name":"scripted","model":"m-1","prompt_sha":"0123456789abcdef0123456789abcdef"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = ReplayStatsOf(replayAll(t, dir, "SYS"))
+	if !strings.Contains(st.PromptSHAMismatch, "recorded 0123456789ab") || !strings.Contains(st.Limitation(), "prompt_sha mismatch") {
+		t.Fatalf("stats = %+v", st)
+	}
+	if st.HashMisses != 0 {
+		t.Fatalf("hash misses = %d, want 0", st.HashMisses)
+	}
+}
+
+func TestReplayGuard_AbsentForOtherBackends(t *testing.T) {
+	if _, ok := ReplayStatsOf(&scripted{}); ok {
+		t.Error("a live backend reports replay stats")
+	}
+	hand := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hand, "default.json"), []byte(`[]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := NewFake(hand)
+	_, _ = b.Complete(context.Background(), Request{System: "S", User: "File: x.ts\n"})
+	if _, ok := ReplayStatsOf(b); ok {
+		t.Error("hand-made fixtures report replay stats")
+	}
+}

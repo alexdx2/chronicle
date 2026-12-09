@@ -543,12 +543,13 @@ func collectRouteModel(t *graph.ConfigHosts, ss *sourceStore, files []string, mo
 	t.RouteReach = b.m.Reach
 	b.units(t, root, files, modFiles, moduleDir)
 	b.m.Mounts = append(b.m.Mounts, b.servletMounts(root, files, moduleDir)...)
+	dirs := map[string]bool{}
+	for _, p := range files {
+		dirs[moduleDir(p)] = true
+	}
+	t.UnitDirs = sortedMapKeys(dirs)
 	if len(b.m.Sites) > 0 || len(b.m.Mounts) > 0 {
-		dirs := map[string]bool{}
-		for _, p := range files {
-			dirs[moduleDir(p)] = true
-		}
-		b.m.UnitDirs = sortedMapKeys(dirs)
+		b.m.UnitDirs = t.UnitDirs
 		t.RouteModel = b.m
 	}
 }

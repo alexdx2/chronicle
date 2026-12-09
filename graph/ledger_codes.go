@@ -181,3 +181,24 @@ const (
 	CodeCallVerbArg     = "W10-CALL-VERB-ARG"      // a string argument whose value is a verb word is the method of a wrapper, never the address
 	CodeCallCtorSink    = "W10-CALL-CTOR-SINK"     // the configured address passed to a constructor whose type has a sink in the repository: no call of its own
 )
+
+// Round W11: mount facts verified against the code, channels named by routing key (spec W11 B2-B4).
+const (
+	CodeMountVerified     = "W11-MOUNT-VERIFIED"        // a model mount fact the code shows: applied as a mount of the route model
+	CodeMountConfirmed    = "W11-MOUNT-CONFIRMED"       // a mount fact the engine already composes with the same prefix: nothing to add
+	CodeMountPrefixFilled = "W11-MOUNT-PREFIX-FILLED"   // a code mount whose prefix did not resolve takes the prefix the fact shows
+	CodeMountTrimmed      = "W11-MOUNT-TRIMMED"         // a mount fact with an unshown front part: only the part the code shows is applied
+	CodeMountConflict     = "W11-MOUNT-CONFLICT"        // a mount fact against a code mount with another prefix: the engine wins
+	CodeMountUnverified   = "W11-MOUNT-UNVERIFIED"      // a mount fact the code does not show; detail is path, child or empty child
+	CodeMountUnreached    = "W11-MOUNT-UNREACHED"       // a mount fact on a line no entry point reaches
+	CodeMountChildAmbig   = "W11-MOUNT-CHILD-AMBIGUOUS" // a mount fact whose child name is declared in several places
+	CodeMountFileClass    = "W11-MOUNT-FILE-CLASS"      // a mount fact in a test, mock, fixture, document, declarative client or page-router file
+	CodePrefixVerified    = "W11-PREFIX-VERIFIED"       // a service prefix the code shows: applied to the unit
+	CodePrefixUnverified  = "W11-PREFIX-UNVERIFIED"     // a service prefix the code does not show
+	CodePrefixConflict    = "W11-PREFIX-CONFLICT"       // a service prefix against another prefix of the unit: none from the model
+	CodeJoinContained     = "W11-JOIN-CONTAINED"        // a claim that already carries the chain of its holder keeps its path
+	CodeChRoutingKey      = "W11-CH-ROUTING-KEY"        // a channel claimed under an exchange or queue name is named by the routing key the call passes
+	CodeChKeyWildcard     = "W11-CH-KEY-WILDCARD"       // a routing key made only of wildcard segments: the claimed name stays
+	CodeChKeyUnresolved   = "W11-CH-KEY-UNRESOLVED"     // a routing key argument no value resolves: the claimed name stays
+	CodeChKeyNoRole       = "W11-CH-KEY-NO-ROLE"        // a call with a name-like argument that is no routing key: the claimed name stays
+)

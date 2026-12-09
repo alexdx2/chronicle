@@ -140,6 +140,13 @@ type RunResult struct {
 	} `json:"retired"`
 	Finalize    *graph.FinalizeResult `json:"finalize"`
 	Limitations []string              `json:"limitations"`
+	// ReplayHashMisses and PromptSHAMismatch are set only when the backend
+	// replays a recorded directory (fake:<dir> made by record:): the number of
+	// requests the recording had no answer for by prompt hash, and a note that
+	// the core fact schema differs from the recorded one. A replay that matches
+	// its recording has 0 and no note.
+	ReplayHashMisses  *int   `json:"replay_hash_misses,omitempty"`
+	PromptSHAMismatch string `json:"prompt_sha_mismatch,omitempty"`
 }
 
 var validArtifactStatus = map[string]bool{
@@ -570,6 +577,13 @@ func summarize(res *RunResult, b llm.Backend) {
 	res.Limitations = []string{"reconcile_endpoints phase not run", "trace_flow phase not run"}
 	if line := WindowOverflowLimitation(res.Files); line != "" {
 		res.Limitations = append(res.Limitations, line)
+	}
+	if st, ok := llm.ReplayStatsOf(b); ok {
+		n := st.HashMisses
+		res.ReplayHashMisses, res.PromptSHAMismatch = &n, st.PromptSHAMismatch
+		if line := st.Limitation(); line != "" {
+			res.Limitations = append(res.Limitations, line)
+		}
 	}
 }
 

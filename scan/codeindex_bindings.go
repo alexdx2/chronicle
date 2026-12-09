@@ -717,6 +717,14 @@ func (c *bindCollector) emit(d *bindDoc, m *yaml.Node, key string, entries []env
 	vars := c.varsOf(d.dir)
 	for _, e := range entries {
 		resolved := interpolate(e.value, vars)
+		// every value a deployment gives a variable, address or not: a path the code reads from a key is set here too
+		dsite := graph.PrefixSite{File: d.file}
+		if e.file != "" {
+			dsite = graph.PrefixSite{File: e.file, Line: e.line, Text: e.text}
+		} else if e.node != nil {
+			dsite = siteOfNode(d, e.node)
+		}
+		c.t.AddDeployEnv(graph.DeployEnvValue{Unit: unit.name, Var: e.name, Value: strings.TrimSpace(resolved), Site: dsite})
 		target, ok := bindingTarget(e.name, resolved)
 		if !ok {
 			continue

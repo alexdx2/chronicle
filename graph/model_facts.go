@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,7 @@ var modelFactKinds = map[string]bool{
 	"calls_service": true, "uses_model": true, "field_usage": true,
 	"produces": true, "consumes": true, "model": true, "enum": true,
 	"model_relation": true, "declares_service": true, "dependency": true,
+	"mount": true,
 }
 
 // factJSONKeys are the keys the resolver reads into Fact, from its json tags.
@@ -224,6 +226,9 @@ func CleanModelFactsNoted(factsJSON string, allowFlow bool, note func(raw json.R
 			continue
 		}
 		f["kind"], _ = json.Marshal(kind)
+		if kind == "mount" {
+			settleMountLine(f)
+		}
 		if !decodesAsFact(f) {
 			note(raw, CodeCleanFieldType, "a field of a JSON type the fact cannot decode")
 			dropped++
@@ -254,4 +259,25 @@ func CleanModelFactsNoted(factsJSON string, allowFlow bool, note func(raw json.R
 		return factsJSON, 0, merr
 	}
 	return string(b), dropped, nil
+}
+
+// settleMountLine turns a mount fact's line given as a string of digits into a
+// number; a line that is not a number is removed (the fact stays, unanchored).
+func settleMountLine(f map[string]json.RawMessage) {
+	raw, ok := f["line"]
+	if !ok {
+		return
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(str)); err == nil {
+			f["line"], _ = json.Marshal(v)
+			return
+		}
+	}
+	delete(f, "line")
 }

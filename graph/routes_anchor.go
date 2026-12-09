@@ -57,7 +57,12 @@ func (g *Graph) claimAnchor(fp string, f Fact, path string, c *ConfigHosts) (lin
 			}
 		}
 	} else if len(lits) == 0 {
-		return 0, "the path has no literal segment to look for", false
+		// a path of parameters only: the anchor is a literal that writes the same shape, in a holder a verified mount names
+		if l := g.paramOnlyAnchor(cf, f.Line, segs); l > 0 {
+			lines = append(lines, l)
+		} else {
+			return 0, "the path has no literal segment to look for", false
+		}
 	} else {
 		masked := cf.MaskedBytes()
 		lit := []byte(lits[len(lits)-1])
@@ -325,9 +330,18 @@ func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel,
 		prefix := append(append(append(append([]string{}, pre...), ch.Mount...), post...), ch.Own...)
 		tail := stripLead(stripLead(claim, pre), post)
 		var all []string
-		if len(stripLead(claim, prefix)) < len(claim) || len(prefix) == 0 {
+		chain := append(append([]string{}, ch.Mount...), ch.Own...)
+		switch {
+		case len(stripLead(claim, prefix)) < len(claim) || len(prefix) == 0:
 			all = claim // the claim already carries the composed prefix
-		} else {
+			if ch.Claim && len(chain) > 0 && len(stripLead(claim, chain)) < len(claim) {
+				g.noteContained(fp, path, strings.Join(chain, "/"))
+			}
+		case ch.Claim && len(chain) > 0 && len(stripLead(tail, chain)) < len(tail):
+			// the claim holds the whole chain of its holder and not the unit prefix: it keeps its path, the unit prefix goes in front
+			all = append(append([]string{}, pre...), tail...)
+			g.noteContained(fp, path, strings.Join(chain, "/"))
+		default:
 			all = append(append([]string{}, prefix...), tail...)
 		}
 		t := "/" + strings.Join(all, "/")
@@ -567,4 +581,47 @@ func (ix *anchorIndex) callsIn(cf *lexis.File, lo, hi int) []lexis.Call {
 		}
 	}
 	return out
+}
+
+// mountedHolderAt says a line lies in a holder that a verified mount fact names (spec W11 B3): the mount stands
+// for the registration evidence the file itself may not show.
+func (g *Graph) mountedHolderAt(file string, line int) bool {
+	c := g.domainConfig
+	if c == nil || c.RouteModel == nil {
+		return false
+	}
+	m := c.RouteModel
+	node, ok := m.HolderAt(file, line)
+	if !ok {
+		return false
+	}
+	for _, mt := range m.Mounts {
+		if mt.Claim && mt.To == node {
+			return true
+		}
+	}
+	return false
+}
+
+// paramOnlyAnchor finds, near a line, a string literal that writes the claim's shape (its segments, parameters in
+// any spelling) inside a holder a verified mount names.
+func (g *Graph) paramOnlyAnchor(cf *lexis.File, line int, segs []string) int {
+	if line <= 0 || len(segs) == 0 || !g.mountedHolderAt(cf.Path, line) {
+		return 0
+	}
+	want := strings.Join(routeSegsOf(segs), "/")
+	for l := line - 2; l <= line+2; l++ {
+		for _, sl := range cf.StrsOnLine(l) {
+			if strings.Join(routeSegs(sl.Value()), "/") == want {
+				return l
+			}
+		}
+	}
+	return 0
+}
+
+// noteContained says a claim that holds the whole chain of its holder keeps its path (spec W11 B3).
+func (g *Graph) noteContained(file, path, chain string) {
+	g.ledger.AddOnce(Disposition{File: file, Kind: "endpoint", Origin: OriginModel, Stage: StagePrecision, Outcome: OutcomeRewritten,
+		Code: CodeJoinContained, Detail: path + " already holds the chain /" + chain + " of its holder"})
 }

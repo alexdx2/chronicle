@@ -128,6 +128,10 @@ type FullReport struct {
 	// although allEmptyIncomplete or more of its files were read by the model
 	// makes the run incomplete.
 	Complete bool `json:"complete"`
+	// ReplayHashMisses and PromptSHAMismatch: see headless.RunResult; set only
+	// for a replay of a recorded directory.
+	ReplayHashMisses  *int   `json:"replay_hash_misses,omitempty"`
+	PromptSHAMismatch string `json:"prompt_sha_mismatch,omitempty"`
 
 	refused bool // the all-empty condition holds in some domain
 }
@@ -271,6 +275,13 @@ func (r *fullRun) finish(ctx context.Context, runErr error) error {
 	}
 	rep.QualityWarnings = qualityWarnings(r.coverage, r.reading, r.domainKeys, refused, len(r.m.Domains) > 1)
 	rep.Limitations = append(append(r.extra, limitationsFor(r.structuralOK, len(rep.Failed))...), rep.QualityWarnings...)
+	if st, ok := llm.ReplayStatsOf(r.o.Backend); ok {
+		n := st.HashMisses
+		rep.ReplayHashMisses, rep.PromptSHAMismatch = &n, st.PromptSHAMismatch
+		if line := st.Limitation(); line != "" {
+			rep.Limitations = append(rep.Limitations, line)
+		}
+	}
 	rep.Complete = runErr == nil && ferr == nil && ctx.Err() == nil && len(rep.Failed) == 0 && r.structuralOK && !rep.refused
 	return ferr
 }
