@@ -263,7 +263,13 @@ func (mv *mountVerifier) statementFits(cf *lexis.File, f Fact, so, eo int, parts
 		return false
 	}
 	if !hasRefParts(parts) {
-		return mv.litShown(cf, f, litSegs)
+		// the rule readPath applies at a stated line: the tail of the path is shown at the statement, the front may be
+		// unshown (spec W12f F6)
+		if len(litSegs) == 0 {
+			return true
+		}
+		_, ok := mv.pathStart(cf, f, litSegs)
+		return ok
 	}
 	lits := litSegs
 	for _, p := range parts {
@@ -417,24 +423,6 @@ func (mv *mountVerifier) callbackRegion(file string, cf *lexis.File, f Fact) (lo
 	return 0, 0, false
 }
 
-// litShown says every segment of every literal fragment is shown next to the fact (shownPaths), at one anchor.
-func (mv *mountVerifier) litShown(cf *lexis.File, f Fact, litSegs []string) bool {
-	if len(litSegs) == 0 {
-		return true
-	}
-	for _, anchor := range mv.anchorOffsets(cf, f) {
-		shown := mv.shownText(cf, f, anchor)
-		all := true
-		for _, sg := range litSegs {
-			all = all && shown.has(sg)
-		}
-		if all {
-			return true
-		}
-	}
-	return false
-}
-
 // stmtCall is the call that opens the statement holding a line (the outermost call that spans it inside its holder):
 // the line may stand in a later row of a call written over several lines.
 func (mv *mountVerifier) stmtCall(cf *lexis.File, line int) (lexis.Call, bool) {
@@ -456,9 +444,9 @@ func (mv *mountVerifier) stmtCall(cf *lexis.File, line int) (lexis.Call, bool) {
 // (`settings = make("/svc", "v1")`); when that value flows into the object the unit registers its routes on (an
 // argument of a call on it, a value assigned to it, possibly through another plain name), the fact is the prefix of
 // the unit. The reason names the flow.
-func (mv *mountVerifier) valueCarriesPrefix(file string, cf *lexis.File, d childDecl, unit string) (string, bool) {
+func (mv *mountVerifier) valueCarriesPrefix(file string, cf *lexis.File, d childDecl, unit string, segs []string) (flow, code, why string, ok bool) {
 	if d.kind != "value" && d.kind != "local" || d.name == "" {
-		return "", false
+		return "", "", "", false
 	}
 	for i := range cf.Assigns {
 		a := &cf.Assigns[i]
@@ -466,7 +454,78 @@ func (mv *mountVerifier) valueCarriesPrefix(file string, cf *lexis.File, d child
 			continue
 		}
 		if mv.flowsIntoApp(file, a, unit, 0) {
-			return "the value " + d.name + " flows into the object the unit registers its routes on", true
+			// the engine cannot tell a path setting from a static directory or a log file: the shapes are the same. The
+			// flow alone is not enough; the repository must hold a second witness of a route of the unit under the prefix
+			if w, found := mv.prefixWitness(file, unit, segs); found {
+				return "the value " + d.name + " flows into the object the unit registers its routes on; " + w, "", "", true
+			}
+			return "", CodePrefixUnwitnessed, "the value " + d.name + " flows into the object the unit registers its routes on, but nothing else shows a route of the unit under /" +
+				strings.Join(segs, "/") + ": no endpoint claim written with it and no path literal of the code made of it and a first segment of a route; nothing is applied", false
+		}
+	}
+	return "", "", "", false
+}
+
+// prefixWitness looks for the second witness of a prefix a value flow states (spec W12f F4): a model endpoint claim of
+// the unit written with the prefix, or a string literal of the repository's code that is a path made of the prefix and
+// the first segment of a route of the unit. It answers how it found one. Tests, documents and deploy files are not in
+// the code index: a literal there is not searched.
+func (mv *mountVerifier) prefixWitness(file, unit string, segs []string) (string, bool) {
+	if len(segs) == 0 {
+		return "", false
+	}
+	under := func(all []string) (string, bool) { // the first segment after the prefix, when the path starts with it
+		if len(all) <= len(segs) {
+			return "", false
+		}
+		for i, sg := range segs {
+			if routeSeg(all[i]) != routeSeg(sg) {
+				return "", false
+			}
+		}
+		return routeSeg(all[len(segs)]), true
+	}
+	firsts := map[string]bool{}
+	for i := range mv.files {
+		fp := mv.files[i].filePath
+		if mv.m.UnitOf(fp) != unit {
+			continue
+		}
+		for _, f := range mv.files[i].facts {
+			if f.Kind != "endpoint" || !httpPrefixable(f.Method) {
+				continue
+			}
+			all := routeSegs(endpointFactPath(f))
+			if _, ok := under(all); ok {
+				return "an endpoint claim of the unit (" + fp + ":" + itoa(f.Line) + ") is written with the prefix", true
+			}
+			if len(all) > 0 {
+				firsts[routeSeg(all[0])] = true
+			}
+		}
+	}
+	for _, st := range mv.m.Sites {
+		if !st.Client && st.Local != nil && !st.Local.Expr && mv.m.UnitOf(st.File) == unit {
+			if all := routeSegs(st.Local.Text); len(all) > 0 {
+				firsts[routeSeg(all[0])] = true
+			}
+		}
+	}
+	if len(firsts) == 0 || mv.c.Code == nil {
+		return "", false
+	}
+	for _, fl := range mv.c.Code.Files {
+		cf := mv.g.mountFile(fl)
+		if cf == nil || !cf.Known() {
+			continue
+		}
+		for _, sl := range cf.Strs {
+			if sl.HasInterp() || !strings.HasPrefix(sl.Value(), "/") {
+				continue
+			}
+			if first, ok := under(routeSegs(sl.Value())); ok && firsts[first] {
+				return "the path " + shortText(sl.Value(), 60) + " is written in " + fl, true
+			}
 		}
 	}
 	return "", false

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/gitutil"
@@ -267,7 +268,8 @@ func (mv *mountVerifier) verify(mf mountFact) (verifiedMount, bool) {
 			return drop(code, why)
 		}
 		if !moved.moved {
-			return drop(CodeMountUnverified, "path: the file or the line is not code the reader knows")
+			// the file is code the reader knows (checked above): nothing in it shows what the fact names
+			return drop(CodeMountLineNotFound, "the fact has no line and no statement of the file shows "+mountSearchWhat(mv.g, cf, f, parts))
 		}
 		mf, f = moved, moved.f
 	}
@@ -351,9 +353,13 @@ func (mv *mountVerifier) verify(mf mountFact) (verifiedMount, bool) {
 		}
 		if mv.emptyChild(cf, d) {
 			// D3: a value (no router) that flows into the object the unit registers its routes on carries the prefix
-			if flow, ok := mv.valueCarriesPrefix(mf.file, cf, d, v.unit); ok {
+			flow, wcode, wwhy, ok := mv.valueCarriesPrefix(mf.file, cf, d, v.unit, v.segs)
+			if ok {
 				v.flow = flow
 				return v, true
+			}
+			if wcode != "" {
+				return drop(wcode, wwhy)
 			}
 			return drop(CodeMountUnverified, "empty child: "+d.name+" holds no route, no claim and no mount")
 		}
@@ -1332,7 +1338,17 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 		}
 		switch {
 		case v.child != nil:
-			_, existing := mv.childMounts(v)
+			cnode, existing := mv.childMounts(v)
+			// a fact the engine's own reading confirms applies nothing, but it shows the child to be a router (W12f F1)
+			confirmed := func(why string) {
+				if cnode >= 0 {
+					if m.ClaimRouters == nil {
+						m.ClaimRouters = map[int]bool{}
+					}
+					m.ClaimRouters[cnode] = true
+				}
+				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, why)
+			}
 			segs := routeSegsOf(v.segs)
 			same, fillAt, other := false, -1, false
 			for _, mi := range existing {
@@ -1355,10 +1371,10 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 			}
 			switch {
 			case same:
-				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, "the engine composes the same prefix")
+				confirmed("the engine composes the same prefix")
 			case mv.statesOwnPrefix(v):
 				// W12e E1: the fact states the child's own prefix on its own declaration: applying it would double it
-				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, ownPrefixWhy(v))
+				confirmed(ownPrefixWhy(v))
 			case fillAt >= 0:
 				m.Mounts[fillAt].Prefix = prefix
 				fillWhy := ""
@@ -1367,7 +1383,7 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 				}
 				mv.row(v.mountFact, OutcomeKept, CodeMountPrefixFilled, "the prefix the code did not resolve is "+prefix.Text+fillWhy+refNote)
 			case other && mv.engineComposesChild(v):
-				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, "the engine composes the same prefix on the child's way")
+				confirmed("the engine composes the same prefix on the child's way")
 			case other:
 				mv.row(v.mountFact, OutcomeDropped, CodeMountConflict, "a mount of the code gives the child another prefix; the engine wins")
 			default:
@@ -1713,4 +1729,18 @@ func (mv *mountVerifier) sameStatement(file string, a, b int) bool {
 	so, eo := mv.statementSpan(cf, b)
 	lo, hi := cf.LineOf(so), cf.LineOf(maxI(eo-1, so))
 	return a >= lo && a <= hi
+}
+
+// mountSearchWhat names the thing locate searched for, in the order it searches: the key, the child's word, the path text.
+func mountSearchWhat(g *Graph, cf *lexis.File, f Fact, parts []tpart) string {
+	switch {
+	case f.Key != "":
+		return "the key " + strconv.Quote(f.Key)
+	case f.To != "":
+		return "the child word " + strconv.Quote(refLast(g, cf, f.To))
+	}
+	if t := joinLits(parts); t != "" {
+		return "the path text " + strconv.Quote(t)
+	}
+	return "the path"
 }

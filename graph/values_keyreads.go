@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"path"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/internal/lexis"
@@ -61,9 +62,12 @@ func (r *Resolver) keyReadAt(file string, line int, name string) (KeyRead, bool)
 }
 
 // keyField is the value of a field or a local a key read assigns, found by its name when the code does not bind the
-// name where the resolver looks (a field of a settings object written in another function or file, a struct-literal
-// field). The reads of the name must agree on key and default: two different ones leave the name unknown.
-func (r *Resolver) keyField(c vctx, name string) (Value, bool) {
+// name where the resolver looks (a field of a settings object written in another function, a struct-literal field).
+// A read is visible only where the code links to it (spec W12f F2): in its own file, and from another file of the SAME
+// unit through an import of the name or of its holder (`holders`: the names the member is read from). A name nothing
+// links, and a read of another unit, is no one's value: the bare name alone proves nothing. The reads of the name
+// must agree on key and default: two different ones leave the name unknown.
+func (r *Resolver) keyField(c vctx, name string, holders ...string) (Value, bool) {
 	if r.Cfg == nil || len(r.Cfg.KeyReads) == 0 {
 		return Value{}, false
 	}
@@ -71,7 +75,7 @@ func (r *Resolver) keyField(c vctx, name string) (Value, bool) {
 	var first *KeyRead
 	for i := range r.Cfg.KeyReads {
 		k := &r.Cfg.KeyReads[i]
-		if k.Name != n {
+		if k.Name != n || !r.keyReadLinked(c.file, *k, n, holders) {
 			continue
 		}
 		if first == nil {
@@ -89,6 +93,54 @@ func (r *Resolver) keyField(c vctx, name string) (Value, bool) {
 		text = lineText(f, first.Line)
 	}
 	return keyReadValue(*first, text), true
+}
+
+// keyReadLinked says the code of file links to the read: it is written in the file itself, or the file imports the
+// read's file (by the name, by its holder or by any name) and both belong to one unit.
+func (r *Resolver) keyReadLinked(file string, k KeyRead, name string, holders []string) bool {
+	if k.File == file {
+		return true
+	}
+	if r.Index == nil || r.Cfg == nil || unitOfDirs(r.Cfg.UnitDirs, k.File) != unitOfDirs(r.Cfg.UnitDirs, file) {
+		return false
+	}
+	for _, h := range append([]string{name}, holders...) {
+		for _, f := range r.Index.ImportedFiles(file, h) {
+			if f == k.File {
+				return true
+			}
+		}
+	}
+	// the file imports the read's file (by any name: `settings = load()` links the field `settings.root` to the file that
+	// holds `load`)
+	for _, im := range r.Index.ImportsOf(file) {
+		for _, f := range r.Index.ResolveImport(file, im.Path) {
+			if f == k.File {
+				return true
+			}
+		}
+	}
+	// a file the code index does not hold (one read with the fallback syntax) is linked by the relative path the import
+	// writes: the read's file, with or without its extension
+	lf := r.loadForKey(file)
+	if lf == nil {
+		return false
+	}
+	for _, im := range lf.Imports {
+		if !strings.HasPrefix(im.Path, ".") {
+			continue
+		}
+		to := path.Join(path.Dir(file), im.Path)
+		if to != k.File && to != strings.TrimSuffix(k.File, path.Ext(k.File)) {
+			continue
+		}
+		for _, n := range append(append([]string{name}, holders...), "") {
+			if n == "" && im.Ambient || hasWord(im.Names, n) || hasWord(im.Bound, n) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Resolver) loadForKey(file string) *lexis.File {

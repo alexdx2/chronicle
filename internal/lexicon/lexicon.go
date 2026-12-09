@@ -209,6 +209,12 @@ type Values struct {
 	ReturnWords []string `yaml:"return_words"`
 	// DefaultOps are the operators and words that give a read a literal fallback: `read() or "d"`, `read() ?? "d"`.
 	DefaultOps []string `yaml:"default_ops"`
+	// DefaultOpsBefore are the operators that hand a read to the call written in front of them, whose literal argument is
+	// the read's fallback: `orElse "d" <| read "KEY"` (spec W12f F3).
+	DefaultOpsBefore []string `yaml:"default_ops_before"`
+	// ChainLinks are the marks that sit inside a name chain without being a reference separator of the family
+	// (`a?.b`, `a!.b`): a statement's name chain is read through them (spec W12f F7).
+	ChainLinks []string `yaml:"chain_links"`
 }
 
 // SinkRow is one row of calls.request_sinks.
@@ -701,7 +707,7 @@ func (lx *Lexicon) buildSets() {
 		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
 		"replace_methods": set(v.ReplaceMethods), "path_appenders": set(v.PathAppenders), "format_calls": set(v.FormatCalls),
 		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls), "constructor_names": set(v.ConstructorNames),
-		"default_ops": set(v.DefaultOps),
+		"default_ops": set(v.DefaultOps), "default_ops_before": set(v.DefaultOpsBefore), "chain_links": set(v.ChainLinks),
 	}
 	lx.verbOf = map[string]string{}
 	for v, names := range lx.Calls.Verbs {

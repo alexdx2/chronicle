@@ -484,9 +484,12 @@ func (b *routeBuilder) keywordVerbs(rf *routeFile, c lexis.Call) []string {
 // The first argument must be a value of the file that can be a router: a variable declared from an expression that is
 // no literal, a parameter of the function or of a function literal around the call, or a variable of an imported
 // module. A string, a number, a call or a member of something else is none. The path is the next path-shaped
-// argument (an empty string is the router's own path) and a handler must follow (a function value, a name or a
-// trailing block): a call with no handler registers nothing. The site belongs to the router's scope for composition,
-// exactly like `router.verb(path, h)`.
+// argument (an empty string is the router's own path) and a FUNCTION must follow: a function literal, a trailing
+// block, or a name the repository declares as a function or a method (an address-of expression, a plain variable or
+// a literal is none: `client.Get(ctx, "/x", &out)` registers nothing). The site belongs to the router's scope for
+// composition, exactly like `router.verb(path, h)`. Whether the first argument is a router at all is decided where
+// the model is applied (RouteSite.Arg, graph.RouteModel.ArgEvidence): without evidence the statement is a site only
+// when the model claims an endpoint on it (spec W12f F1).
 func (b *routeBuilder) argRouterSite(rf *routeFile, c lexis.Call) bool {
 	if len(c.Args) < 2 || len(c.Callee) == 0 {
 		return false
@@ -516,9 +519,34 @@ func (b *routeBuilder) argRouterSite(rf *routeFile, c lexis.Call) bool {
 	rc := c
 	rc.Callee = []string{name, c.Name()} // the receiver the registration acts on is the argument
 	node := b.ctx(rf, rc)
+	end := c.Line
+	if c.End > c.Off {
+		end = max(end, rf.f.LineOf(c.End-1))
+	}
 	b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Node: node,
-		Verbs: uniqStrings(verbs), Local: p, Registrar: c.Name()})
+		Verbs: uniqStrings(verbs), Local: p, Registrar: c.Name(), Arg: true, EndLine: end})
 	return true
+}
+
+// isFuncHandler says an argument of an argument-style registration is a function (spec W12f F1 (a)): a function
+// literal, or a plain name path whose last name the repository declares as a function or a method. An address-of
+// expression, a variable nothing declares as a function, a call result and a literal are no handler.
+func (b *routeBuilder) isFuncHandler(rf *routeFile, a lexis.Arg) bool {
+	if a.Fn {
+		return true
+	}
+	if a.Name != "" || a.Str >= 0 || len(a.Pairs) > 0 || len(a.Items) > 0 {
+		return false
+	}
+	r, ok := lexis.ParseRef(a.Text, rf.f.Family)
+	if !ok || r.New || r.Call || len(r.Parts) == 0 || isNumberText(a.Text) {
+		return false
+	}
+	name := r.Parts[len(r.Parts)-1]
+	if len(b.funcDecls[name]) > 0 {
+		return true
+	}
+	return b.code != nil && len(b.code.FuncsNamed(name)) > 0
 }
 
 // routerValue says a name written as an argument is a value the file holds: a parameter of the function or of a
@@ -575,9 +603,7 @@ func isLiteralText(e string) bool {
 func (b *routeBuilder) argRouterShape(rf *routeFile, c lexis.Call) ([]string, *graph.RoutePath, bool) {
 	rest := c.Args[1:]
 	handled := c.Block >= 0
-	isHandler := func(a lexis.Arg) bool {
-		return a.Fn || a.Name == "" && len(a.Pairs) == 0 && len(a.Items) == 0 && b.isHandlerArg(rf, a)
-	}
+	isHandler := func(a lexis.Arg) bool { return b.isFuncHandler(rf, a) }
 	// 1. a verb word names the call: the next path-shaped argument is the path
 	if v := b.lx.RouteVerb(c.Name()); v != "" {
 		for i, a := range rest {
@@ -609,10 +635,8 @@ func (b *routeBuilder) argRouterShape(rf *routeFile, c lexis.Call) ([]string, *g
 		if i := strings.LastIndexAny(t, ".:"); i >= 0 && identRe.MatchString(t[i+1:]) && !strings.ContainsAny(t, "\"'`( ") {
 			t = t[i+1:]
 		}
-		for _, cand := range []string{t, strings.TrimPrefix(t, "Method")} {
-			if w := b.lx.RouteVerb(strings.ToUpper(cand)); w != "" && w != "ANY" && identRe.MatchString(cand) {
-				return []string{w}
-			}
+		if w := b.lx.RouteVerb(strings.ToUpper(t)); w != "" && w != "ANY" && identRe.MatchString(t) {
+			return []string{w}
 		}
 		return nil
 	}

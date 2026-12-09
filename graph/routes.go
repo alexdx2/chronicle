@@ -199,6 +199,20 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 	}
 	claimed := map[claimKey]bool{}
 	anchored := map[claimKey2]bool{}
+	var argEv map[int]bool
+	weakHit := map[int]bool{}
+	// weak: an argument-style site whose router nothing shows to be one serves only when the model claims an endpoint
+	// on its statement (spec W12f F1)
+	weak := func(si int) bool {
+		s := m.Sites[si]
+		if !s.Arg {
+			return false
+		}
+		if argEv == nil {
+			argEv = m.ArgEvidence()
+		}
+		return !argEv[s.Node]
+	}
 	var served map[string]map[string]bool
 	var scanned map[string]bool
 	outOfScope := map[string]bool{}
@@ -235,6 +249,9 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 			for _, si := range sidx {
 				s := m.Sites[si]
 				if s.Client || !siteVerbOK(s.Verbs, f.Method) {
+					continue
+				}
+				if weak(si) && !g.weakSiteClaimed(s) {
 					continue
 				}
 				cd := cand(si)
@@ -331,6 +348,9 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 				continue
 			}
 			s := m.Sites[best]
+			if weak(best) {
+				weakHit[best] = true
+			}
 			cd := cand(best)
 			verbs := s.Verbs
 			method := strings.ToUpper(strings.TrimSpace(f.Method))
@@ -407,6 +427,15 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 		if !g.engineFile(s.File) || s.Local == nil && !s.NeedsMount && s.Registrar == "" {
 			continue
 		}
+		if weak(si) {
+			if !weakHit[si] {
+				// the engine never adds it: a model claim on the statement is what makes it a site
+				g.note(Disposition{File: s.File, Line: s.Line, Kind: "endpoint", Origin: OriginConfig, Stage: StageInject,
+					Raw: rawText(s.Text), Outcome: OutcomeDropped, Code: CodeArgSiteUnevidenced,
+					Detail: "the first argument is not shown to be a router and no endpoint claim of the model agrees with the statement"})
+			}
+			continue
+		}
 		cd := cand(si)
 		for ci, full := range cd.paths {
 			for _, v := range s.Verbs {
@@ -464,6 +493,69 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 		}
 	}
 	return files
+}
+
+// weakSiteClaimed says a model endpoint claim may be served by an argument-style site whose router is unevidenced: the
+// call sink pass does not read the statement as a request sent (spec W12f F1 (c)). The agreement of verb and path is
+// the caller's own test of every site; the claim's line is not asked for, since the model often states none and the
+// path it claims is what ties it to the statement.
+func (g *Graph) weakSiteClaimed(s RouteSite) bool {
+	end := s.EndLine
+	if end < s.Line {
+		end = s.Line
+	}
+	for l := s.Line; l <= end; l++ {
+		if g.siteFileClient(s.File, l) {
+			return false
+		}
+	}
+	return true
+}
+
+// ArgEvidence lists the scopes the code shows to be routers, for the statements that register a route on a router
+// they are handed as an argument (spec W12f F1 (b)). It is the evidence the engine asks of the receiver of a
+// receiver-style site, read from the model: a scope that has a receiver-style site, a scope that mounts something
+// (not a function call), the child or the parent of a verified model mount, the child of a mount fact the engine's own reading confirms, and what a router hands down: a scope
+// mounted under a router, a function under a call that passes one (a parameter whose callers pass such a value).
+// A function is never evidence of itself: its own receiver-style sites say nothing of its parameter.
+func (m *RouteModel) ArgEvidence() map[int]bool {
+	ev := map[int]bool{}
+	routerKind := func(n int) bool {
+		if n < 0 || n >= len(m.Nodes) {
+			return false
+		}
+		k := m.Nodes[n].Kind
+		return k == "var" || k == "value" || k == "region"
+	}
+	for _, s := range m.Sites {
+		if !s.Arg && !s.Client && routerKind(s.Node) {
+			ev[s.Node] = true
+		}
+	}
+	for n := range m.ClaimRouters {
+		ev[n] = true
+	}
+	for _, mt := range m.Mounts {
+		if mt.Claim {
+			if mt.From >= 0 {
+				ev[mt.From] = true
+			}
+			ev[mt.To] = true
+			continue
+		}
+		if !mt.Gen && !mt.Inner && routerKind(mt.From) && mt.To >= 0 && mt.To < len(m.Nodes) && m.Nodes[mt.To].Kind != "func" {
+			ev[mt.From] = true
+		}
+	}
+	for changed, rounds := true, 0; changed && rounds < 16; rounds++ {
+		changed = false
+		for _, mt := range m.Mounts {
+			if mt.From >= 0 && ev[mt.From] && !ev[mt.To] {
+				ev[mt.To], changed = true, true
+			}
+		}
+	}
+	return ev
 }
 
 // dropOperationClaims removes the endpoint claims whose method names an operation of a single endpoint

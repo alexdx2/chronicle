@@ -277,7 +277,7 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 	if v, ok := r.configValue(c, strings.Join(names, ".")); ok {
 		return v
 	}
-	if v, ok := r.keyField(c, member); ok {
+	if v, ok := r.keyField(c, member, names[:len(names)-1]...); ok {
 		return v
 	}
 	r.note(CodeValUnknownName, strings.Join(names, ".")+" is defined nowhere the resolver reads")

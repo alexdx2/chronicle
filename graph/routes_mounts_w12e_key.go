@@ -2,7 +2,9 @@ package graph
 
 import (
 	"strings"
+	"unicode"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -55,7 +57,7 @@ func (mv *mountVerifier) tryKey(mf mountFact, cf *lexis.File, v verifiedMount) k
 		}
 	}
 	// a key written as a literal at the line, whatever shape the statement has (a struct-literal field has no assignment)
-	kr, krWhy := mv.keyReadOf(mf, cf, as)
+	kr, krCode, krWhy := mv.keyReadOf(mf, cf, as)
 	if expr == "" && kr == nil && krWhy == "" {
 		out := fail(CodePrefixUnverified, "the key "+f.Key+" is read nowhere on line "+itoa(f.Line))
 		out.retry = true
@@ -69,7 +71,7 @@ func (mv *mountVerifier) tryKey(mf mountFact, cf *lexis.File, v verifiedMount) k
 		return keyTry{read: kr}
 	}
 	if krWhy != "" {
-		return fail(CodePrefixUnverified, krWhy)
+		return fail(krCode, krWhy)
 	}
 	return pre
 }
@@ -145,10 +147,11 @@ func (mv *mountVerifier) finishKey(mf mountFact, out keyTry) (verifiedMount, boo
 	return verifiedMount{}, false
 }
 
-// keyReadOf reads the statement that holds the key as a string literal: the target must be the literal default that
-// follows the key in the same statement. A nil read with a reason says the statement reads the key and the default is
-// another, a host address, or missing; both nil: the line shows the key as no string literal.
-func (mv *mountVerifier) keyReadOf(mf mountFact, cf *lexis.File, as *lexis.Assign) (*KeyRead, string) {
+// keyReadOf reads the statement that holds the key as a string literal: the target must be the literal default of the
+// key in the same statement. A nil read with a reason says the statement reads the key and the default is another, a
+// host address, missing or doubtful (the code names the ledger row); both nil: the line shows the key as no string
+// literal.
+func (mv *mountVerifier) keyReadOf(mf mountFact, cf *lexis.File, as *lexis.Assign) (*KeyRead, string, string) {
 	f := mf.f
 	lo, hi := f.Line, f.Line
 	if as != nil {
@@ -166,33 +169,72 @@ func (mv *mountVerifier) keyReadOf(mf mountFact, cf *lexis.File, as *lexis.Assig
 		}
 	}
 	if ki < 0 {
-		return nil, ""
+		return nil, "", ""
 	}
-	def, ok := mv.defaultAfter(cf, ki, as)
+	def, two, ok := mv.keyDefault(cf, ki, as)
+	if len(two) == 2 {
+		return nil, CodeKeyDefaultTwo, "the statement of " + f.Key + " shows two literals next to the key, " + shortText(two[0], 40) + " and " + shortText(two[1], 40) + ": no default is chosen"
+	}
 	if !ok {
-		return nil, "the statement shows no literal default after the key " + f.Key
+		return nil, CodePrefixUnverified, "the statement shows no literal default next to the key " + f.Key
 	}
 	if strings.Contains(def, "://") || strings.ContainsAny(def, " \t") || def == "" {
-		return nil, "the default of " + f.Key + " is " + shortText(def, 40) + ": no path"
+		return nil, CodePrefixUnverified, "the default of " + f.Key + " is " + shortText(def, 40) + ": no path"
 	}
 	if normalizeMountTarget(def) != normalizeMountTarget(f.Target) {
-		return nil, "code says " + normalizeMountTarget(def)
+		return nil, CodePrefixUnverified, "code says " + normalizeMountTarget(def)
 	}
-	name, line := keyAssignedName(cf, ki, as)
-	return &KeyRead{File: mf.file, Line: line, Name: name, Key: f.Key, Default: def}, ""
+	name, line := mv.keyAssignedName(cf, ki, as)
+	return &KeyRead{File: mf.file, Line: line, Name: name, Key: f.Key, Default: def}, "", ""
+}
+
+// keyStatement is the byte span of the statement that holds the key literal: the assignment the key is read in, else
+// the statement span of the key's line (the line itself when the file shows no call or assignment around it).
+func (mv *mountVerifier) keyStatement(cf *lexis.File, ki int, as *lexis.Assign) (int, int) {
+	if as != nil {
+		return as.ExprOff, as.ExprOff + len(as.Expr)
+	}
+	return mv.statementSpan(cf, cf.Toks[ki].Line)
+}
+
+// keyDefault finds the literal default of the read whose key literal is the token ki. It looks only inside the
+// statement that holds the key (spec W12f F3): a literal after the key (see defaultAfter) or the one written in front of
+// it that a lexicon operator (values.default_ops_before) hands the read to (`orElse "/d" <| read "KEY"`), or the
+// sibling argument right before the key. Two different candidates give no default: two is returned.
+func (mv *mountVerifier) keyDefault(cf *lexis.File, ki int, as *lexis.Assign) (def string, two []string, ok bool) {
+	lo, hi := mv.keyStatement(cf, ki, as)
+	after, hasAfter := mv.defaultAfter(cf, ki, as, hi)
+	before, hasBefore := mv.defaultBefore(cf, ki, lo)
+	switch {
+	case hasAfter && hasBefore && after != before:
+		// `read("section", "KEY", "/d")`: of two literals next to the key, the one written as a rooted path is the
+		// default and the other names where the key lives; two rooted paths, or none, choose nothing
+		if a, b := strings.HasPrefix(after, "/"), strings.HasPrefix(before, "/"); a != b {
+			if a {
+				return after, nil, true
+			}
+			return before, nil, true
+		}
+		return "", []string{before, after}, false
+	case hasAfter:
+		return after, nil, true
+	case hasBefore:
+		return before, nil, true
+	}
+	return "", nil, false
 }
 
 // defaultAfter finds the literal default of the read whose key literal is the token ki: the next string literal of
-// the same statement, as a sibling argument of the key, an argument of a call chained on the read, or the operand of a
-// fallback operator (lexicon values.default_ops).
-func (mv *mountVerifier) defaultAfter(cf *lexis.File, ki int, as *lexis.Assign) (string, bool) {
+// the same statement (it ends at the byte hi), as a sibling argument of the key, an argument of a call chained on the
+// read, or the operand of a fallback operator (lexicon values.default_ops).
+func (mv *mountVerifier) defaultAfter(cf *lexis.File, ki int, as *lexis.Assign, hi int) (string, bool) {
 	toks := cf.Toks
 	lx := mv.g.lex()
 	depth := 1 // inside the pair that holds the key
 	prev := toks[ki]
 	for k := ki + 1; k < len(toks); k++ {
 		t := toks[k]
-		if as != nil && t.Off >= as.ExprOff+len(as.Expr) {
+		if t.Off >= hi {
 			return "", false
 		}
 		if t.Kind == lexis.Punct {
@@ -231,13 +273,89 @@ func (mv *mountVerifier) defaultAfter(cf *lexis.File, ki int, as *lexis.Assign) 
 	return "", false
 }
 
+// defaultBefore finds the literal default written in front of the key inside its statement (it starts at the byte lo):
+//   - the sibling argument right before the key in the same pair: `read("/d", "KEY")`;
+//   - a literal that a function takes and a lexicon operator (values.default_ops_before) hands the read to:
+//     `orElse "/d" <| read "KEY"`, `fromMaybe "/d" <$> read "KEY"` (the literal sits between the function's name and
+//     the operator, the read's own name and the key follow the operator).
+func (mv *mountVerifier) defaultBefore(cf *lexis.File, ki int, lo int) (string, bool) {
+	toks := cf.Toks
+	lx := mv.g.lex()
+	lit := func(k int) (string, bool) {
+		if k < 0 || toks[k].Off < lo || toks[k].Kind != lexis.Str || toks[k].Str < 0 || toks[k].Str >= len(cf.Strs) {
+			return "", false
+		}
+		s := cf.Strs[toks[k].Str]
+		if s.HasInterp() {
+			return "", false
+		}
+		return s.Value(), true
+	}
+	if ki >= 2 && toks[ki-1].Kind == lexis.Punct && toks[ki-1].Text == "," {
+		if v, ok := lit(ki - 2); ok {
+			return v, true
+		}
+	}
+	j := ki - 1
+	if j >= 0 && toks[j].Kind == lexis.Punct && toks[j].Text == "(" {
+		j-- // the key is the argument of the call named in front of the pair
+	}
+	// the read's own name chain, then the operator, then the literal and the function that takes it
+	chain := j + 1
+	for j >= 0 && toks[j].Off >= lo && (isNameTok(toks[j]) || mv.chainLink(lx, cf.Family, toks[j])) {
+		chain = j
+		j--
+	}
+	if chain == j+1 && chain >= ki {
+		return "", false // no name in front of the key: nothing hands a read on
+	}
+	opEnd := toks[chain].Off
+	for j >= 0 && toks[j].Off >= lo && toks[j].Kind != lexis.Str && !isNameTok(toks[j]) {
+		j--
+	}
+	if j < 1 || toks[j].Off < lo || toks[j].Kind != lexis.Str || !isNameTok(toks[j-1]) || toks[j-1].Off < lo {
+		return "", false
+	}
+	op := strings.TrimSpace(string(cf.Src[toks[j].Off+len(toks[j].Text) : opEnd]))
+	if !lx.ValueWord("default_ops_before", op) {
+		return "", false
+	}
+	return lit(j)
+}
+
+// isNameTok says a token is a name: an identifier that starts with a letter or an underscore.
+func isNameTok(t lexis.Tok) bool {
+	if t.Kind != lexis.Ident || t.Text == "" {
+		return false
+	}
+	r := []rune(t.Text)[0]
+	return r == '_' || unicode.IsLetter(r)
+}
+
+// chainLink says a token joins the segments of a name chain: a reference separator of the file's family, or a mark the
+// lexicon lists as part of a chain without being a separator (values.chain_links: `?.`, `!`).
+func (mv *mountVerifier) chainLink(lx *lexicon.Lexicon, fam lexis.Family, t lexis.Tok) bool {
+	if t.Kind != lexis.Punct && t.Kind != lexis.Op {
+		return false
+	}
+	syn, _ := lx.Syntax(fam)
+	for _, sep := range syn.RefSeparators {
+		if t.Text == sep {
+			return true
+		}
+	}
+	return lx.ValueWord("chain_links", t.Text)
+}
+
 // keyAssignedName is the name the statement assigns the read to: the name of the assignment, else a field written
-// `name: read(..)` / `name = read(..)` in front of the chain that holds the key.
-func keyAssignedName(cf *lexis.File, ki int, as *lexis.Assign) (string, int) {
+// `name: read(..)` / `name = read(..)` in front of the chain that holds the key. The links of the chain are the
+// family's reference separators and the lexicon's values.chain_links.
+func (mv *mountVerifier) keyAssignedName(cf *lexis.File, ki int, as *lexis.Assign) (string, int) {
 	if as != nil && as.Name != "" {
 		return as.Name, as.Line
 	}
 	toks := cf.Toks
+	lx := mv.g.lex()
 	// the pair that holds the key, then the chain in front of it
 	open, depth := -1, 0
 	for k := ki - 1; k >= 0; k-- {
@@ -265,7 +383,7 @@ func keyAssignedName(cf *lexis.File, ki int, as *lexis.Assign) (string, int) {
 	k := open - 1
 	for k >= 0 {
 		t := toks[k]
-		if t.Kind == lexis.Ident || t.Kind == lexis.Punct && (t.Text == "." || t.Text == "!") || t.Kind == lexis.Op && (t.Text == "::" || t.Text == "->" || t.Text == "?.") {
+		if t.Kind == lexis.Ident || mv.chainLink(lx, cf.Family, t) {
 			k--
 			continue
 		}

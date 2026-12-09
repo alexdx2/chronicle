@@ -41,7 +41,8 @@ func TestW12cD6CallbackGroupComposes(t *testing.T) {
 
 // hubD2 is a unit whose group is made by a constructor (`zmk`) and registered on through an argument.
 func hubD2(decl, body string) map[string]string {
-	return map[string]string{"hub.ts": "const root = makeReg()\n" + decl + body + "root.boot(80)\n"}
+	// the handler is a function the repository declares: an argument-style registration needs one (W12f F1 (a))
+	return map[string]string{"hub.ts": "const root = makeReg()\n" + decl + body + "root.boot(80)\nfunction h(req) {}\n"}
 }
 
 func d2Claims(m graph.Fact, site int) map[string][]graph.Fact {
@@ -71,7 +72,7 @@ func TestW12cD1D2RouterAsArgument(t *testing.T) {
 	// negative twin: the group holds no registration at all
 	w11(t, w12cWords, hubD2("const grp = zmk(root, \"/v1\")\n", "note(grp)\n"), d2Claims(mount("/v1", "grp", 2), 3), nil, map[string]int{"W11-MOUNT-UNVERIFIED|empty child": 1, "W11-MOUNT-VERIFIED": 0})
 	// the router is a parameter of the function that registers
-	param := map[string]string{"hub.ts": "const root = makeReg()\nfunction reg(r) {\n  get(r, \"/items\", h)\n}\nreg(root)\nroot.boot(80)\n"}
+	param := map[string]string{"hub.ts": "const root = makeReg()\nfunction reg(r) {\n  get(r, \"/items\", h)\n}\nreg(root)\nroot.boot(80)\nfunction h(req) {}\n"}
 	w11(t, w12cWords, param, map[string][]graph.Fact{"hub.ts": {claim("GET", "/items", 3)}}, []string{"GET /items"}, map[string]int{"W7-EP-NO-SITE": 0})
 }
 
@@ -89,23 +90,40 @@ func TestW12cD1NotARegistration(t *testing.T) {
 		map[string][]graph.Fact{"hub.test.ts": {mount("/v1", "grp", 2), claim("GET", "/items", 3)}}, nil, map[string]int{"W11-MOUNT-VERIFIED": 0})
 }
 
-// D3: a value child that carries the unit's prefix: the fact is a unit prefix, the ledger names the flow
+// D3: a value child that carries the unit's prefix: the fact is a unit prefix, the ledger names the flow. The flow
+// alone is not enough (W12f F4): the engine cannot tell a path setting from a static directory or a log file, so the
+// repository must hold a second witness of a route of the unit under the prefix.
 func TestW12cD3ValueCarriesThePrefix(t *testing.T) {
-	hub := func(use string) map[string]string {
-		return map[string]string{"hub.ts": "const settings = new ZSettings(\"/svc\", \"v1\")\nconst app = new ZApp()\n" + use + "app.get(\"/x\", h)\napp.boot(80)\n"}
+	// the second witness: another file of the code writes a path made of the prefix and the first segment of a route
+	witness := "export const itemsUrl = \"/svc/x\"\n"
+	hub := func(use, other string) map[string]string {
+		return map[string]string{"hub.ts": "const settings = new ZSettings(\"/svc\", \"v1\")\nconst app = new ZApp()\n" + use + "app.get(\"/x\", h)\napp.boot(80)\n", "client.ts": other}
 	}
 	claims := func(target string) map[string][]graph.Fact {
 		return map[string][]graph.Fact{"hub.ts": {mount(target, "settings", 1), claim("GET", "/x", 4)}}
 	}
 	for _, use := range []string{"app.path = settings.root()\n", "app.use(prefix(settings.base))\n"} {
-		w11(t, w11Words, hub(use), claims("/svc"), []string{"GET /svc/x"},
-			map[string]int{"W11-PREFIX-VERIFIED|flows into the object the unit registers its routes on": 1, "W11-MOUNT-UNVERIFIED": 0})
+		w11(t, w11Words, hub(use, witness), claims("/svc"), []string{"GET /svc/x"},
+			map[string]int{"W11-PREFIX-VERIFIED|flows into the object the unit registers its routes on": 1, "W11-MOUNT-UNVERIFIED": 0, "W12-PREFIX-UNWITNESSED": 0})
 		// negative twin: the prefix the code shows is another one
-		w11(t, w11Words, hub(use), claims("/other"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0})
+		w11(t, w11Words, hub(use, witness), claims("/other"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0})
+		// negative twin: no second witness (a static directory and a path setting have the same shape): nothing is applied
+		w11(t, w11Words, hub(use, ""), claims("/svc"), []string{"GET /x"},
+			map[string]int{"W11-PREFIX-VERIFIED": 0, "W12-PREFIX-UNWITNESSED": 1})
+		// negative twin: a path of the code under the prefix, but with no first segment of a route of the unit
+		w11(t, w11Words, hub(use, "export const otherUrl = \"/svc/zzz\"\n"), claims("/svc"), []string{"GET /x"},
+			map[string]int{"W11-PREFIX-VERIFIED": 0, "W12-PREFIX-UNWITNESSED": 1})
+		// negative twin: the route is written under another prefix
+		w11(t, w11Words, hub(use, "export const otherUrl = \"/other/x\"\n"), claims("/svc"), []string{"GET /x"},
+			map[string]int{"W11-PREFIX-VERIFIED": 0, "W12-PREFIX-UNWITNESSED": 1})
+		// the witness is a model endpoint claim of the unit written with the prefix
+		w11(t, w11Words, hub(use, ""), map[string][]graph.Fact{"hub.ts": {mount("/svc", "settings", 1), claim("GET", "/x", 4)},
+			"other.ts": {claim("GET", "/svc/y", 1)}}, []string{"GET /svc/x"},
+			map[string]int{"W11-PREFIX-VERIFIED|an endpoint claim of the unit": 1, "W12-PREFIX-UNWITNESSED": 0})
 	}
 	// negative twin: the value goes where no prefix of the app comes from
-	w11(t, w11Words, hub("log.info(settings.base)\n"), claims("/svc"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0})
-	w11(t, w11Words, hub(""), claims("/svc"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0})
+	w11(t, w11Words, hub("log.info(settings.base)\n", witness), claims("/svc"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0, "W12-PREFIX-UNWITNESSED": 0})
+	w11(t, w11Words, hub("", witness), claims("/svc"), []string{"GET /x"}, map[string]int{"W11-PREFIX-VERIFIED": 0, "W12-PREFIX-UNWITNESSED": 0})
 }
 
 // D4: `$word` interpolation and interpolator-prefixed strings are read from the lexicon's data of the family

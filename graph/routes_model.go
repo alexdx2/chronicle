@@ -90,6 +90,11 @@ type RouteSite struct {
 	// Annot names the annotation that registered the site (only_annots rows of
 	// the unit prefixes), "" for a call.
 	Annot string
+	// Arg: the router is the first ARGUMENT of the call, not its receiver (spec W12c D1). Such a statement has the
+	// shape of a request a client sends, so it is a site only with evidence that its router is one (spec W12f F1):
+	// see RouteModel.ArgEvidence. EndLine is the last line of the statement.
+	Arg     bool
+	EndLine int
 }
 
 // RouteMount says: scope To is reachable under Prefix from scope From. From -1
@@ -139,6 +144,10 @@ type RouteModel struct {
 	in      map[int][]int
 	byFile  map[string][]int
 	builtAt int
+	// ClaimRouters are the scopes a mount fact of the model names as its child where the engine's own reading composes
+	// the same prefix (W11-MOUNT-CONFIRMED): nothing is applied, but model and code agree that the scope is a router
+	// (spec W12f F1 (b), RouteModel.ArgEvidence).
+	ClaimRouters map[int]bool
 }
 
 func (m *RouteModel) index() {
@@ -406,9 +415,12 @@ func segsHaveSuffix(all, suf []string) bool {
 }
 
 // UnitOf names the unit a file belongs to: the deepest unit directory above it ("" when none).
-func (m *RouteModel) UnitOf(file string) string {
+func (m *RouteModel) UnitOf(file string) string { return unitOfDirs(m.UnitDirs, file) }
+
+// unitOfDirs is the deepest of the unit directories that holds the file ("" when none).
+func unitOfDirs(dirs []string, file string) string {
 	best := ""
-	for _, d := range m.UnitDirs {
+	for _, d := range dirs {
 		if d == "." || d == "" {
 			continue
 		}

@@ -274,6 +274,10 @@ values:
   return_words: [return]
   # The operators and words after which a literal is the fallback of the read on their left (spec W12e E3).
   default_ops: [or, "||", "??", "?:"]
+  # The operators that hand a read to the call written in front of them: a literal that call takes is the fallback (spec W12f F3).
+  default_ops_before: ["<$>", "<|", "$", "|>"]
+  # Marks inside a name chain that are no reference separator of the family: optional access, non-null mark (spec W12f F7).
+  chain_links: ["?.", "!"]
   # f(x) is x: the text of its argument stands through it.
   transparent_calls: [encodeURIComponent, encodeURI, String, str, strval, toString, to_s, ToString, quote, quote_plus, quoteplus, escape, urlencode, rawurlencode, Sprint, Itoa, number_to_string]
   # recv.m(...) is recv: the text of the receiver stands through it.

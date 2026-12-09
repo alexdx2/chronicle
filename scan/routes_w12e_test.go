@@ -52,11 +52,13 @@ const w12eGoConst = "package hub\n\nconst HubV1 = \"/hub/v1\"\n"
 const w12eGoRoutes = "package hub\n\nfunc Routes(api *quay.Api) {\n\tv1 := quay.NewGroup(api, HubV1)\n\tzebs := quay.NewGroup(v1, \"/zebs\")\n\titem := quay.NewGroup(zebs, \"/{zebId}\")\n\tquay.Get(zebs, \"\", listZebs)\n\tquay.Get(item, \"\", getZeb)\n}\n"
 
 func TestW12eE2GroupConstructorTakesTheParent(t *testing.T) {
-	files := map[string]string{"hub/const.go": w12eGoConst, "hub/routes.go": w12eGoRoutes,
-		"main.go": "package main\n\nfunc main() {\n\tapi := quay.New()\n\tquay.Get(api, \"/health\", health)\n\thub.Routes(api)\n}\n"}
+	// the handlers are functions the repository declares, and the model claims /health: nothing else shows that `api`
+	// is a router (W12f F1: an argument-style registration needs a function and evidence of its router)
+	files := map[string]string{"hub/const.go": w12eGoConst, "hub/routes.go": w12eGoRoutes, "hub/handlers.go": "package hub\n\nfunc listZebs() {}\n\nfunc getZeb() {}\n",
+		"main.go": "package main\n\nfunc main() {\n\tapi := quay.New()\n\tquay.Get(api, \"/health\", serveLive)\n\thub.Routes(api)\n}\n\nfunc serveLive() {}\n"}
 	want := []string{"GET /health", "GET /hub/v1/zebs", "GET /hub/v1/zebs/:zebid"}
-	w11(t, w12eWords, files, map[string][]graph.Fact{"hub/routes.go": {claim("GET", "/hub/v1/zebs", 7), claim("GET", "/hub/v1/zebs/{zebId}", 8)}}, want, nil)
-	w11(t, w12eWords, files, map[string][]graph.Fact{"hub/routes.go": {
+	w11(t, w12eWords, files, map[string][]graph.Fact{"main.go": {claim("GET", "/health", 5)}, "hub/routes.go": {claim("GET", "/hub/v1/zebs", 7), claim("GET", "/hub/v1/zebs/{zebId}", 8)}}, want, nil)
+	w11(t, w12eWords, files, map[string][]graph.Fact{"main.go": {claim("GET", "/health", 5)}, "hub/routes.go": {
 		mount("/zebs", "zebs", 5), mount("/{zebId}", "item", 6), mount("HubV1", "v1", 4),
 		claim("GET", "/", 7), claim("GET", "/", 8)}}, want, nil)
 }
@@ -98,14 +100,20 @@ func TestW12eE3RustStructLiteral(t *testing.T) {
 // the same in a file no family lists: the read is verified there, the site of another file uses the name
 func TestW12eE3FallbackFile(t *testing.T) {
 	settings := "-- settings of the zeb service\nboot()\napiRoot = sys.getenv(\"HUB_ROOT\") or \"/hub\"\n"
-	api := "const app = new Crate()\napp.get(apiRoot + \"/zebs\", h)\napp.boot(80)\n"
+	// the consuming file links to the settings file: it imports the name (W12f F2: a bare name alone links nothing)
+	api := "import { apiRoot } from '../cfg/settings.qz'\nconst app = new Crate()\napp.get(apiRoot + \"/zebs\", h)\napp.boot(80)\n"
 	files := map[string]string{"cfg/settings.qz": settings, "src/api.ts": api,
 		"package.json": "{\"name\":\"zeb\",\"scripts\":{\"start\":\"zebrun cfg/settings.qz\"}}\n"}
-	w11(t, append([]string{"Crate"}, w12eWords...), files, map[string][]graph.Fact{"cfg/settings.qz": {mountKey("/hub", "HUB_ROOT", 3)}, "src/api.ts": {claim("GET", "/hub/zebs", 2)}},
+	w11(t, append([]string{"Crate"}, w12eWords...), files, map[string][]graph.Fact{"cfg/settings.qz": {mountKey("/hub", "HUB_ROOT", 3)}, "src/api.ts": {claim("GET", "/hub/zebs", 3)}},
 		[]string{"GET /hub/zebs"}, map[string]int{"W12-KEY-READ-VERIFIED": 1})
 	// negative: another default
-	w11(t, append([]string{"Crate"}, w12eWords...), files, map[string][]graph.Fact{"cfg/settings.qz": {mountKey("/else", "HUB_ROOT", 3)}, "src/api.ts": {claim("GET", "/else/zebs", 2)}},
+	w11(t, append([]string{"Crate"}, w12eWords...), files, map[string][]graph.Fact{"cfg/settings.qz": {mountKey("/else", "HUB_ROOT", 3)}, "src/api.ts": {claim("GET", "/else/zebs", 3)}},
 		nil, map[string]int{"W12-KEY-READ-VERIFIED": 0, "W11-PREFIX-UNVERIFIED|code says /hub": 1})
+	// negative twin: the file links to nothing: the bare name `apiRoot` takes no value from the settings file
+	unlinked := map[string]string{"cfg/settings.qz": settings, "src/api.ts": "const app = new Crate()\napp.get(apiRoot + \"/zebs\", h)\napp.boot(80)\n",
+		"package.json": files["package.json"]}
+	w11(t, append([]string{"Crate"}, w12eWords...), unlinked, map[string][]graph.Fact{"cfg/settings.qz": {mountKey("/hub", "HUB_ROOT", 3)}, "src/api.ts": {claim("GET", "/hub/zebs", 2)}},
+		nil, map[string]int{"W12-KEY-READ-VERIFIED": 1})
 }
 
 const w12eCcSettings = "// settings of the zeb service\nSettings loadSettings(const Cfg& cfg) {\n    Settings s;\n    s.apiRoot = cfg.get(\"api_root\", \"/hub\").asString();\n    s.apiVersion = cfg.get(\"api_version\", \"v1\").asString();\n    return s;\n}\n\nstd::string Settings::basePath() const { return apiRoot + \"/\" + apiVersion; }\n"

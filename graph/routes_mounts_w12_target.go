@@ -177,6 +177,16 @@ func parseMountTarget(raw string, ts lexicon.TargetSyntax) []tpart {
 			}
 			out = append(out, parseTemplate(s[i+1:minI(j, len(s))], ts)...)
 			i = j + 1
+		case ts.WordInterp && c == '$' && word.Len() == 0 && i+1 < len(s) && isWordStart(s[i+1]):
+			// `$base/rows` written without its quotes: the family's word interpolation, read as the quoted one is
+			// (a reference and the literal after it)
+			j := i + 1
+			for j < len(s) && (isWordStart(s[j]) || s[j] >= '0' && s[j] <= '9') {
+				j++
+			}
+			flush()
+			out = append(out, tpart{tpRef, s[i+1 : j]})
+			i = j
 		case openerAt(s, i) >= 0:
 			b := openerAt(s, i)
 			e := closeBrace(s, b)

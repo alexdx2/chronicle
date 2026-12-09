@@ -148,8 +148,9 @@ func TestW12bExpressionInAnotherFamily(t *testing.T) {
 	files := map[string]string{"hub.py": py, "beta.py": "rows = makeReg()\nrows.get(\"/:id\", h)\n"}
 	claims := map[string][]graph.Fact{"hub.py": {mount("zbase + \"/zeb\"", "beta.rows", 0)}, "beta.py": {claim("GET", "/:id", 2)}}
 	w11(t, w12Words, files, claims, []string{"GET /api/zeb/:id"}, map[string]int{"W12-MOUNT-LINE-FOUND": 1, "W12-MOUNT-REF-RESOLVED": 1})
-	// twin: the constant the statement writes is another path
-	files["hub.py"] = strings.Replace(py, "/api", "/other", 1)
+	// twin: the statement writes another path (W12f F6: a located fact is held to the test a fact with a line gets, so a
+	// path whose tail IS shown is trimmed to the tail, as it is at a stated line; here no tail of the fact is shown)
+	files["hub.py"] = strings.Replace(strings.Replace(py, "/api", "/other", 1), "/zeb", "/zed", 1)
 	claims["hub.py"] = []graph.Fact{mount("/api/zeb", "beta.rows", 0)}
-	w11(t, w12Words, files, claims, []string{"GET /:id"}, map[string]int{"W11-MOUNT-VERIFIED": 0, "W11-MOUNT-UNVERIFIED": 1, "W12-MOUNT-REF-RESOLVED": 0})
+	w11(t, w12Words, files, claims, []string{"GET /:id"}, map[string]int{"W11-MOUNT-VERIFIED": 0, "W12-MOUNT-LINE-NOT-FOUND": 1, "W12-MOUNT-REF-RESOLVED": 0})
 }

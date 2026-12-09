@@ -213,3 +213,11 @@ const (
 	CodeKeyReadVerified    = "W12-KEY-READ-VERIFIED"     // a key fact whose statement writes the key as a string literal and the target as its literal default: the assigned value is known to the resolver, nothing is applied as a unit prefix
 	CodeMountReachAmbig    = "W12-MOUNT-REACH-AMBIGUOUS" // a mount fact inside `name(..) { }` of a file read with the fallback syntax: with no declaration word the shape is a block call or a declaration, and no call of the name shows which: dropped
 )
+
+// Round W12f: fixes of the final review of W12.
+const (
+	CodeArgSiteUnevidenced = "W12-ARG-SITE-UNEVIDENCED" // a registration whose router is its first argument and nothing shows that argument to be a router (no site on it, no mount, no model claim on the statement): no route, and the statement stays what the calls pass reads it as
+	CodePrefixUnwitnessed  = "W12-PREFIX-UNWITNESSED"   // a mount fact whose target flows into the app as a value, with no second witness of a route under that prefix (a model endpoint written with it, a path literal elsewhere in the repository): nothing is applied as a unit prefix
+	CodeMountLineNotFound  = "W12-MOUNT-LINE-NOT-FOUND" // a mount fact with no usable line in a file of a known family: no statement of the file shows what the fact names (the child word, the path text or the key); detail says which
+	CodeKeyDefaultTwo      = "W12-KEY-DEFAULT-TWO"      // a key fact whose statement holds two string literals next to the key: no default is chosen, the detail names both
+)
