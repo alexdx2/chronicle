@@ -78,7 +78,13 @@ func (r *Resolver) evalDefs(c vctx, name string, defs []defRef) Value {
 		r.visiting[key] = true
 		dc := r.ctxAt(d.file, 0)
 		dc.scope, dc.line, dc.depth = d.scope, d.line, c.depth+1
-		v := r.evalText(dc, d.expr, d.file)
+		var v Value
+		if kr, ok := r.keyReadAt(d.file, d.line, name); ok {
+			// the statement is a verified read of a config key with a default (spec W12e E3)
+			v = keyReadValue(kr, "")
+		} else {
+			v = r.evalText(dc, d.expr, d.file)
+		}
 		delete(r.visiting, key)
 		v.Sites = append([]PrefixSite{{File: d.file, Line: d.line, Text: lineText(dc.f, d.line)}}, v.Sites...)
 		vals = append(vals, v)
@@ -200,6 +206,9 @@ func (r *Resolver) lookupName(c vctx, name string) Value {
 	if v, ok := r.configValue(c, name); ok {
 		return v
 	}
+	if v, ok := r.keyField(c, name); ok {
+		return v
+	}
 	r.note(CodeValUnknownName, name+" is defined nowhere the resolver reads")
 	return paramValue(paramName(name)) // a free variable: the code fills it in
 }
@@ -268,6 +277,9 @@ func (r *Resolver) lookupChain(c vctx, names []string) Value {
 	if v, ok := r.configValue(c, strings.Join(names, ".")); ok {
 		return v
 	}
+	if v, ok := r.keyField(c, member); ok {
+		return v
+	}
 	r.note(CodeValUnknownName, strings.Join(names, ".")+" is defined nowhere the resolver reads")
 	return paramValue(strings.Join(names, "."))
 }
@@ -304,6 +316,9 @@ func (r *Resolver) thisMember(c vctx, name string) Value {
 			}
 		}
 		if v, ok := r.configValue(c, "this."+name); ok {
+			return v
+		}
+		if v, ok := r.keyField(c, name); ok {
 			return v
 		}
 		r.note(CodeValUnknownName, "this."+name+" is assigned nowhere in the type")

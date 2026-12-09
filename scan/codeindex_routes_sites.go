@@ -473,3 +473,178 @@ func (b *routeBuilder) keywordVerbs(rf *routeFile, c lexis.Call) []string {
 	}
 	return nil
 }
+
+// ---- the router is an ARGUMENT (spec W12c D1)
+
+// argRouterSite reads a registration whose router is the first argument, not the receiver:
+//
+//	verb(router, "/path", handler)         a verb word as the callee's last name
+//	register(router, { verb.., path.. }, handler)   an object (or keywords) that states a verb and a path
+//
+// The first argument must be a value of the file that can be a router: a variable declared from an expression that is
+// no literal, a parameter of the function or of a function literal around the call, or a variable of an imported
+// module. A string, a number, a call or a member of something else is none. The path is the next path-shaped
+// argument (an empty string is the router's own path) and a handler must follow (a function value, a name or a
+// trailing block): a call with no handler registers nothing. The site belongs to the router's scope for composition,
+// exactly like `router.verb(path, h)`.
+func (b *routeBuilder) argRouterSite(rf *routeFile, c lexis.Call) bool {
+	if len(c.Args) < 2 || len(c.Callee) == 0 {
+		return false
+	}
+	recv := c.Args[0]
+	if recv.Name != "" || recv.Fn || recv.Str >= 0 || len(recv.Items) > 0 || len(recv.Pairs) > 0 {
+		return false
+	}
+	name := strings.TrimSpace(recv.Text)
+	if !identRe.MatchString(name) || b.lx.IsControlKeyword(name) || lexicon.Default().LiteralWord(name) {
+		return false
+	}
+	if !b.routerValue(rf, c, name) {
+		return false
+	}
+	verbs, p, ok := b.argRouterShape(rf, c)
+	if !ok {
+		return false
+	}
+	if rf.argSite == nil {
+		rf.argSite = map[int]bool{}
+	}
+	rf.argSite[c.Off] = true
+	if b.dry {
+		return true
+	}
+	rc := c
+	rc.Callee = []string{name, c.Name()} // the receiver the registration acts on is the argument
+	node := b.ctx(rf, rc)
+	b.m.Sites = append(b.m.Sites, graph.RouteSite{File: rf.path, Line: c.Line, Text: rf.lineText(c.Line), Node: node,
+		Verbs: uniqStrings(verbs), Local: p, Registrar: c.Name()})
+	return true
+}
+
+// routerValue says a name written as an argument is a value the file holds: a parameter of the function or of a
+// function literal the call stands in, a variable declared from an expression that is no literal, or a variable of an
+// imported module.
+func (b *routeBuilder) routerValue(rf *routeFile, c lexis.Call, name string) bool {
+	for _, sc := range rf.chain(c.Scope) {
+		for _, p := range rf.f.Scopes[sc].Params {
+			if p == name {
+				return true
+			}
+		}
+	}
+	for _, o := range rf.f.Calls {
+		for _, a := range o.Args {
+			if a.Fn && a.BodyEnd > a.BodyOff && c.Off >= a.BodyOff && c.Off < a.BodyEnd {
+				for _, p := range a.FnParams {
+					if p == name {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if ds, ok := rf.findDecl(c.Scope, name); ok {
+		for _, a := range rf.f.Assigns {
+			if a.Name == name && a.Recv == "" && a.Scope == ds && (a.Kind == "decl" || a.Kind == "assign") {
+				e := strings.TrimSpace(a.Expr)
+				return e != "" && !isLiteralText(e)
+			}
+		}
+		return false
+	}
+	if b.dry {
+		return false
+	}
+	_, ok := b.importedVar(rf.path, name, 0)
+	return ok
+}
+
+// isLiteralText says an expression is only a literal: a string, a number or a literal word (true, null, ..).
+func isLiteralText(e string) bool {
+	e = strings.TrimSpace(e)
+	if e == "" {
+		return true
+	}
+	if e[0] == '"' || e[0] == '\'' || e[0] == '`' || isNumberText(e) {
+		return true
+	}
+	return lexicon.Default().LiteralWord(e)
+}
+
+// argRouterShape reads the verbs and the path of a call that has a router for its first argument.
+func (b *routeBuilder) argRouterShape(rf *routeFile, c lexis.Call) ([]string, *graph.RoutePath, bool) {
+	rest := c.Args[1:]
+	handled := c.Block >= 0
+	isHandler := func(a lexis.Arg) bool {
+		return a.Fn || a.Name == "" && len(a.Pairs) == 0 && len(a.Items) == 0 && b.isHandlerArg(rf, a)
+	}
+	// 1. a verb word names the call: the next path-shaped argument is the path
+	if v := b.lx.RouteVerb(c.Name()); v != "" {
+		for i, a := range rest {
+			if a.Name != "" {
+				continue
+			}
+			p := b.pathOfArg(rf, a)
+			if !(shapedPath(p, len(c.Args)) || p != nil && p.Expr && concatPathRe.MatchString(p.Text)) {
+				continue
+			}
+			for _, h := range rest[i+1:] {
+				handled = handled || isHandler(h)
+			}
+			if handled {
+				return []string{v}, p, true
+			}
+			return nil, nil, false
+		}
+		return nil, nil, false
+	}
+	// 2. an object (or keywords) that states a verb and a path, and something that handles them
+	var verbs []string
+	var p *graph.RoutePath
+	words := func(a lexis.Arg) []string {
+		if ws := verbWordsOf(b, rf, a); len(ws) > 0 {
+			return ws
+		}
+		t := strings.TrimSpace(a.Text)
+		if i := strings.LastIndexAny(t, ".:"); i >= 0 && identRe.MatchString(t[i+1:]) && !strings.ContainsAny(t, "\"'`( ") {
+			t = t[i+1:]
+		}
+		for _, cand := range []string{t, strings.TrimPrefix(t, "Method")} {
+			if w := b.lx.RouteVerb(strings.ToUpper(cand)); w != "" && w != "ANY" && identRe.MatchString(cand) {
+				return []string{w}
+			}
+		}
+		return nil
+	}
+	read := func(val lexis.Arg) {
+		if v, interp, ok := rf.strOf(val); ok && !interp {
+			if p == nil && (strings.HasPrefix(v, "/") || v == "") && !strings.Contains(v, "://") && !strings.ContainsAny(v, " \t") {
+				p = &graph.RoutePath{Text: v, File: rf.path, Line: val.Line}
+				return
+			}
+		}
+		if ws := words(val); len(ws) > 0 && len(verbs) == 0 {
+			verbs = ws
+		}
+	}
+	for _, a := range rest {
+		switch {
+		case len(a.Pairs) >= 2:
+			for _, pr := range a.Pairs {
+				read(pr.Val)
+				handled = handled || len(words(pr.Val)) == 0 && pr.Val.Str < 0 && isHandler(pr.Val)
+			}
+		case a.Name != "" && a.Str < 0 && !a.Fn:
+			read(valueArg(a))
+		case a.Name != "" && a.Str >= 0:
+			read(valueArg(a))
+		default:
+			handled = handled || isHandler(a)
+		}
+		handled = handled || a.Name != "" && isHandler(valueArg(a))
+	}
+	if len(verbs) == 0 || p == nil || !handled {
+		return nil, nil, false
+	}
+	return verbs, p, true
+}

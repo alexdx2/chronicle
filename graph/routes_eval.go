@@ -22,7 +22,11 @@ func (c *routeComposer) settle(file string, line int, v Value, depth int) (Value
 	out.Sites = v.Sites
 	for _, p := range v.Parts {
 		switch p.Kind {
-		case PartEnv:
+		case PartEnv, PartKey:
+			if p.Kind == PartKey && p.Default == "" {
+				out.Parts = append(out.Parts, p)
+				continue
+			}
 			vals := map[string]bool{}
 			for _, x := range c.res.Cfg.EnvValuesOf(file, p.Text) {
 				vals[x] = true

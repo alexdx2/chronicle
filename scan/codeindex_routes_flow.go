@@ -252,7 +252,7 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	}
 	skip := func(i int) bool {
 		c := f.Calls[i]
-		return c.Decl || b.declaresFunc(rf, c) || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] || annotAt[c.Off] && len(c.Callee) == 1 ||
+		return c.Decl || rf.argSite[c.Off] || b.declaresFunc(rf, c) || c.Off < 0 || c.Off >= len(f.Mask) || f.Mask[c.Off] || annotAt[c.Off] && len(c.Callee) == 1 ||
 			len(c.Callee) == 1 && (b.lx.IsFuncKeyword(c.Name()) || b.lx.IsTypeKeyword(c.Name()) || b.lx.IsControlKeyword(c.Name()))
 	}
 	// which calls are registration sites, without making any
@@ -267,6 +267,7 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	b.dry = false
 	b.m.Sites, b.m.Mounts, b.pending, b.plain = b.m.Sites[:nS], b.m.Mounts[:nM], b.pending[:nP], b.plain[:nPl]
 	b.scopeCalls(rf, site, skip)
+	b.argGroups(rf, site)
 
 	next := make([]int, n)
 	for i := range next {
@@ -329,6 +330,11 @@ func (b *routeBuilder) flow(rf *routeFile) {
 	var nested []nestedMount
 	for hi := 0; hi < n; hi++ {
 		hc := f.Calls[hi]
+		if ag, ok := rf.argGroup[hc.Off]; ok && hc.Recv < 0 && !hc.Decl {
+			// a group call that takes its parent router as an argument (spec W12e E2)
+			out[hi] = b.makeArgGroup(rf, hc, ag)
+			continue
+		}
 		if hc.Recv >= 0 || skip(hi) {
 			continue
 		}

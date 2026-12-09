@@ -54,8 +54,9 @@ from the implementing or registering file; a `.proto` alone serves nothing.
 {"kind":"mount","target":"/orders-svc","key":"ORDERS_BASE_PATH","line":9}
 ```
 Where this file attaches a router, route group, route list, handler or module under a path:
-`target` the path, `to` the attached name as written, `line` the line. A prefix for the whole
-service has no `to`; add `key` when the path is read from a config or env key (`target` = its default).
+`target` the path as the code writes it (a literal, an expression or a constant name), `to` the attached name as written, `line` the line. Report every attachment, in any language. A prefix for the whole
+service (context path, base path, global prefix: in code, a settings class or a config file) has no `to`;
+add `key` when the path is read from a config or env key (`target` = its default).
 
 ## Outbound calls
 ```json

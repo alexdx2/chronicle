@@ -109,6 +109,11 @@ type routeFile struct {
 	decided map[int]string
 	// nextLink: the call chained on each call (by index), -1 for none; built on first use.
 	nextLink []int
+	// argSite: the calls (by offset) that register a route on a router they are handed as their first argument
+	// (spec W12c D1): the data-flow pass leaves them alone.
+	argSite map[int]bool
+	// argGroup: the calls (by offset) that make a child router of the router they are handed (spec W12e E2).
+	argGroup map[int]argGroup
 }
 
 // callsIn lists the indexes of the calls whose offset lies in [from, to), by offset.
@@ -813,7 +818,7 @@ func (b *routeBuilder) scanFile(rf *routeFile, module string) {
 	b.assigns(rf)
 	var order []int
 	for i, c := range f.Calls {
-		if !c.Decl && !b.declaresFunc(rf, c) && (lx.RouteWord("mount_callers", c.Name()) || b.resourceRow(rf.path, c.Name()) != nil || b.isRouteFileCall(c.Name())) {
+		if _, grp := rf.argGroup[c.Off]; !c.Decl && !grp && !b.declaresFunc(rf, c) && (lx.RouteWord("mount_callers", c.Name()) || b.resourceRow(rf.path, c.Name()) != nil || b.isRouteFileCall(c.Name())) {
 			order = append(order, i)
 		}
 	}
@@ -1220,7 +1225,7 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 	}
 	verb := lx.RouteVerb(name)
 	if verb == "" {
-		return b.structuralSite(rf, c)
+		return b.structuralSite(rf, c) || b.argRouterSite(rf, c)
 	}
 	// a verb call with a path of its own
 	for _, arg := range c.Args[:min(len(c.Args), 1)] {
@@ -1246,7 +1251,7 @@ func (b *routeBuilder) callSite(rf *routeFile, c lexis.Call) bool {
 			return true
 		}
 	}
-	return b.structuralSite(rf, c)
+	return b.structuralSite(rf, c) || b.argRouterSite(rf, c)
 }
 
 // headPath finds the route head a chained call hangs on.

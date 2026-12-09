@@ -69,6 +69,8 @@ families:
 # a # opens a comment only at a line start or after a blank (yaml, toml, env).
 # `interp` says which quotes carry interpolation and in which form:
 #   dollar_brace  "${expr}"     (JS template, Kotlin, Groovy, Scala s"")
+#   dollar_brace_word  "${expr}" and "$name"   (Kotlin, Groovy, Scala s"")
+#   interp_prefixes: the words that stand right before a quote and make the string a template (Scala s"", f"")
 #   hash_brace    "#{expr}"     (Ruby, Elixir)
 #
 # ref_separators, ref_leaders, new_prefix, new_member, block_words, self_words: the words of the family that
@@ -92,7 +94,8 @@ families_syntax:
     block_calls: true
     line: ["//"]
     block: [["/*", "*/"]]
-    interp: {'"': dollar_brace, "`": dollar_brace}
+    interp: {'"': dollar_brace_word, "`": dollar_brace}
+    interp_prefixes: [s, f, raw]
     ref_separators: [".", "::"]
     ref_leaders: ["&", "::", "$"]
     new_prefix: [new]
@@ -130,6 +133,7 @@ families_syntax:
     ref_leaders: ["$", "\\", "&"]
     new_prefix: [new]
     self_words: ["$this"]
+    concat_ops: ["."]
   python:
     lambda_words: [lambda]
     line: ["#"]
@@ -166,6 +170,25 @@ families_syntax:
     block: [["/*", "*/"]]
   xml:
     block: [["<!--", "-->"]]
+
+# The syntax of a file no family lists and non_code_exts does not name (spec W12 B2): the file is read, never
+# unknown. `strings` are the quotes; a single quote counts only when it closes on its own line and does not follow a
+# word byte (`don't`, a prime). The comment opener is chosen per file from the candidates: the line opener that
+# starts the most lines of the file (at least two, no tie), a block pair only when both ends occur in the file.
+families_fallback:
+  strings: ['"', "'"]
+  line_candidates: ["//", "#", "--", ";", "%"]
+  block_candidates: [["/*", "*/"], ["{-", "-}"], ["--[[", "]]"], ["(*", "*)"]]
+  ref_separators: [".", "::"]
+  word_quotes: ["'"]
+  # a path written as an expression (spec W12 B4): quotes, operand joins, interpolation openers, receiver words and
+  # the sigils that may stand before a reference; the default of every family, a family row overrides what differs
+  target_quotes: ['"', "'", "`"]
+  concat_ops: ["+", ".."]
+  interp_openers: ["${", "#{"]
+  self_words: [this, self]
+  var_sigils: ["$"]
+  self_leaders: ["@"]
 
 # Keywords that open a named declaration. kind: func | type.
 decl_keywords:
@@ -249,6 +272,8 @@ generated_markers:
 values:
   # The words that open the statement returning a value from a function.
   return_words: [return]
+  # The operators and words after which a literal is the fallback of the read on their left (spec W12e E3).
+  default_ops: [or, "||", "??", "?:"]
   # f(x) is x: the text of its argument stands through it.
   transparent_calls: [encodeURIComponent, encodeURI, String, str, strval, toString, to_s, ToString, quote, quote_plus, quoteplus, escape, urlencode, rawurlencode, Sprint, Itoa, number_to_string]
   # recv.m(...) is recv: the text of the receiver stands through it.

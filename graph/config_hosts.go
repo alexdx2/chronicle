@@ -60,6 +60,9 @@ type ConfigHosts struct {
 	// mountDone: the model mount facts already decided (spec W11), by identity: a resolve reads the configuration again
 	// (another domain, a second resolve) and must not decide the same fact twice.
 	mountDone map[string]bool
+	// KeyReads: the statements a model key fact was verified against as the read of a config key with a literal default
+	// (spec W12e E3). The value resolver gives the name each statement assigns that default.
+	KeyReads []KeyRead
 	// DeployEnv: the values deploy documents give environment variables (spec W11 review: a key is set per deployment).
 	DeployEnv []DeployEnvValue
 	// EnvDirs: per directory that holds dotenv files ("" is the root), the distinct values those files give each variable

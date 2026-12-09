@@ -190,17 +190,20 @@ type Import struct {
 
 // File is the lexical model of one source file.
 type File struct {
-	Path    string
-	Family  string // "" when the lexicon does not know the file type
-	Src     []byte
-	Toks    []Tok
-	Strs    []StrLit
-	Calls   []Call
-	Annots  []Annot
-	Scopes  []Scope // Scopes[0] is the file
-	Assigns []Assign
-	Imports []Import
-	Mask    []bool // per byte: inside a comment
+	Path   string
+	Family string // "" when the lexicon does not know the file type; "fallback" for a file read with the fallback syntax
+	// Inferred: for a file read with the fallback syntax, the line comment opener its text chose ("" when none); the
+	// ledger names it (`syntax=fallback(<opener>)`).
+	Inferred string
+	Src      []byte
+	Toks     []Tok
+	Strs     []StrLit
+	Calls    []Call
+	Annots   []Annot
+	Scopes   []Scope // Scopes[0] is the file
+	Assigns  []Assign
+	Imports  []Import
+	Mask     []bool // per byte: inside a comment
 
 	lineStart []int
 	masked    []byte
@@ -336,19 +339,40 @@ func (f *File) StrsOnLine(line int) []StrLit {
 
 // Scan lexes one file. lx nil means the embedded lexicon. A file whose type the
 // lexicon does not know gets a File with Family "" and no tokens.
-func Scan(path string, src []byte, lx *lexicon.Lexicon) *File { return scanFile(path, src, lx, true) }
+func Scan(path string, src []byte, lx *lexicon.Lexicon) *File {
+	return scanFile(path, src, lx, true, false)
+}
+
+// ScanFallback is Scan for a caller that reads every text file: a file no family lists and non_code_exts does not
+// name is lexed with the fallback syntax (families_fallback; Family "fallback"), its comment opener inferred from
+// its own text. A binary file stays unknown.
+func ScanFallback(path string, src []byte, lx *lexicon.Lexicon) *File {
+	return scanFile(path, src, lx, true, true)
+}
 
 // ScanLex lexes one file without the structure pass: tokens, strings and the
 // comment mask only. It is what a caller that needs comment awareness pays for.
 func ScanLex(path string, src []byte, lx *lexicon.Lexicon) *File {
-	return scanFile(path, src, lx, false)
+	return scanFile(path, src, lx, false, false)
 }
 
-func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure bool) *File {
+func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure, fallback bool) *File {
 	if lx == nil {
 		lx = lexicon.Default()
 	}
 	f := &File{Path: path, Src: src, Family: lx.FamilyOf(path)}
+	var fbSyn *lexicon.Syntax
+	if f.Family == "" && fallback && lx.FallbackFile(path) && looksLikeText(src) {
+		f.Family = lexicon.FallbackFamily
+		base, _ := lx.Syntax(f.Family)
+		line, blocks := InferComments(src, lx.FamiliesFallback)
+		base.Line, base.Block = nil, blocks
+		if line != "" {
+			base.Line = []string{line}
+		}
+		f.Inferred = line
+		fbSyn = &base
+	}
 	f.lineStart = []int{0}
 	for i, c := range src {
 		if c == '\n' {
@@ -361,6 +385,9 @@ func scanFile(path string, src []byte, lx *lexicon.Lexicon, structure bool) *Fil
 		return f
 	}
 	syn, _ := lx.Syntax(f.Family)
+	if fbSyn != nil {
+		syn = *fbSyn
+	}
 	l := &lexer{f: f, src: src, n: len(src), syn: syn, fam: f.Family}
 	l.run()
 	if structure && f.Family != "xml" {

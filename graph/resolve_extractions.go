@@ -881,6 +881,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.srcCache = nil
 		g.liveCache = nil
 		g.codeCache, g.codeCacheOrder, g.codeCacheBytes = nil, nil, 0
+		g.mountFB, g.mountFBOrder, g.mountFBBytes = nil, nil, 0
 		g.valRes = nil
 		g.currentDomain = ""
 		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil

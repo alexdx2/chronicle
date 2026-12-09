@@ -128,6 +128,9 @@ type Graph struct {
 	// codeCache and valRes serve the value resolver (values.go): the full
 	// lexical model of the files it follows, and the resolver of the domain.
 	codeCache      map[string]*lexis.File
+	mountFB        map[string]*lexis.File // files read with the fallback syntax for the mount facts of one resolve (routes_mounts_w12.go)
+	mountFBOrder   []string
+	mountFBBytes   int
 	codeCacheOrder []string
 	deadCache      map[string][]DeadRange
 	anchorIdx      map[*lexis.File]*anchorIndex

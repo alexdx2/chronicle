@@ -353,6 +353,10 @@ func (r *Resolver) evalText(c vctx, expr, lexPath string) Value {
 		return Value{}
 	}
 	lf := lexis.ScanLex(lexPath, []byte(expr), r.Lex)
+	if lf.Family == "" && c.f != nil && c.f.Family == lexicon.FallbackFamily {
+		// an expression written in a file read with the fallback syntax is read with it (spec W12 B2)
+		lf = lexis.ScanFallback(lexPath, []byte(expr), r.Lex)
+	}
 	if lf.Family == "" {
 		return unknownValue()
 	}
@@ -397,6 +401,21 @@ type px struct {
 	end  int
 	php  bool
 	peek int
+}
+
+// interpPrefix says the token at i is an interpolator word of the family written right before a string literal.
+func (p *px) interpPrefix(i int) bool {
+	return interpPrefixAt(p.r.lx(), p.f, i, p.end)
+}
+
+// interpPrefixAt: toks[i] is a word the family lists in interp_prefixes and the next token is a string that starts
+// where the word ends.
+func interpPrefixAt(lx *lexicon.Lexicon, f *lexis.File, i, end int) bool {
+	if f == nil || i < 0 || i+1 >= end || f.Toks[i].Kind != lexis.Ident || f.Toks[i+1].Kind != lexis.Str || f.Toks[i].End != f.Toks[i+1].Off {
+		return false
+	}
+	syn, ok := lx.Syntax(f.Family)
+	return ok && lexicon.HasWord(syn.InterpPrefixes, f.Toks[i].Text)
 }
 
 func (p *px) tok(i int) (lexis.Tok, bool) {
@@ -595,6 +614,10 @@ func (p *px) term() Value {
 	// prefix words and operators that do not change the text
 	for p.i < p.end {
 		t := p.f.Toks[p.i]
+		if p.interpPrefix(p.i) {
+			p.i++ // `s"$x/y"`: the word only says the string is a template (spec W12c D4)
+			continue
+		}
 		if t.Kind == lexis.Ident && (t.Text == "new" || t.Text == "await" || t.Text == "not" || t.Text == "ref" || t.Text == "mut" || t.Text == "move") ||
 			t.Kind == lexis.Punct && (t.Text == "!" || t.Text == "&" || t.Text == "*" || t.Text == "-") {
 			p.i++
@@ -905,6 +928,12 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 	// a zero-argument function of the same type that returns a named base (spec W8 K8)
 	if len(args) == 0 && recv == nil {
 		if v, ok := r.localBase(p.c, callee); ok {
+			return v
+		}
+	}
+	// an accessor of the repository that returns a config read with a default (spec W12e E3)
+	if len(args) == 0 {
+		if v, ok := r.accessorValue(p.c, callee); ok {
 			return v
 		}
 	}

@@ -31,7 +31,7 @@ func (s *structure) run() {
 		s.scopesIndent()
 	case "ruby", "elixir":
 		s.scopesEnd()
-	case "clike", "dollar", "csharp", "rust", "php":
+	case "clike", "dollar", "csharp", "rust", "php", lexicon.FallbackFamily:
 		s.scopesBrace()
 	}
 	if s.fam == "hash" || s.fam == "sql" {
@@ -391,7 +391,7 @@ func (s *structure) classifyBrace(i int) Scope {
 		if !ok || s.lx.IsControlKeyword(nm) || s.lx.IsFuncKeyword(nm) {
 			continue
 		}
-		if k-2 >= h && (s.is(k-2, ".") || s.is(k-2, "::") || s.is(k-2, "=") || s.is(k-2, "->") || s.word(k-2, "new")) {
+		if k-2 >= h && (s.is(k-2, ".") || s.is(k-2, "::") && !s.qualifiedDefinition(h, k-2) || s.is(k-2, "=") || s.is(k-2, "->") || s.word(k-2, "new")) {
 			continue
 		}
 		okTail := true
@@ -413,6 +413,31 @@ func (s *structure) classifyBrace(i int) Scope {
 		}
 	}
 	return Scope{Kind: ScopeBlock, Line: s.t[i].Line, nameTok: -1}
+}
+
+// qualifiedDefinition: the `::` at index q is the one of `Result Type::name(..) {`, a member defined outside its type:
+// a name before the type, and in front of it nothing but the words and signs of a type (no control keyword, no
+// call, no assignment). A call written `if (Type::name(x)) {` or `x = Type::name(y) {` is no definition.
+func (s *structure) qualifiedDefinition(h, q int) bool {
+	if q-2 < h || q+1 >= len(s.t) {
+		return false
+	}
+	if _, ok := s.ident(q - 1); !ok {
+		return false
+	}
+	for m := h; m < q-1; m++ {
+		tk := s.t[m]
+		switch {
+		case tk.Kind == Ident:
+			if s.lx.IsControlKeyword(tk.Text) {
+				return false
+			}
+		case (tk.Kind == Punct || tk.Kind == Op) && strings.Contains("::<>*&,", tk.Text) && len(tk.Text) <= 2:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // scopesIndent builds scopes for indentation languages (Python).

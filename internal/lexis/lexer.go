@@ -202,7 +202,20 @@ func (l *lexer) str(i int) (end int, ok bool) {
 			}
 		}
 	}
-	if q == i && !(c == '"' || c == '\'' || (c == '`' && l.backtickString())) {
+	if l.fam == lexicon.FallbackFamily {
+		// the quotes the lexicon lists; a single quote that follows a word byte is no opener (`don't`, a prime), and
+		// no string runs past its line (a quote that does not close on its line is read as a plain byte)
+		listed, word := false, false
+		for _, q := range l.syn.Strings {
+			listed = listed || len(q) == 1 && q[0] == c
+		}
+		for _, q := range l.syn.WordQuotes {
+			word = word || len(q) == 1 && q[0] == c
+		}
+		if !listed || word && prevIdent {
+			return i, false
+		}
+	} else if q == i && !(c == '"' || c == '\'' || (c == '`' && l.backtickString())) {
 		return i, false
 	}
 	quote := l.src[q]
@@ -311,7 +324,7 @@ func (l *lexer) finish(start, q, end int, quote string, parts []StrPart) int {
 }
 
 // parts splits the body src[cs:ce] into literal runs and interpolated expressions.
-// form: "" none, dollar_brace, hash_brace, brace. doubled: `{{` and `}}` are literal braces.
+// form: "" none, dollar_brace, dollar_brace_word (`${x}` and `$x`), hash_brace, brace. doubled: `{{` and `}}` are literal braces.
 // verbatimQuote: `""` stands for one quote. raw: no escapes.
 func (l *lexer) parts(cs, ce int, form string, doubled, raw, verbatimQuote bool) []StrPart {
 	var parts []StrPart
@@ -322,7 +335,7 @@ func (l *lexer) parts(cs, ce int, form string, doubled, raw, verbatimQuote bool)
 			lit = nil
 		}
 	}
-	simpleDollar := form == "dollar_brace" && l.fam == "dollar" && l.src[cs-1] == '"'
+	simpleDollar := form == "dollar_brace_word" && l.src[cs-1] == '"'
 	for k := cs; k < ce; {
 		ch := l.src[k]
 		switch {
@@ -341,7 +354,7 @@ func (l *lexer) parts(cs, ce int, form string, doubled, raw, verbatimQuote bool)
 		case (verbatimQuote || l.fam == "sql") && ch == l.src[cs-1] && k+1 < ce && l.src[k+1] == ch:
 			lit = append(lit, ch)
 			k += 2
-		case form == "dollar_brace" && ch == '$' && k+1 < ce && l.src[k+1] == '{':
+		case (form == "dollar_brace" || form == "dollar_brace_word") && ch == '$' && k+1 < ce && l.src[k+1] == '{':
 			e := l.matchBrace(k+1, ce)
 			if e < 0 {
 				lit = append(lit, ch)

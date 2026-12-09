@@ -25,6 +25,10 @@ import (
 type mountFact struct {
 	file string
 	f    Fact
+	// moved: the line the model stated was unusable and the verifier found the statement (spec W12 B3); stated is
+	// the line the model gave, which the ledger keeps in its raw text
+	moved  bool
+	stated int
 }
 
 func (mf mountFact) id() string {
@@ -49,9 +53,10 @@ func (mf mountFact) detail(why string) string {
 type childDecl struct {
 	file   string
 	lo, hi int
-	kind   string // func | type | value
+	kind   string // func | type | value | local
 	name   string
-	node   int // the node of the route model that stands for it, -1 when none
+	node   int    // the node of the route model that stands for it, -1 when none
+	recv   string // a local the statement declares (C4): the routes registered on it are the child's
 }
 
 // verifiedMount is a fact the code showed, waiting for its composition.
@@ -61,10 +66,17 @@ type verifiedMount struct {
 	trimmed bool
 	child   *childDecl // nil: a prefix of the unit or of a region
 	key     bool
-	region  *[2]int // block span when the line opens a block or a bracket
-	holder  int     // the node of the line, -1 for the file scope
-	site    PrefixSite
-	unit    string
+	// refCode and refWhy: the target was written as an expression and its references were read (spec W12 B4); the
+	// code stands for the verified one in the ledger
+	refCode, refWhy string
+	// claimSpans: statements of endpoint claims that hand the child over as a call argument (spec W12c D2)
+	claimSpans [][2]int
+	// flow: the child is a value that carries the unit's prefix, and where it flows (spec W12c D3)
+	flow   string
+	region *[2]int // block span when the line opens a block or a bracket
+	holder int     // the node of the line, -1 for the file scope
+	site   PrefixSite
+	unit   string
 }
 
 // applyMountFacts verifies the mount facts of the domain and applies the verified ones to the route model. It runs
@@ -76,7 +88,7 @@ func (g *Graph) applyMountFacts(files []fileFacts, domainKey string) {
 		inResolve[files[i].filePath] = true
 		for _, f := range files[i].facts {
 			if f.Kind == "mount" {
-				facts = append(facts, mountFact{files[i].filePath, f})
+				facts = append(facts, mountFact{file: files[i].filePath, f: f})
 			}
 		}
 	}
@@ -101,8 +113,16 @@ func (g *Graph) applyMountFacts(files []fileFacts, domainKey string) {
 	c := g.domainConfig
 	var fresh *RouteModel
 	row := func(mf mountFact, outcome, code, why string) {
+		raw := mf.f
+		if mf.moved {
+			raw.Line = mf.stated
+		}
+		d := mf.detail(why)
+		if note := g.syntaxNote(mf.file); note != "" {
+			d += " [" + note + "]"
+		}
 		g.ledger.AddOnce(Disposition{File: mf.file, Line: mf.f.Line, Kind: "mount", Origin: originOf(mf.f), Stage: StagePrecision,
-			Raw: rawFact(mf.f), Outcome: outcome, Code: code, Detail: mf.detail(why)})
+			Raw: rawFact(raw), Outcome: outcome, Code: code, Detail: d})
 	}
 	if c != nil && c.RouteModel == nil && g.resolveRole != store.DepsExtractionRole {
 		// the repository has no site and no mount in the code: the facts are verified against an empty model, which the
@@ -135,7 +155,12 @@ func (g *Graph) applyMountFacts(files []fileFacts, domainKey string) {
 		return
 	}
 	m.index()
-	mv := &mountVerifier{g: g, c: c, m: m, files: files, row: row,
+	// the verifier's own resolver reads the files of the fallback syntax too (spec W12 B2)
+	vres := &Resolver{Load: g.mountFile, Cfg: g.domainConfig}
+	if g.domainConfig != nil {
+		vres.Index = g.domainConfig.Code
+	}
+	mv := &mountVerifier{g: g, c: c, m: m, files: files, row: row, res: vres,
 		comp: &routeComposer{res: g.resolver(), notes: func(string, string) {}}}
 	var ok []verifiedMount
 	for _, mf := range todo {
@@ -163,6 +188,14 @@ type mountVerifier struct {
 	words   map[string]*regexp.Regexp
 	appRecv map[string]map[string]bool
 	siteAt  map[string]bool
+	// res reads the references of a target; textFiles is the list of the repository's text files (spec W12)
+	res       *Resolver
+	textFiles []string
+	// the reach of a fallback file (routes_mounts_w12_reach.go): the files named, the raw files read, the calls of a name
+	fbReach  map[string]bool
+	raw      map[string][]byte
+	rawBytes int
+	callers  map[string][]callRef
 }
 
 // wordRe is the pattern of a name written as a whole word (compiled once per name).
@@ -203,28 +236,152 @@ func (mv *mountVerifier) verify(mf mountFact) (verifiedMount, bool) {
 			return drop(CodeMountFileClass, "an API description a client generator reads")
 		}
 	}
-	cf := g.codeFile(mf.file)
-	if cf == nil || !cf.Known() || f.Line <= 0 || cf.LineStartOffset(f.Line) < 0 {
+	cf := g.mountFile(mf.file)
+	if cf == nil || !cf.Known() {
 		return drop(CodeMountUnverified, "path: the file or the line is not code the reader knows")
 	}
-	unit := m.UnitOf(mf.file)
-	v := verifiedMount{mountFact: mf, unit: unit, holder: -1,
-		site: PrefixSite{File: mf.file, Line: f.Line, Text: cf.LineText(f.Line)}}
-	if node, ok := m.HolderAt(mf.file, f.Line); ok {
-		v.holder = node
+	// the target as the code writes it (spec W12 B4)
+	parts := parseMountTarget(f.Target, g.lex().TargetSyntax(cf.Family))
+	// B3: a fact with no line, or one outside the file, is placed on the one statement that shows it; a stated line
+	// that verifies is never moved (below, after the path check)
+	move := func(why string) (mountFact, string, string) {
+		line, n, tooMany := mv.locate(cf, f, parts)
+		switch {
+		case tooMany > 0:
+			return mf, CodeMountLineTooMany, "too many candidate lines: " + itoa(tooMany) + " (" + why + ")"
+		case n > 1:
+			return mf, CodeMountLineAmbiguous, "more than one statement of the file fits (" + why + ")"
+		case n == 0:
+			return mf, "", ""
+		}
+		moved := mf
+		moved.moved, moved.stated, moved.f.Line = true, f.Line, line
+		g.ledger.AddOnce(Disposition{File: mf.file, Line: line, Kind: "mount", Origin: originOf(mf.f), Stage: StagePrecision,
+			Raw: rawFact(mf.f), Outcome: OutcomeRewritten, Code: CodeMountLineFound,
+			Detail: mf.detail("line " + itoa(f.Line) + " -> " + itoa(line))})
+		return moved, "", ""
 	}
+	if f.Line <= 0 || cf.LineStartOffset(f.Line) < 0 {
+		moved, code, why := move("the fact has no line in the file")
+		if code != "" {
+			return drop(code, why)
+		}
+		if !moved.moved {
+			return drop(CodeMountUnverified, "path: the file or the line is not code the reader knows")
+		}
+		mf, f = moved, moved.f
+	}
+	unit := m.UnitOf(mf.file)
+	newV := func() verifiedMount {
+		v := verifiedMount{mountFact: mf, unit: unit, holder: -1,
+			site: PrefixSite{File: mf.file, Line: f.Line, Text: cf.LineText(f.Line)}}
+		if node, ok := m.HolderAt(mf.file, f.Line); ok {
+			v.holder = node
+		}
+		return v
+	}
+	v := newV()
 	// V4: a key
 	if f.Key != "" {
-		return mv.verifyKey(mf, cf, v)
+		// E4: a stated line that verifies stays; a line that shows no read of the key is searched for (the key is the
+		// search word)
+		out := mv.tryKey(mf, cf, v)
+		if out.retry && !mf.moved {
+			if moved, code, why := move("the stated line shows no read of the key"); code != "" {
+				return drop(code, why)
+			} else if moved.moved {
+				mf, f = moved, moved.f
+				v = newV()
+				out = mv.tryKey(mf, cf, v)
+			}
+		}
+		return mv.finishKey(mf, out)
 	}
-	target := normalizeMountTarget(f.Target)
-	if target == "" {
+	if joinLits(parts) == "" && !hasRefParts(parts) {
 		return drop(CodeMountUnverified, "path: the fact states no path")
 	}
-	// V1: the path text: the child's name may be written more than once on the lines (two lists of one statement);
-	// the occurrence that shows the most of the path stands for the fact
-	segs := routeSegs(target)
-	raw := splitRoute(target)
+	// V1: the path, read from the code at the line; C2: when the line shows neither the path nor what the model
+	// named, the statement that does is searched for
+	pr := mv.readPath(mf, cf, v, parts)
+	if pr.unshown && !mf.moved {
+		if moved, code, why := move("the stated line shows no such path"); code != "" {
+			return drop(code, why)
+		} else if moved.moved {
+			mf, f = moved, moved.f
+			v = newV()
+			pr = mv.readPath(mf, cf, v, parts)
+		}
+	}
+	switch {
+	case pr.drop != "":
+		return drop(pr.drop, pr.dwhy)
+	case !pr.ok:
+		return drop(CodeMountUnverified, pr.dwhy)
+	}
+	// V2: reach
+	if reached, code, why := mv.reached(mf.file, cf, f.Line); !reached {
+		return drop(code, why)
+	}
+	if pr.literal {
+		v.segs = pr.raw[pr.start:]
+		if pr.start > 0 {
+			if mv.frontIsComposed(mf.file, v.holder, pr.target, pr.raw[:pr.start]) {
+				// the engine composes the front part itself
+			} else {
+				v.trimmed = true
+			}
+		}
+	} else {
+		v.segs, v.refCode, v.refWhy = pr.segs, pr.code, pr.why
+	}
+	// V3: the child
+	if f.To != "" {
+		if !mv.writtenInStatement(cf, f) {
+			return drop(CodeMountUnverified, "child: "+f.To+" is not written in the statement")
+		}
+		if lo, hi, ok := mv.callbackRegion(mf.file, cf, f); ok {
+			// C6: the call that mounts a path and hands the routes to a callback: `to` names the receiver the group
+			// hangs on, the callback's region is the child
+			v.region = &[2]int{lo, hi}
+			return v, true
+		}
+		d, code, why := mv.resolveChild(mf.file, cf, f.To, f.Line)
+		if code != "" {
+			return drop(code, why)
+		}
+		if mv.emptyChild(cf, d) {
+			// D3: a value (no router) that flows into the object the unit registers its routes on carries the prefix
+			if flow, ok := mv.valueCarriesPrefix(mf.file, cf, d, v.unit); ok {
+				v.flow = flow
+				return v, true
+			}
+			return drop(CodeMountUnverified, "empty child: "+d.name+" holds no route, no claim and no mount")
+		}
+		v.child = &d
+		if d.kind == "value" || d.kind == "local" {
+			n := d.name
+			if d.recv != "" {
+				n = d.recv
+			}
+			v.claimSpans = mv.claimSpans(d.file, cf, n)
+		}
+		return v, true
+	}
+	// no child: a block or bracket makes a region, else the prefix is the unit's
+	if lo, hi, ok := mv.blockSpan(cf, f.Line); ok {
+		v.region = &[2]int{lo, hi}
+		return v, true
+	}
+	// a service prefix is a configuration of the app: the line must show it flowing into the object the unit registers its routes on
+	if !mv.configuresApp(mf.file, cf, f.Line, v.unit) {
+		return drop(CodePrefixUnverified, "the line is no configuration of the object the unit registers its routes on")
+	}
+	return v, true
+}
+
+// pathStart is the V1 check of a literal path at the line of a fact: the first segment of the path the code shows
+// (the front part may be unshown), found false when the code shows no such tail or shows a gap.
+func (mv *mountVerifier) pathStart(cf *lexis.File, f Fact, segs []string) (int, bool) {
 	start, found := len(segs), false
 	for _, anchor := range mv.anchorOffsets(cf, f) {
 		shown := mv.shownText(cf, f, anchor)
@@ -244,46 +401,7 @@ func (mv *mountVerifier) verify(mf mountFact) (verifiedMount, bool) {
 			start, found = st, true
 		}
 	}
-	if !found {
-		return drop(CodeMountUnverified, "path: the code shows no such path next to line "+itoa(f.Line))
-	}
-	// V2: reach
-	if reached, why := c.RouteReach.At(mf.file, f.Line); !reached {
-		return drop(CodeMountUnreached, why)
-	}
-	v.segs = raw[start:]
-	if start > 0 {
-		if mv.frontIsComposed(mf.file, v.holder, target, raw[:start]) {
-			// the engine composes the front part itself
-		} else {
-			v.trimmed = true
-		}
-	}
-	// V3: the child
-	if f.To != "" {
-		if !mv.writtenInStatement(cf, f) {
-			return drop(CodeMountUnverified, "child: "+f.To+" is not written in the statement")
-		}
-		d, code, why := mv.resolveChild(mf.file, cf, f.To)
-		if code != "" {
-			return drop(code, why)
-		}
-		if mv.emptyChild(d) {
-			return drop(CodeMountUnverified, "empty child: "+d.name+" holds no route, no claim and no mount")
-		}
-		v.child = &d
-		return v, true
-	}
-	// no child: a block or bracket makes a region, else the prefix is the unit's
-	if lo, hi, ok := mv.blockSpan(cf, f.Line); ok {
-		v.region = &[2]int{lo, hi}
-		return v, true
-	}
-	// a service prefix is a configuration of the app: the line must show it flowing into the object the unit registers its routes on
-	if !mv.configuresApp(mf.file, cf, f.Line, v.unit) {
-		return drop(CodePrefixUnverified, "the line is no configuration of the object the unit registers its routes on")
-	}
-	return v, true
+	return start, found
 }
 
 func normalizeMountTarget(t string) string {
@@ -434,7 +552,7 @@ func (mv *mountVerifier) statementSpan(cf *lexis.File, line int) (int, int) {
 // statement, is no part of the fact's path.
 func (mv *mountVerifier) shownText(cf *lexis.File, f Fact, anchor int) *shownPaths {
 	s := &shownPaths{}
-	so, _ := mv.statementSpan(cf, f.Line)
+	so, eo := mv.statementSpan(cf, f.Line)
 	hlo, _, hok := holderSpan(cf, f.Line)
 	in := map[int]bool{} // the pairs that count, by index
 	from := anchor
@@ -465,7 +583,29 @@ func (mv *mountVerifier) shownText(cf *lexis.File, f Fact, anchor int) *shownPat
 	}
 	// the calls that hold the statement in a block or an argument: their own literal arguments are path text
 	for _, c := range cf.Calls {
-		if c.Decl || c.Off >= so || hok && c.Line < hlo {
+		if c.Decl || hok && c.Line < hlo {
+			continue
+		}
+		if c.Off >= so {
+			// the statement's own call hands a function (a callback group): its literal arguments, whichever side of
+			// the receiver they stand, are path text (`group(root, "/zeb", (g) => { .. })`)
+			if c.Off < eo && c.Off <= anchor && anchor < c.End {
+				group := c.Block >= 0
+				for _, a := range c.Args {
+					group = group || a.Fn
+				}
+				for _, a := range c.Args {
+					if group && a.Str >= 0 && a.Str < len(cf.Strs) && a.Off >= anchor {
+						s.add(cf.Strs[a.Str].Value())
+					}
+					// a name written there (`group(root, PREFIX, (g) => ..)`) stands for the path it evaluates to
+					if group && a.Str < 0 && !a.Fn && a.Name == "" && a.Off >= anchor && len(a.Items) == 0 && len(a.Pairs) == 0 {
+						if r, ok := lexis.ParseRef(a.Text, cf.Family); ok && !r.Call && !r.New && len(r.Parts) > 0 {
+							idents = append(idents, lexis.Tok{Kind: lexis.Ident, Text: strings.TrimSpace(a.Text), Line: a.Line})
+						}
+					}
+				}
+			}
 			continue
 		}
 		enc := c.Off <= anchor && anchor < c.End
@@ -482,8 +622,37 @@ func (mv *mountVerifier) shownText(cf *lexis.File, f Fact, anchor int) *shownPat
 			}
 		}
 	}
+	// the value of an assignment that spans the line, when the anchor stands in its target part (`x = make("/zeb")`,
+	// `obj.path = "/zeb"`, `Type child = make(ctx + "/zeb")`): the strings and the names of the value are path text
+	for _, a := range cf.Assigns {
+		if a.Expr == "" || a.Line > f.Line || maxI(a.EndLine, a.Line) < f.Line || anchor >= a.ExprOff {
+			continue
+		}
+		k := sort.Search(len(cf.Toks), func(k int) bool { return cf.Toks[k].Off >= a.ExprOff })
+		for ; k < len(cf.Toks) && cf.Toks[k].Off < a.ExprOff+len(a.Expr); k++ {
+			switch t := cf.Toks[k]; t.Kind {
+			case lexis.Str:
+				s.add(cf.Strs[t.Str].Value())
+			case lexis.Ident:
+				if !mv.followedByCall(cf, t) {
+					idents = append(idents, t)
+				}
+			}
+		}
+	}
+	// the strings of the statement outside every bracket pair of it (`"zeb" :> Api`, `x + "/zeb"`)
+	if eo > so {
+		k := sort.Search(len(cf.Toks), func(k int) bool { return cf.Toks[k].Off >= so })
+		for ; k < len(cf.Toks) && cf.Toks[k].Off < eo; k++ {
+			if t := cf.Toks[k]; t.Kind == lexis.Str {
+				if ip := cf.InnermostPair(t.Off); ip < 0 || cf.Pair(ip).Open < so {
+					s.add(cf.Strs[t.Str].Value())
+				}
+			}
+		}
+	}
 	// names the evaluator resolves to a path
-	res := mv.g.resolver()
+	res := mv.res
 	seen := map[string]bool{}
 	for _, t := range idents {
 		if seen[t.Text] {
@@ -615,7 +784,7 @@ func (mv *mountVerifier) writtenInStatement(cf *lexis.File, f Fact) bool {
 	if len(parts) == 0 {
 		return false
 	}
-	so, eo := mv.statementSpan(cf, f.Line)
+	so, eo := mv.declStatementSpan(cf, f.Line)
 	masked := cf.MaskedBytes()
 	if so < 0 || so > len(masked) {
 		return false
@@ -654,7 +823,7 @@ func declsIn(file string, cf *lexis.File, name string) []childDecl {
 }
 
 // resolveChild finds the declaration a mount fact names; code is a ledger code when it finds none or several.
-func (mv *mountVerifier) resolveChild(file string, cf *lexis.File, to string) (childDecl, string, string) {
+func (mv *mountVerifier) resolveChild(file string, cf *lexis.File, to string, line int) (childDecl, string, string) {
 	g, c := mv.g, mv.c
 	parts := refParts(g, cf, to)
 	if len(parts) == 0 {
@@ -678,7 +847,7 @@ func (mv *mountVerifier) resolveChild(file string, cf *lexis.File, to string) (c
 				continue
 			}
 			seen[f] = true
-			if f2 := g.codeFile(f); f2 != nil {
+			if f2 := g.mountFile(f); f2 != nil {
 				ds = append(ds, declsIn(f, f2, name)...)
 			}
 		}
@@ -711,6 +880,10 @@ func (mv *mountVerifier) resolveChild(file string, cf *lexis.File, to string) (c
 	if len(parts) == 1 {
 		if ds := declsIn(file, cf, last); len(ds) > 0 {
 			return one(ds, CodeMountChildAmbig)
+		}
+		// C4: the statement declares the child itself (`Type child = make(..)`, `child := make(..)`)
+		if d, ok := mv.localDecl(file, cf, last, line); ok {
+			return mv.attachLocal(d), "", ""
 		}
 		if fs, exp, ok := bound(last); ok {
 			return one(loadDecls(fs, exp), CodeMountChildAmbig)
@@ -816,12 +989,39 @@ func (mv *mountVerifier) attach(d childDecl) childDecl {
 			return d
 		}
 	}
+	// a value the reader made a scope of (`group = make(parent, "/zeb")`, routes registered through it): its own node (D2)
+	if d.kind == "value" {
+		found := -1
+		for i, n := range mv.m.Nodes {
+			if n.File == d.file && n.Name == d.name && (n.Kind == "var" || n.Kind == "value") {
+				if found >= 0 {
+					return d // two scopes of that name in the file: none is the child
+				}
+				found = i
+			}
+		}
+		d.node = found
+	}
 	return d
 }
 
 // emptyChild says the engine reads no route in the child: no site in it, and no mount of the code from it to a scope
 // that holds one. The model's own claims are no evidence: a claim and a mount fact would vouch for each other.
-func (mv *mountVerifier) emptyChild(d childDecl) bool {
+func (mv *mountVerifier) emptyChild(cf *lexis.File, d childDecl) bool {
+	if d.recv != "" {
+		// a local the statement declares: the child holds the routes registered on it, after the declaration
+		for _, s := range mv.m.Sites {
+			if !s.Client && s.File == d.file && s.Line >= d.lo && s.Line <= d.hi && mv.registeredOn(cf, s.Line, d.recv) {
+				return false
+			}
+		}
+		for _, sp := range mv.claimSpans(d.file, cf, d.recv) {
+			if sp[0] >= d.lo && sp[1] <= d.hi {
+				return false
+			}
+		}
+		return true
+	}
 	for _, s := range mv.m.Sites {
 		if !s.Client && s.File == d.file && s.Line >= d.lo && s.Line <= d.hi {
 			return false
@@ -829,6 +1029,18 @@ func (mv *mountVerifier) emptyChild(d childDecl) bool {
 	}
 	if d.node >= 0 && mv.holdsRoutes(d.node, 0, map[int]bool{}) {
 		return false
+	}
+	// D2: a site that registers on the child through an argument (`verb(child, "/x", h)`), and a claim anchored on a
+	// statement that hands the child over as a call argument
+	if d.kind == "value" {
+		for _, s := range mv.m.Sites {
+			if !s.Client && s.File == d.file && mv.registeredOnArg(cf, s.Line, d.name) {
+				return false
+			}
+		}
+		if len(mv.claimSpans(d.file, cf, d.name)) > 0 {
+			return false
+		}
 	}
 	for _, mt := range mv.m.Mounts {
 		if !mt.Claim && mt.Site.File == d.file && mt.Site.Line >= d.lo && mt.Site.Line <= d.hi && mv.holdsRoutes(mt.To, 0, map[int]bool{}) {
@@ -857,91 +1069,6 @@ func (mv *mountVerifier) holdsRoutes(node, depth int, seen map[int]bool) bool {
 	return false
 }
 
-// ---- V4: a key
-
-func (mv *mountVerifier) verifyKey(mf mountFact, cf *lexis.File, v verifiedMount) (verifiedMount, bool) {
-	g, c := mv.g, mv.c
-	f := mf.f
-	drop := func(code, why string) (verifiedMount, bool) {
-		mv.row(mf, OutcomeDropped, code, why)
-		return verifiedMount{}, false
-	}
-	if reached, why := c.RouteReach.At(mf.file, f.Line); !reached {
-		return drop(CodeMountUnreached, why)
-	}
-	// the read: the assignment that spans the line and holds the key
-	var as *lexis.Assign
-	for i := range cf.Assigns {
-		a := &cf.Assigns[i]
-		if a.Line <= f.Line && f.Line <= maxI(a.EndLine, a.Line) && strings.Contains(a.Expr, f.Key) {
-			if as == nil || a.EndLine-a.Line < as.EndLine-as.Line {
-				as = a
-			}
-		}
-	}
-	expr := ""
-	if as != nil {
-		expr = as.Expr
-	}
-	if expr == "" {
-		for _, c := range cf.Calls {
-			if !c.Decl && c.Line <= f.Line && f.Line <= c.EndLine && strings.Contains(string(cf.Src[c.Off:c.End]), f.Key) {
-				expr = string(cf.Src[c.Off:c.End])
-			}
-		}
-	}
-	if expr == "" {
-		return drop(CodePrefixUnverified, "the key "+f.Key+" is read nowhere on line "+itoa(f.Line))
-	}
-	val := g.resolver().Resolve(mf.file, expr, f.Line)
-	vals := map[string]bool{}
-	read := false
-	for _, p := range val.Parts {
-		if (p.Kind == PartEnv || p.Kind == PartKey) && p.Text == f.Key {
-			read = true
-			if p.Default != "" {
-				vals[normalizeMountTarget(p.Default)] = true
-			}
-		}
-	}
-	if !read {
-		return drop(CodePrefixUnverified, "the key "+f.Key+" is not read by the code at line "+itoa(f.Line))
-	}
-	for _, x := range c.EnvValuesOf(mf.file, f.Key) {
-		vals[normalizeMountTarget(x)] = true
-	}
-	for _, x := range c.DeployEnvValuesOf(v.unit, mv.m.UnitDirs, f.Key) {
-		vals[normalizeMountTarget(x)] = true
-	}
-	if len(vals) == 0 {
-		return drop(CodePrefixUnverified, "no value: the key has no default and no environment file gives it one")
-	}
-	if len(vals) > 1 {
-		return drop(CodePrefixEnvAmbig, f.Key+" has several different values; no prefix applied")
-	}
-	var code string
-	for x := range vals {
-		code = x
-	}
-	if code != normalizeMountTarget(f.Target) {
-		return drop(CodePrefixUnverified, "code says "+code)
-	}
-	// the value must flow into the object the unit registers its routes on: a key read for a client's base or a log
-	// scope is no service prefix, whatever else is written about the name
-	if as != nil {
-		if mv.appReceivers(v.unit)[as.Name] || mv.appReceivers(v.unit)[as.Root] {
-			// the read is the assignment to the object itself
-		} else if !mv.flowsIntoApp(mf.file, as, v.unit, 0) {
-			return drop(CodePrefixUnverified, "unused: "+as.Name+" reaches no prefix of the object the unit registers its routes on")
-		}
-	} else if !mv.callHoldsPrefix(mf.file, cf, f.Line, f.Key, v.unit) {
-		return drop(CodePrefixUnverified, "unused: the call that reads "+f.Key+" is no configuration of the object the unit registers its routes on")
-	}
-	v.segs = splitRoute(code)
-	v.key = true
-	return v, true
-}
-
 // ---- positive evidence for a prefix of the unit: the value flows into the object the unit registers its routes on
 
 // appReceivers are the names the route registrations of a unit are called on (`app.get(..)`: app), also at the head
@@ -959,7 +1086,7 @@ func (mv *mountVerifier) appReceivers(unit string) map[string]bool {
 		if mv.m.UnitOf(s.File) != unit {
 			continue
 		}
-		cf := mv.g.codeFile(s.File)
+		cf := mv.g.mountFile(s.File)
 		if cf == nil || !cf.Known() {
 			continue
 		}
@@ -1064,7 +1191,7 @@ func (mv *mountVerifier) flowsIntoApp(file string, as *lexis.Assign, unit string
 			continue
 		}
 		seen[f] = true
-		cf := mv.g.codeFile(f)
+		cf := mv.g.mountFile(f)
 		if cf == nil || !cf.Known() {
 			continue
 		}
@@ -1088,7 +1215,7 @@ func (mv *mountVerifier) flowsIntoApp(file string, as *lexis.Assign, unit string
 
 // prefixUse says the value written at an offset becomes a prefix of the app.
 func (mv *mountVerifier) prefixUse(file string, cf *lexis.File, off int, unit string, depth int) bool {
-	var best *lexis.Call
+	var encl []*lexis.Call // the calls the offset is an argument of, innermost first
 	for i := range cf.Calls {
 		c := &cf.Calls[i]
 		if c.Decl || off < c.Off || off >= c.End {
@@ -1096,15 +1223,21 @@ func (mv *mountVerifier) prefixUse(file string, cf *lexis.File, off int, unit st
 		}
 		for _, a := range c.Args {
 			if a.Off <= off && off < a.End {
-				if best == nil || c.End-c.Off < best.End-best.Off {
-					best = c
-				}
+				encl = append(encl, c)
 				break
 			}
 		}
 	}
-	if best != nil {
-		return mv.prefixCall(file, cf, *best, unit)
+	sort.SliceStable(encl, func(x, y int) bool { return encl[x].End-encl[x].Off < encl[y].End-encl[y].Off })
+	if len(encl) > 0 {
+		// `app.configure(wrap(base))`: a value handed to a call that configures nothing goes on with that call's own
+		// place in the enclosing one (W12c D3)
+		for _, c := range encl {
+			if mv.prefixCall(file, cf, *c, unit) {
+				return true
+			}
+		}
+		return false
 	}
 	app := mv.appReceivers(unit)
 	for i := range cf.Assigns {
@@ -1146,7 +1279,7 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 		if v.child == nil {
 			return ""
 		}
-		cf := mv.g.codeFile(v.file)
+		cf := mv.g.mountFile(v.file)
 		if cf == nil {
 			return ""
 		}
@@ -1190,6 +1323,10 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 		why := ""
 		code := CodeMountVerified
 		outcome := OutcomeKept
+		refNote := ""
+		if v.refCode != "" {
+			code, why, refNote = v.refCode, v.refWhy, "; "+v.refWhy
+		}
 		if v.trimmed {
 			code, why = CodeMountTrimmed, "the code shows only "+prefix.Text
 		}
@@ -1204,6 +1341,10 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 				switch {
 				case ok && strings.Join(routeSegsOf(rs), "/") == strings.Join(segs, "/"):
 					same = true
+				case (!ok || mt.Prefix == nil) && mt.Site.File == v.file && mv.sameStatement(v.file, mt.Site.Line, v.f.Line) && mv.engineComposesAbove(mt, v):
+					// the mount of the code sits in a group the engine composes (a group call's prefix, a callback region):
+					// the segments the model states are already on the child's way, filling them would apply them twice
+					same = true
 				case (!ok || mt.Prefix == nil) && mt.Site.File == v.file && (mt.Site.Line == v.f.Line || perStatement[keys[i]] == 1 && mv.sameStatement(v.file, mt.Site.Line, v.f.Line)):
 					fillAt = mi
 				case (!ok || mt.Prefix == nil) && mt.Site.File == v.file && mv.sameStatement(v.file, mt.Site.Line, v.f.Line):
@@ -1215,16 +1356,30 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 			switch {
 			case same:
 				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, "the engine composes the same prefix")
+			case mv.statesOwnPrefix(v):
+				// W12e E1: the fact states the child's own prefix on its own declaration: applying it would double it
+				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, ownPrefixWhy(v))
 			case fillAt >= 0:
 				m.Mounts[fillAt].Prefix = prefix
+				fillWhy := ""
 				if v.trimmed {
-					why = "; the code shows only " + prefix.Text
+					fillWhy = "; the code shows only " + prefix.Text
 				}
-				mv.row(v.mountFact, OutcomeKept, CodeMountPrefixFilled, "the prefix the code did not resolve is "+prefix.Text+why)
+				mv.row(v.mountFact, OutcomeKept, CodeMountPrefixFilled, "the prefix the code did not resolve is "+prefix.Text+fillWhy+refNote)
+			case other && mv.engineComposesChild(v):
+				mv.row(v.mountFact, OutcomeKept, CodeMountConfirmed, "the engine composes the same prefix on the child's way")
 			case other:
 				mv.row(v.mountFact, OutcomeDropped, CodeMountConflict, "a mount of the code gives the child another prefix; the engine wins")
 			default:
 				child := mv.ensureNode(*v.child)
+				for _, sp := range v.claimSpans {
+					if sp[0] < v.child.lo || sp[1] > v.child.hi {
+						m.Holders[v.child.file] = append(m.Holders[v.child.file], RouteHolder{Lo: sp[0], Hi: sp[1], Node: child})
+					}
+				}
+				if v.child.recv != "" {
+					mv.reassignSitesOn(v.file, v.child.lo, v.child.hi, child, v.child.recv)
+				}
 				m.Mounts = append(m.Mounts, RouteMount{From: v.holder, To: child, Prefix: prefix, Site: v.site, Claim: true})
 				mv.markReached(*v.child)
 				mv.row(v.mountFact, outcome, code, why)
@@ -1242,9 +1397,50 @@ func (mv *mountVerifier) apply(vs []verifiedMount) {
 			mv.reassignSites(v.file, v.region[0], v.region[1], node)
 			mv.row(v.mountFact, outcome, code, why)
 		default:
-			mv.applyUnitPrefix(v, unitPrefixes[v.unit], prefix.Text)
+			if v.flow != "" {
+				refNote += "; " + v.flow
+			}
+			mv.applyUnitPrefix(v, unitPrefixes[v.unit], prefix.Text, refNote)
 		}
 	}
+}
+
+// engineComposesAbove says the segments a verified mount states are what the engine already composes ABOVE the
+// unresolved mount of the code: the chain of the mount's holder (the scopes, group calls and callback regions it sits
+// in), with the unit's own prefix, ends with them. The mount itself then adds nothing, and filling its prefix with the
+// same segments would apply them a second time.
+func (mv *mountVerifier) engineComposesAbove(mt RouteMount, v verifiedMount) bool {
+	want := routeSegsOf(v.segs)
+	if len(want) == 0 || mt.From < 0 {
+		return false
+	}
+	pre, post, _, _ := mv.c.unitChain(v.file, v.f.Target)
+	for _, ch := range mv.m.chains(mt.From, mv.comp, 0, map[int]bool{}) {
+		chain := append(append([]string{}, ch.Mount...), ch.Own...)
+		for _, seq := range [][]string{chain, append(append([]string{}, pre...), chain...), append(append(append([]string{}, pre...), ch.Mount...), append(append([]string{}, post...), ch.Own...)...)} {
+			rs := routeSegsOf(seq)
+			if len(rs) >= len(want) && strings.Join(rs[len(rs)-len(want):], "/") == strings.Join(want, "/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// engineComposesChild says the segments a verified mount states are on the child's own way as the engine composed it
+// (its own prefix, the group calls and mounts above it): the fact states what the code already does.
+func (mv *mountVerifier) engineComposesChild(v verifiedMount) bool {
+	want := routeSegsOf(v.segs)
+	node, _ := mv.childMounts(v)
+	if len(want) == 0 || node < 0 {
+		return false
+	}
+	for _, ch := range mv.m.chains(node, mv.comp, 0, map[int]bool{}) {
+		if containsRun(append(routeSegsOf(ch.Mount), routeSegsOf(ch.Own)...), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // childMounts lists the mounts of the code into the child (not by declaration, not a join inside a chain) and the
@@ -1284,7 +1480,11 @@ func (mv *mountVerifier) ensureNode(d childDecl) int {
 		}
 	}
 	node := len(m.Nodes)
-	m.Nodes = append(m.Nodes, RouteNode{File: d.file, Kind: d.kind, Name: d.name, Gen: true})
+	kind := d.kind
+	if kind == "local" {
+		kind = "value"
+	}
+	m.Nodes = append(m.Nodes, RouteNode{File: d.file, Kind: kind, Name: d.name, Gen: true})
 	if m.Holders == nil {
 		m.Holders = map[string][]RouteHolder{}
 	}
@@ -1340,7 +1540,7 @@ func (mv *mountVerifier) reassignSites(file string, lo, hi, node int) {
 }
 
 // applyUnitPrefix applies a service prefix to its unit, against the prefixes the engine composes.
-func (mv *mountVerifier) applyUnitPrefix(v verifiedMount, candidates map[string]bool, text string) {
+func (mv *mountVerifier) applyUnitPrefix(v verifiedMount, candidates map[string]bool, text, refNote string) {
 	c := mv.c
 	norm := NormalizePrefix(text)
 	dir := v.unit
@@ -1371,7 +1571,7 @@ func (mv *mountVerifier) applyUnitPrefix(v verifiedMount, candidates map[string]
 		mv.row(v.mountFact, OutcomeKept, CodePrefixVerified, "the key "+v.f.Key+" gives "+norm)
 		return
 	}
-	mv.row(v.mountFact, OutcomeKept, CodePrefixVerified, "the code shows "+norm)
+	mv.row(v.mountFact, OutcomeKept, CodePrefixVerified, "the code shows "+norm+refNote)
 }
 
 // storedMountFacts reads the mount facts of the files this resolve does not read: the newest reading of each file
@@ -1408,7 +1608,7 @@ func (g *Graph) storedMountFacts(domainKey string, inResolve map[string]bool) []
 		}
 		for _, f := range facts {
 			if f.Kind == "mount" {
-				out = append(out, mountFact{p, f})
+				out = append(out, mountFact{file: p, f: f})
 			}
 		}
 	}
@@ -1418,7 +1618,7 @@ func (g *Graph) storedMountFacts(domainKey string, inResolve map[string]bool) []
 // engineHolds says the statement or block of a model prefix already holds routes under that very prefix as the
 // engine composed them: a route head, a region, a scope or a mount of the code. Applying it again would double it.
 func (mv *mountVerifier) engineHolds(v verifiedMount) bool {
-	cf := mv.g.codeFile(v.file)
+	cf := mv.g.mountFile(v.file)
 	if cf == nil {
 		return false
 	}
@@ -1506,7 +1706,7 @@ func (mv *mountVerifier) sameStatement(file string, a, b int) bool {
 	if a == b {
 		return true
 	}
-	cf := mv.g.codeFile(file)
+	cf := mv.g.mountFile(file)
 	if cf == nil {
 		return false
 	}

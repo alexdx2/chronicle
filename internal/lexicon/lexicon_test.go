@@ -99,6 +99,7 @@ func TestValuesRows(t *testing.T) {
 		{"replace_methods", "gsub", "gsubs"},
 		{"path_appenders", "JoinPath", "Join"}, // a file-system join is no URL join
 		{"format_calls", "Sprintf", "Sprint"},
+		{"default_ops", "??", "?"},
 	}
 	for _, r := range word {
 		if !lx.ValueWord(r.list, r.match) || lx.ValueWord(r.list, r.lookalike) {

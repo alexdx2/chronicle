@@ -26,6 +26,9 @@ type Syntax struct {
 	HashNeedsSpace bool              `yaml:"hash_needs_space"`
 	AttrOpener     string            `yaml:"attr_opener"` // a line opener that is not a comment when followed by [ (PHP #[Attr])
 	Interp         map[string]string `yaml:"interp"`      // quote -> interpolation form
+	// InterpPrefixes: the words written right before a quote that make the string a template (`s"$x"`, `f"$x"`); the
+	// word is no value of its own (spec W12c D4).
+	InterpPrefixes []string `yaml:"interp_prefixes"`
 	// CommandCalls: a call may be written without parentheses (`get "/x", to: y`, `scope "/api" do`).
 	CommandCalls bool `yaml:"command_calls"`
 	// BlockCalls: a call may be only a trailing block, `name { }` or `"text".name { }` (Kotlin, Groovy, Scala DSLs).
@@ -63,6 +66,81 @@ type Syntax struct {
 	// BasesInParens: the supertypes of a type are the parenthesised list after its name (`class A(Base):`); elsewhere
 	// a parenthesised list after the name holds the constructor's parameters.
 	BasesInParens bool `yaml:"bases_in_parens"`
+	// Strings: the quotes that open a string literal when the family lists them (the fallback syntax); a family that
+	// lists none reads the quotes its lexer knows.
+	Strings []string `yaml:"strings"`
+	// WordQuotes: the quotes (a subset of Strings) that are no string opener right after a word byte (`don't`, a
+	// prime): only the fallback syntax asks for it.
+	WordQuotes []string `yaml:"word_quotes"`
+	// ConcatOps: what joins two operands of a path written in the family (`a + "/x"`, `a . "/x"`); empty = the
+	// default of families_fallback.
+	ConcatOps []string `yaml:"concat_ops"`
+}
+
+// FallbackFamily is the name of the syntax a file no family lists is read with (spec W12 B2).
+const FallbackFamily = "fallback"
+
+// FamiliesFallback is the syntax of a file no family lists and no non_code_exts row names (spec W12 B2): the string
+// quotes, and the comment openers the file's own text chooses from (the opener that starts the most lines of the
+// file, see lexis.InferComments). Language words are not here: the file has none the lexicon knows.
+type FamiliesFallback struct {
+	Strings         []string    `yaml:"strings"`
+	LineCandidates  []string    `yaml:"line_candidates"`
+	BlockCandidates [][2]string `yaml:"block_candidates"`
+	RefSeparators   []string    `yaml:"ref_separators"`
+	// WordQuotes: quotes that open no string right after a word byte (`don't`, a prime).
+	WordQuotes []string `yaml:"word_quotes"`
+	// The words of a path written as an expression, for the fallback syntax and as the default of every family
+	// (spec W12 B4): the quotes of a literal, what joins operands, what opens an interpolation inside a literal,
+	// the receiver words and the sigils that may stand before a reference.
+	TargetQuotes  []string `yaml:"target_quotes"`
+	ConcatOps     []string `yaml:"concat_ops"`
+	InterpOpeners []string `yaml:"interp_openers"`
+	SelfWords     []string `yaml:"self_words"`
+	VarSigils     []string `yaml:"var_sigils"`
+	SelfLeaders   []string `yaml:"self_leaders"`
+}
+
+// TargetSyntax is how a path written as an expression is spelled in a family (spec W12 B4).
+type TargetSyntax struct {
+	Quotes, ConcatOps, InterpOpeners []string
+	RefSeparators, SelfWords, Sigils []string
+	// InterpPrefixes: the words that stand right before a quote and make the string a template (`s"$x"`)
+	InterpPrefixes []string
+	// WordInterp: a quoted string carries `$word` without braces (the family's interp form dollar_brace_word)
+	WordInterp bool
+}
+
+// TargetSyntax gives the spelling of an expression in a family: the family's own reference words when its row
+// lists the family, the fallback's otherwise; operators, quotes and interpolation openers default to the fallback's
+// and a family row overrides the operators.
+func (lx *Lexicon) TargetSyntax(family string) TargetSyntax {
+	fb := lx.FamiliesFallback
+	ts := TargetSyntax{Quotes: fb.TargetQuotes, ConcatOps: fb.ConcatOps, InterpOpeners: fb.InterpOpeners,
+		RefSeparators: fb.RefSeparators, SelfWords: fb.SelfWords, Sigils: append(append([]string{}, fb.VarSigils...), fb.SelfLeaders...)}
+	if s, ok := lx.FamiliesSyntax[family]; ok && family != FallbackFamily {
+		ts.RefSeparators, ts.SelfWords = s.RefSeparators, s.SelfWords
+		ts.Sigils = append(append([]string{}, s.VarSigils...), s.SelfLeaders...)
+		ts.InterpPrefixes = s.InterpPrefixes
+		for _, form := range s.Interp {
+			ts.WordInterp = ts.WordInterp || form == "dollar_brace_word"
+		}
+		if len(s.ConcatOps) > 0 {
+			ts.ConcatOps = s.ConcatOps
+		}
+	}
+	return ts
+}
+
+// On says the lexicon has a fallback syntax at all.
+func (fb FamiliesFallback) On() bool {
+	return len(fb.Strings) > 0 || len(fb.LineCandidates) > 0 || len(fb.BlockCandidates) > 0
+}
+
+// FallbackFile says a file is read with the fallback syntax: the lexicon has one, no family lists the file and
+// its extension is no data or document extension (spec W12 B2). The caller still checks that the content is text.
+func (lx *Lexicon) FallbackFile(p string) bool {
+	return lx.FamiliesFallback.On() && lx.FamilyOf(p) == "" && !lx.NonCodeExt(p)
 }
 
 // NonCodeExt says the file's extension is one of data or documents.
@@ -129,6 +207,8 @@ type Values struct {
 	NullWords  []string `yaml:"null_words"`
 	// ReturnWords open the statement that returns a value from a function.
 	ReturnWords []string `yaml:"return_words"`
+	// DefaultOps are the operators and words that give a read a literal fallback: `read() or "d"`, `read() ?? "d"`.
+	DefaultOps []string `yaml:"default_ops"`
 }
 
 // SinkRow is one row of calls.request_sinks.
@@ -345,14 +425,16 @@ type Imports struct {
 
 // Lexicon is the parsed data file.
 type Lexicon struct {
-	Imports         Imports           `yaml:"imports"`
-	SourceLimits    SourceLimits      `yaml:"source_limits"`
-	SkipDirs        []SkipDirRow      `yaml:"skip_dirs"`
-	Declarations    Declarations      `yaml:"declarations"`
-	Families        Families          `yaml:"families"`
-	FamiliesSyntax  map[string]Syntax `yaml:"families_syntax"`
-	DeclKeywords    DeclKeywords      `yaml:"decl_keywords"`
-	ControlKeywords []string          `yaml:"control_keywords"`
+	Imports        Imports           `yaml:"imports"`
+	SourceLimits   SourceLimits      `yaml:"source_limits"`
+	SkipDirs       []SkipDirRow      `yaml:"skip_dirs"`
+	Declarations   Declarations      `yaml:"declarations"`
+	Families       Families          `yaml:"families"`
+	FamiliesSyntax map[string]Syntax `yaml:"families_syntax"`
+	// FamiliesFallback: the syntax of a file no family lists (spec W12 B2); it stays under Stripped and Poisoned.
+	FamiliesFallback FamiliesFallback `yaml:"families_fallback"`
+	DeclKeywords     DeclKeywords     `yaml:"decl_keywords"`
+	ControlKeywords  []string         `yaml:"control_keywords"`
 	// BlockNonCalls are words that open a block without being a call of it (`else {`, `try {`).
 	BlockNonCalls   []string `yaml:"block_non_calls"`
 	AssignModifiers []string `yaml:"assign_modifiers"`
@@ -537,6 +619,24 @@ func Parse(b []byte) (*Lexicon, error) {
 			return nil, err
 		}
 	}
+	if _, clash := lx.FamiliesSyntax[FallbackFamily]; clash {
+		return nil, &Error{CodeSyntax, "families_syntax may not define the family " + FallbackFamily}
+	}
+	for _, q := range lx.FamiliesFallback.Strings {
+		if len(q) != 1 {
+			return nil, &Error{CodeSyntax, fmt.Sprintf("families_fallback: string quote %q must be one byte", q)}
+		}
+	}
+	for _, o := range lx.FamiliesFallback.LineCandidates {
+		if o == "" {
+			return nil, &Error{CodeSyntax, "families_fallback: empty line comment candidate"}
+		}
+	}
+	for _, b := range lx.FamiliesFallback.BlockCandidates {
+		if b[0] == "" || b[1] == "" {
+			return nil, &Error{CodeSyntax, "families_fallback: empty block comment candidate"}
+		}
+	}
 	for f, s := range lx.FamiliesSyntax {
 		for _, b := range s.Block {
 			if b[0] == "" || b[1] == "" {
@@ -545,7 +645,7 @@ func Parse(b []byte) (*Lexicon, error) {
 		}
 		for q, form := range s.Interp {
 			switch form {
-			case "dollar_brace", "hash_brace", "brace":
+			case "dollar_brace", "dollar_brace_word", "hash_brace", "brace":
 			default:
 				return nil, &Error{CodeSyntax, fmt.Sprintf("family %s: interpolation form %q of quote %q is unknown", f, form, q)}
 			}
@@ -601,6 +701,7 @@ func (lx *Lexicon) buildSets() {
 		"transparent_calls": set(v.TransparentCalls), "transparent_methods": set(v.TransparentMethods),
 		"replace_methods": set(v.ReplaceMethods), "path_appenders": set(v.PathAppenders), "format_calls": set(v.FormatCalls),
 		"env_roots": set(v.EnvRoots), "env_calls": set(v.EnvCalls), "constructor_names": set(v.ConstructorNames),
+		"default_ops": set(v.DefaultOps),
 	}
 	lx.verbOf = map[string]string{}
 	for v, names := range lx.Calls.Verbs {
@@ -712,8 +813,12 @@ func (lx *Lexicon) FamilyOf(p string) string {
 	return lx.Families.Ext[path.Ext(base)]
 }
 
-// Syntax returns the syntax of a family.
+// Syntax returns the syntax of a family. The fallback family has the quotes and the reference separators of
+// families_fallback; its comment openers are chosen per file.
 func (lx *Lexicon) Syntax(family string) (Syntax, bool) {
+	if family == FallbackFamily {
+		return Syntax{Strings: lx.FamiliesFallback.Strings, RefSeparators: lx.FamiliesFallback.RefSeparators, WordQuotes: lx.FamiliesFallback.WordQuotes}, lx.FamiliesFallback.On()
+	}
 	s, ok := lx.FamiliesSyntax[family]
 	return s, ok
 }

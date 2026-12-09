@@ -202,3 +202,14 @@ const (
 	CodeChKeyUnresolved   = "W11-CH-KEY-UNRESOLVED"     // a routing key argument no value resolves: the claimed name stays
 	CodeChKeyNoRole       = "W11-CH-KEY-NO-ROLE"        // a call with a name-like argument that is no routing key: the claimed name stays
 )
+
+// Round W12: mount facts in any file, found without a line, written as the code writes them (spec W12 B2-B4).
+const (
+	CodeMountLineFound     = "W12-MOUNT-LINE-FOUND"      // a mount fact with no line (or a line off its statement): the one statement of the file that shows the child and the path text is the fact's line
+	CodeMountLineAmbiguous = "W12-MOUNT-LINE-AMBIGUOUS"  // a mount fact with no usable line that two or more statements of the file fit: dropped
+	CodeMountRefResolved   = "W12-MOUNT-REF-RESOLVED"    // a mount target written as an expression or a name: every reference resolved to a path, the mount is applied with the resolved path
+	CodeMountRefPartial    = "W12-MOUNT-REF-PARTIAL"     // a mount target whose code expression has references nothing resolves, all of them in front of the path: the mount keeps the part the code shows, no value is invented
+	CodeMountLineTooMany   = "W12-MOUNT-LINE-TOO-MANY"   // a mount fact with no usable line in a file with more candidate statements than the search tests: dropped, nothing is guessed
+	CodeKeyReadVerified    = "W12-KEY-READ-VERIFIED"     // a key fact whose statement writes the key as a string literal and the target as its literal default: the assigned value is known to the resolver, nothing is applied as a unit prefix
+	CodeMountReachAmbig    = "W12-MOUNT-REACH-AMBIGUOUS" // a mount fact inside `name(..) { }` of a file read with the fallback syntax: with no declaration word the shape is a block call or a declaration, and no call of the name shows which: dropped
+)
