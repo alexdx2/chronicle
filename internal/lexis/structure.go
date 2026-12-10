@@ -15,6 +15,7 @@ type structure struct {
 	lx       *lexicon.Lexicon
 	t        []Tok
 	match    []int // index of the matching bracket, -1
+	hdr      []int // headerStart: where the header of a brace starts, by a token the walk back passes; -1 unknown
 	tokScope []int
 	fam      string
 }
@@ -229,25 +230,44 @@ func (s *structure) bodyless(i, parent int) {
 }
 
 // classifyBrace says what the `{` at i opens.
-func (s *structure) classifyBrace(i int) Scope {
-	// header = tokens back to the previous statement boundary
+// headerStart walks back from the brace at i to the previous statement boundary (`;`, `{`, `}`), stepping over
+// bracket groups, and returns the first token of the header. Where a walk ends depends only on a token it passes,
+// so the end is remembered per token: without it a file whose statements end at the line (no `;`) is walked back
+// to its start from every brace, which is quadratic in a dense file.
+func (s *structure) headerStart(i int) int {
+	if s.hdr == nil {
+		s.hdr = make([]int, len(s.t))
+		for k := range s.hdr {
+			s.hdr[k] = -1
+		}
+	}
 	h := i
+	var passed []int // the tokens this walk is the first to pass
 	for j := i - 1; j >= 0; j-- {
 		tk := s.t[j]
 		if tk.Kind == Punct {
-			if tk.Text == ")" || tk.Text == "]" {
-				if m := s.match[j]; m >= 0 {
-					j = m
-					h = j
-					continue
-				}
-			}
-			if tk.Text == ";" || tk.Text == "{" || tk.Text == "}" {
+			if m := s.match[j]; (tk.Text == ")" || tk.Text == "]") && m >= 0 {
+				j = m
+			} else if tk.Text == ";" || tk.Text == "{" || tk.Text == "}" {
 				break
 			}
 		}
 		h = j
+		if s.hdr[j] >= 0 {
+			h = s.hdr[j]
+			break
+		}
+		passed = append(passed, j)
 	}
+	for _, j := range passed {
+		s.hdr[j] = h
+	}
+	return h
+}
+
+func (s *structure) classifyBrace(i int) Scope {
+	// header = tokens back to the previous statement boundary
+	h := s.headerStart(i)
 	// a brace inside an unclosed parenthesis is an argument (a destructuring pattern, an object, a lambda
 	// body): its header starts after the last top-level comma, so the declaration the parenthesis belongs
 	// to (`function f(a, { b }) {`) is not the header of the pattern

@@ -305,14 +305,48 @@ func (b *routeBuilder) flow(rf *routeFile) {
 			}
 		}
 	}
+	// The lambdas by where their body opens, each with the nearest lambda whose body holds it: a call asks only the
+	// lambdas it stands in, not every lambda of the file (a dense file has one per route). Bodies that cross each
+	// other are no tree; then every lambda is asked.
+	sort.SliceStable(lams, func(i, j int) bool {
+		return lams[i].off < lams[j].off || lams[i].off == lams[j].off && lams[i].end > lams[j].end
+	})
+	lamParent, lamTree := make([]int, len(lams)), true
+	var open []int
+	for i, l := range lams {
+		for len(open) > 0 && lams[open[len(open)-1]].end <= l.off {
+			open = open[:len(open)-1]
+		}
+		lamParent[i] = -1
+		if len(open) > 0 {
+			lamParent[i] = open[len(open)-1]
+			lamTree = lamTree && l.end <= lams[lamParent[i]].end
+		}
+		open = append(open, i)
+	}
 	// isParamAt: the name is a parameter of a function or lambda the call stands in
 	isParamAt := func(c lexis.Call, name string) bool {
-		for _, l := range lams {
+		holds := func(l lam) bool {
 			if c.Off >= l.off && c.Off < l.end {
 				for _, p := range l.params {
 					if p == name {
 						return true
 					}
+				}
+			}
+			return false
+		}
+		if lamTree {
+			// the last lambda that opens at or before the call, then the lambdas that hold it
+			for k := sort.Search(len(lams), func(i int) bool { return lams[i].off > c.Off }) - 1; k >= 0; k = lamParent[k] {
+				if holds(lams[k]) {
+					return true
+				}
+			}
+		} else {
+			for _, l := range lams {
+				if holds(l) {
+					return true
 				}
 			}
 		}

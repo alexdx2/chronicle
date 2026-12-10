@@ -114,6 +114,15 @@ type routeFile struct {
 	argSite map[int]bool
 	// argGroup: the calls (by offset) that make a child router of the router they are handed (spec W12e E2).
 	argGroup map[int]argGroup
+	// funcDecls: the function scopes of the file by name, line and parent scope, built on first use (declaresFunc).
+	funcDecls map[funcDeclKey]bool
+}
+
+// funcDeclKey names a function scope the way a call that is really its declaration reads: same name, same line,
+// declared in the scope the call stands in.
+type funcDeclKey struct {
+	name         string
+	line, parent int
 }
 
 // callsIn lists the indexes of the calls whose offset lies in [from, to), by offset.
@@ -1792,12 +1801,16 @@ func (b *routeBuilder) declaresFunc(rf *routeFile, c lexis.Call) bool {
 	if syn, ok := b.lx.Syntax(rf.f.Family); !ok || syn.BlockCalls || len(c.Callee) != 1 {
 		return false
 	}
-	for _, s := range rf.f.Scopes {
-		if s.Kind == lexis.ScopeFunc && s.Name == c.Name() && s.Line == c.Line && s.Parent == c.Scope {
-			return true
+	// asked once per call of the file: the scopes are indexed once, a walk per call is quadratic in a dense file
+	if rf.funcDecls == nil {
+		rf.funcDecls = map[funcDeclKey]bool{}
+		for i := range rf.f.Scopes {
+			if s := &rf.f.Scopes[i]; s.Kind == lexis.ScopeFunc {
+				rf.funcDecls[funcDeclKey{s.Name, s.Line, s.Parent}] = true
+			}
 		}
 	}
-	return false
+	return rf.funcDecls[funcDeclKey{c.Name(), c.Line, c.Scope}]
 }
 
 // typePrefixMember reads the prefix a type states by a member of its own (spec W8 B5): an assignment in the
