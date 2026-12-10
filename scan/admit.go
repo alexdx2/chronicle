@@ -62,7 +62,7 @@ func admitWithRows(ss *sourceStore, lx *lexicon.Lexicon, files []string) (map[st
 	}
 	for _, p := range cands {
 		raw, ok := ss.read(p)
-		if !ok || bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0 {
+		if !ok || !looksLikeTextBytes(raw) {
 			continue
 		}
 		if len(raw) > 2 && raw[0] == '#' && raw[1] == '!' {

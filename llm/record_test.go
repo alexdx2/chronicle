@@ -217,3 +217,65 @@ func TestReplayGuard_AbsentForOtherBackends(t *testing.T) {
 		t.Error("hand-made fixtures report replay stats")
 	}
 }
+
+// A keyless request (the profile request) whose prompt changed gets the recording's keyless answers in the order
+// they were recorded, each counted as a miss; an answer replayed by its hash moves that order on.
+func TestReplay_ChangedKeylessPromptGetsTheKeylessAnswersInOrder(t *testing.T) {
+	record := func(users ...string) string {
+		dir := t.TempDir()
+		inner := &scripted{fn: func(r Request) (Response, error) {
+			if strings.Contains(r.User, "cut") {
+				return Response{}, ErrTruncated
+			}
+			return Response{Text: `{"answer":"` + strings.ReplaceAll(r.User, "\n", " / ") + `"}`}, nil
+		}}
+		rec, err := NewRecorder(dir, inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range users {
+			_, _ = rec.Complete(context.Background(), Request{System: "P", User: u})
+		}
+		return dir
+	}
+	ask := func(b Backend, user string) (string, error) {
+		resp, err := b.Complete(context.Background(), Request{System: "P", User: user})
+		return resp.Text, err
+	}
+
+	one := NewFake(record("## Inventory\nseed: a", "File: x.ts\nbody"))
+	if got, err := ask(one, "## Inventory\nseed: a b"); err != nil || got != `{"answer":"## Inventory / seed: a"}` {
+		t.Fatalf("changed keyless prompt: got %q, %v; want the recorded keyless answer", got, err)
+	}
+	if st, ok := ReplayStatsOf(one); !ok || st.HashMisses != 1 {
+		t.Fatalf("misses = %+v, want 1", st)
+	}
+
+	cut := NewFake(record("## Inventory\ncut"))
+	if _, err := ask(cut, "## Inventory\ncut, asked again"); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("a truncated keyless answer must replay as truncated, got %v", err)
+	}
+
+	// two recorded answers (a rejected one, then the answer to the question asked again): two changed prompts get
+	// them in that order, a third gets the last again
+	two := NewFake(record("## Inventory\nfirst", "## Inventory\nfirst\nrejected, second"))
+	for i, want := range []string{`{"answer":"## Inventory / first"}`, `{"answer":"## Inventory / first / rejected, second"}`, `{"answer":"## Inventory / first / rejected, second"}`} {
+		if got, err := ask(two, "## Inventory\nchanged "+string(rune('a'+i))); err != nil || got != want {
+			t.Fatalf("changed prompt %d: got %q, %v; want %q", i+1, got, err, want)
+		}
+	}
+
+	// the first answer replayed by its hash: the changed prompt after it gets the second
+	mixed := NewFake(record("## Inventory\nfirst", "## Inventory\nfirst\nrejected, second"))
+	if got, err := ask(mixed, "## Inventory\nfirst"); err != nil || got != `{"answer":"## Inventory / first"}` {
+		t.Fatalf("by hash: got %q, %v", got, err)
+	}
+	if got, err := ask(mixed, "## Inventory\nfirst\nrejected for another reason"); err != nil || got != `{"answer":"## Inventory / first / rejected, second"}` {
+		t.Fatalf("after a hash hit the changed prompt must get the next answer, got %q, %v", got, err)
+	}
+
+	hand := t.TempDir() // a hand-made fixture directory has no by-hash: nothing to fall back to
+	if _, err := NewFake(hand).Complete(context.Background(), Request{User: "## Inventory"}); err == nil {
+		t.Fatal("a hand-made directory has no keyless answer")
+	}
+}

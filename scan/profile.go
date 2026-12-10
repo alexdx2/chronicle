@@ -428,11 +428,34 @@ func ValidateTechnologyChoice(t Technology) error {
 	return nil
 }
 
+// ProfileRules are what a profile answer is checked against.
+type ProfileRules struct {
+	// Known are the pack ids of the catalog; nil skips the membership check.
+	Known map[string]bool
+	// NothingToCite says the model was shown no dependency and no seed
+	// technology: there is nothing a technology's evidence line could be taken
+	// from, and the prompt tells the model to leave out what the report does not
+	// show. A profile that lists no technology is then a valid answer (its scope
+	// and description stand). With evidence shown, an empty list is refused.
+	NothingToCite bool
+}
+
+// ErrNoTechnologies is the refusal of a profile that lists no technology
+// although the model was shown evidence of some.
+var ErrNoTechnologies = errors.New("technologies must not be empty")
+
 // ValidateProfile checks roles, ids, packs (known or "new"; a nil known skips
-// the membership check), evidence and globs.
+// the membership check), evidence and globs. An empty technology list is
+// refused; ValidateProfileRules says when it is not.
 func ValidateProfile(p *Profile, known map[string]bool) error {
-	if len(p.Technologies) == 0 {
-		return errors.New("technologies must not be empty")
+	return ValidateProfileRules(p, ProfileRules{Known: known})
+}
+
+// ValidateProfileRules is ValidateProfile under rules.
+func ValidateProfileRules(p *Profile, rules ProfileRules) error {
+	known := rules.Known
+	if len(p.Technologies) == 0 && !rules.NothingToCite {
+		return ErrNoTechnologies
 	}
 	seen := map[string]bool{}
 	for i, t := range p.Technologies {
@@ -487,30 +510,99 @@ func RequestProfile(ctx context.Context, b llm.Backend, req llm.Request) (Profil
 	return RequestProfileWith(ctx, b, req, nil)
 }
 
-// RequestProfileWith asks the model once and, when the answer does not parse or
-// validate (known == nil skips the catalog membership check), once more with
-// the error. A transport error is returned at once.
+// profileTruncationRetries is how many more times a truncated answer is asked
+// for, each time with twice the output budget of the attempt before.
+const profileTruncationRetries = 2
+
+// profileShorterLine is appended to the user message of a retry after a
+// truncated answer.
+const profileShorterLine = "\n\n## Your previous answer was cut off at the output limit\nAnswer again with one valid JSON object that is shorter: fewer evidence lines per technology, one short reason per glob, no notes."
+
+// profileBudgetCeiling is the largest output budget the request may ask for on
+// this backend: with a hard window (llm.WindowedBackend) what is left of the
+// window after the prompt and the same reserve buildProfilePrompt keeps, else
+// no ceiling (0).
+func profileBudgetCeiling(b llm.Backend, req llm.Request) int {
+	wb, ok := b.(llm.WindowedBackend)
+	if !ok || wb.ContextWindow() <= 0 {
+		return 0
+	}
+	prompt := (len(req.System) + len(req.User) + profileCharsPerToken - 1) / profileCharsPerToken
+	room := wb.ContextWindow() - profileOutputReserve - prompt
+	if room < 1 {
+		room = 1
+	}
+	return room
+}
+
+// RequestProfileWith asks the model for the profile. When the answer does not
+// parse or validate (known == nil skips the catalog membership check) it asks
+// once more with the error. When the answer was cut at the output limit
+// (llm.ErrTruncated) it asks again with twice the output budget and a line
+// that asks for a shorter answer, at most profileTruncationRetries more times
+// and never beyond what a windowed backend has room for. Any other backend
+// error is returned at once; after a truncation it is returned together with
+// the truncation, so the first cause stays in the chain.
 func RequestProfileWith(ctx context.Context, b llm.Backend, req llm.Request, known map[string]bool) (Profile, error) {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	return RequestProfileRules(ctx, b, req, ProfileRules{Known: known})
+}
+
+// RequestProfileRules is RequestProfileWith with the rules an answer is checked
+// against (see ProfileRules).
+func RequestProfileRules(ctx context.Context, b llm.Backend, req llm.Request, rules ProfileRules) (Profile, error) {
+	budget := req.MaxTokens
+	if budget <= 0 {
+		budget = profileMaxTokens
+	}
+	ceiling := profileBudgetCeiling(b, req)
+	var (
+		rejection string // the reason the last answer was rejected, once
+		truncated error  // the first truncation
+		cut       int    // truncated answers so far
+	)
+	for attempts := 1; ; attempts++ {
 		r := req
-		if attempt == 1 {
-			r.User += "\n\n## Your previous answer was rejected\n" + lastErr.Error() + "\nAnswer again with one valid JSON object."
+		r.MaxTokens = budget
+		if cut > 0 {
+			r.User += profileShorterLine
+		}
+		if rejection != "" {
+			r.User += "\n\n## Your previous answer was rejected\n" + rejection + "\nAnswer again with one valid JSON object."
 		}
 		resp, err := b.Complete(ctx, r)
 		if err != nil {
-			return Profile{}, err
+			if !errors.Is(err, llm.ErrTruncated) {
+				if truncated != nil {
+					return Profile{}, fmt.Errorf("profile: answer truncated (%w); attempt %d with %d output tokens failed: %w", truncated, attempts, budget, err)
+				}
+				return Profile{}, err
+			}
+			if truncated == nil {
+				truncated = err
+			}
+			cut++
+			next := budget * 2
+			if ceiling > 0 && next > ceiling {
+				next = ceiling
+			}
+			if cut > profileTruncationRetries || next <= budget {
+				return Profile{}, fmt.Errorf("profile: answer truncated after %d attempts (last output budget %d tokens): %w", attempts, budget, truncated)
+			}
+			budget = next
+			continue
 		}
 		p, err := ParseProfile(resp.Text)
 		if err == nil {
-			err = ValidateProfile(&p, known)
+			err = ValidateProfileRules(&p, rules)
 		}
 		if err == nil {
 			return p, nil
 		}
-		lastErr = err
+		if rejection != "" {
+			return Profile{}, fmt.Errorf("profile: %w", err)
+		}
+		rejection = err.Error()
 	}
-	return Profile{}, fmt.Errorf("profile: %w", lastErr)
 }
 
 // ScopeToScanConfig drops the reasons: the manifest carries globs only.
@@ -870,9 +962,11 @@ func droppedDirGlobs(dir string, model Scope, seed SeedResult, base []string) []
 		if !strings.HasPrefix(pat, "*.") {
 			return false
 		}
-		for _, e := range bootstrapSourceExts {
-			if pat == "*"+e {
-				return true
+		for _, exts := range [][]string{bootstrapSourceExts, seed.Exts} {
+			for _, e := range exts {
+				if pat == "*"+e {
+					return true
+				}
 			}
 		}
 		return false

@@ -143,6 +143,17 @@ func (lx *Lexicon) FallbackFile(p string) bool {
 	return lx.FamiliesFallback.On() && lx.FamilyOf(p) == "" && !lx.NonCodeExt(p)
 }
 
+// SourceExtFile says a file is read as source because of its extension: a family lists the extension, or the
+// fallback syntax reads the file. An extension of data or documents never is, and a family a file has by its name
+// (a Dockerfile.dev) says nothing about its extension.
+func (lx *Lexicon) SourceExtFile(p string) bool {
+	if lx.NonCodeExt(p) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(p, "\\", "/")))
+	return lx.Families.Ext[path.Ext(base)] != "" || lx.FallbackFile(p)
+}
+
 // NonCodeExt says the file's extension is one of data or documents.
 func (lx *Lexicon) NonCodeExt(p string) bool {
 	return HasWord(lx.Families.NonCodeExts, strings.ToLower(filepath.Ext(p)))

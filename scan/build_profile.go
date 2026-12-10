@@ -72,6 +72,9 @@ type profileStage struct {
 	scopeFromBase bool
 	fixed         bool
 	seed          Profile
+	// modelFailure is why the profiling model gave no profile (a model was configured and asked); empty when it
+	// answered, was not configured or was off. The seed then decides scope and packs.
+	modelFailure string
 }
 
 // buildProfileStage runs inventory, dependencies and the profile decision.
@@ -161,7 +164,10 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 			pf.Limitations = append(pf.Limitations, note)
 			st.limitations = append(st.limitations, note)
 		}
-		p, rerr := RequestProfileWith(ctx, opts.Backend, req, st.catalog.Known())
+		// The model is shown the dependency report and the seed's technologies. With neither there is nothing
+		// to cite, and a profile without technologies is an answer, not a refusal to answer.
+		rules := ProfileRules{Known: st.catalog.Known(), NothingToCite: len(seed.Tech) == 0 && len(st.deps.Depends) == 0}
+		p, rerr := RequestProfileRules(ctx, opts.Backend, req, rules)
 		if rerr != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, cerr
@@ -173,6 +179,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 				st.limitations = append(st.limitations, "profile taken from the previous snapshot: "+rerr.Error())
 				break
 			}
+			st.modelFailure = rerr.Error()
 			st.seedProfile(&pf, seed, rerr.Error())
 			break
 		}
@@ -316,7 +323,8 @@ func readStateProfile(stateDir string) *stateProfile {
 		return nil
 	}
 	var sp stateProfile
-	if json.Unmarshal(raw, &sp) != nil || len(sp.File.Profile.Technologies) == 0 {
+	// an empty file is no profile; a profile with a scope and no technologies is one (ProfileRules.NothingToCite)
+	if json.Unmarshal(raw, &sp) != nil || (len(sp.File.Profile.Technologies) == 0 && len(sp.File.Profile.Scope.Include) == 0) {
 		return nil
 	}
 	return &sp
@@ -450,4 +458,26 @@ func sameStringSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// qualityWarnings are the profile stage's lines for the report's quality_warnings: a seeded profile after a failed
+// profiling model says that scope and packs come from the deterministic seed (not when no model is configured or
+// profiling is off: that is a choice, not a failure).
+func (st *profileStage) qualityWarnings() []string {
+	if st.modelFailure == "" {
+		return nil
+	}
+	return []string{"profiling model failed (" + st.modelFailure + "): scope and packs come from the deterministic seed"}
+}
+
+// checkQualityWarnings turns a failed scope check into a quality warning: files that register routes lie outside
+// the scan scope, so their endpoints cannot be in the graph.
+func checkQualityWarnings(checks []LayerCheck) []string {
+	var out []string
+	for _, c := range checks {
+		if c.Layer == "scope" && c.Status == CheckFailed {
+			out = append(out, fmt.Sprintf("layer %s: %s", c.Layer, c.Detail))
+		}
+	}
+	return out
 }

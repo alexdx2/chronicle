@@ -973,6 +973,39 @@ func TestFullScan_AllEmptyAnswersIsIncomplete(t *testing.T) {
 	}
 }
 
+// A repository of deployment manifests: the model reads every document and says each holds configuration only.
+// That is an answer, not a silent model: the run is complete, the warning stays. Ten source files answered the
+// same way are still a refusal (TestFullScan_AllEmptyAnswersIsIncomplete).
+func TestFullScan_ConfigurationDocumentsAnsweredEmptyStayComplete(t *testing.T) {
+	files := map[string]string{"src/run.sh": "#!/bin/sh\necho hi\n", "src/smoke.sh": "#!/bin/sh\necho ok\n"}
+	for i := 1; i <= 12; i++ {
+		files[fmt.Sprintf("src/k8s/cm%d.yaml", i)] = fmt.Sprintf("kind: ConfigMap\nmetadata:\n  name: cm%d\n", i)
+	}
+	e := newScanRepoT(t, files, true)
+	rep, err := FullScan(context.Background(), e.g, fullOpts(e, allAnswers(files, `{"status":"config_only","facts":[]}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Complete {
+		t.Fatalf("documents answered config_only must not make the run incomplete: limitations = %v", rep.Limitations)
+	}
+	if rep.ModelCoverage.Sent != 14 || rep.ModelCoverage.WithFacts != 0 {
+		t.Fatalf("model_coverage = %+v", rep.ModelCoverage)
+	}
+	if !containsStr(rep.QualityWarnings, "the model returned no facts for any of 14 files") {
+		t.Fatalf("quality_warnings = %v", rep.QualityWarnings)
+	}
+	// the files keep their coverage: a second run sends nothing again
+	b := allAnswers(files, `{"status":"config_only","facts":[]}`)
+	rep2, err := FullScan(context.Background(), e.g, fullOpts(e, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep2.Complete || rep2.ModelCoverage.Sent != 0 {
+		t.Fatalf("second run: complete %v, model_coverage %+v", rep2.Complete, rep2.ModelCoverage)
+	}
+}
+
 func TestFullScan_FewerThanTenFilesAllEmptyWarns(t *testing.T) {
 	files := fiveFiles()
 	e := newScanRepoT(t, files, true)

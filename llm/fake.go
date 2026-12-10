@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -16,6 +18,17 @@ type fakeBackend struct {
 	meta     recordMeta // _meta.json of a recorded directory; zero otherwise
 	recorded bool       // dir has by-hash/: it was made by the record backend
 	misses   atomic.Int64
+
+	keylessOnce sync.Once
+	keyless     []keylessAnswer // the recording's answers to requests that carry no key, in recorded order
+	keylessNext atomic.Int64    // the next of them a changed keyless prompt gets
+}
+
+// keylessAnswer is one recorded answer to a request with no key, and the hash it was recorded under.
+type keylessAnswer struct {
+	hash string
+	rec  recorded
+	mod  int64
 }
 
 // ReplayStats says how well a replay of a recorded directory matched the
@@ -97,13 +110,10 @@ func (f *fakeBackend) Complete(ctx context.Context, req Request) (Response, erro
 	if b, err := os.ReadFile(filepath.Join(f.dir, "by-hash", requestHash(req)+".json")); err == nil {
 		var rec recorded
 		if json.Unmarshal(b, &rec) == nil {
-			switch {
-			case rec.Truncated:
-				return Response{Text: rec.Text, Usage: rec.Usage, Model: "fake"}, fmt.Errorf("fake: recorded %w: %s", ErrTruncated, rec.Error)
-			case rec.Error != "":
-				return Response{Text: rec.Text, Usage: rec.Usage, Model: "fake"}, errors.New("fake: recorded error: " + rec.Error)
+			if rec.Key == "" && f.recorded {
+				f.keylessSeen(requestHash(req))
 			}
-			return Response{Text: rec.Text, Model: "fake", Usage: rec.Usage}, nil
+			return rec.reply()
 		}
 	}
 	if f.recorded {
@@ -116,6 +126,13 @@ func (f *fakeBackend) Complete(ctx context.Context, req Request) (Response, erro
 		// Narration requests are keyed by the head commit: Review__<commit>.json.
 		commit, isReview := strings.CutPrefix(first, "Review: ")
 		if !isReview {
+			// A request that carries no key (the profile request) and whose prompt changed gets the recording's
+			// keyless answers in the order they were recorded, the way a changed file prompt gets the per-file
+			// answer: the first such request the first answer, the next the one after it (a rejected answer and
+			// the answer to the question asked again), the last one for every request after it.
+			if rec, ok := f.nextKeyless(); ok {
+				return rec.reply()
+			}
 			return Response{}, fmt.Errorf("fake: first line of user prompt must be %q or %q, got %q", "File: <path>", "Review: <commit>", first)
 		}
 		path = "Review__" + commit
@@ -140,4 +157,83 @@ func (f *fakeBackend) Complete(ctx context.Context, req Request) (Response, erro
 		Model: "fake",
 		Usage: Usage{InputTokens: (len(req.System) + len(req.User)) / 4, OutputTokens: len(text) / 4},
 	}, nil
+}
+
+// reply is the recorded outcome of a call: its answer, or the error it ended in.
+func (rec recorded) reply() (Response, error) {
+	switch {
+	case rec.Truncated:
+		return Response{Text: rec.Text, Usage: rec.Usage, Model: "fake"}, fmt.Errorf("fake: recorded %w: %s", ErrTruncated, rec.Error)
+	case rec.Error != "":
+		return Response{Text: rec.Text, Usage: rec.Usage, Model: "fake"}, errors.New("fake: recorded error: " + rec.Error)
+	}
+	return Response{Text: rec.Text, Model: "fake", Usage: rec.Usage}, nil
+}
+
+// keylessAnswers reads, once, the by-hash answers of a recorded directory that belong to requests with no key
+// (neither "File: <path>" nor "Review: <commit>"), in the order they were recorded: by file time, then by the
+// recorder's sequence number, then by name.
+func (f *fakeBackend) keylessAnswers() []keylessAnswer {
+	f.keylessOnce.Do(func() {
+		if !f.recorded {
+			return
+		}
+		entries, err := os.ReadDir(filepath.Join(f.dir, "by-hash"))
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(f.dir, "by-hash", e.Name()))
+			if err != nil {
+				continue
+			}
+			var rec recorded
+			if json.Unmarshal(b, &rec) != nil || rec.Key != "" {
+				continue
+			}
+			a := keylessAnswer{hash: strings.TrimSuffix(e.Name(), ".json"), rec: rec}
+			if fi, err := e.Info(); err == nil {
+				a.mod = fi.ModTime().UnixNano()
+			}
+			f.keyless = append(f.keyless, a)
+		}
+		sort.SliceStable(f.keyless, func(i, j int) bool {
+			a, b := f.keyless[i], f.keyless[j]
+			if a.mod != b.mod {
+				return a.mod < b.mod
+			}
+			if a.rec.Seq != b.rec.Seq {
+				return a.rec.Seq < b.rec.Seq
+			}
+			return a.hash < b.hash
+		})
+	})
+	return f.keyless
+}
+
+// keylessSeen notes that the keyless answer recorded under hash was just replayed by its hash: a changed keyless
+// prompt after it gets the answer recorded after it.
+func (f *fakeBackend) keylessSeen(hash string) {
+	for i, a := range f.keylessAnswers() {
+		if a.hash == hash {
+			f.keylessNext.Store(int64(i + 1))
+			return
+		}
+	}
+}
+
+// nextKeyless is the recorded keyless answer a changed keyless prompt gets; false when the recording has none.
+func (f *fakeBackend) nextKeyless() (recorded, bool) {
+	all := f.keylessAnswers()
+	if len(all) == 0 {
+		return recorded{}, false
+	}
+	i := int(f.keylessNext.Add(1) - 1)
+	if i >= len(all) {
+		i = len(all) - 1
+	}
+	return all[i].rec, true
 }

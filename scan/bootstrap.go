@@ -178,15 +178,33 @@ func loadExisting(mpath, wantKey string) (BootstrapResult, error) {
 
 // classify derives the include globs and the tech list from tracked files.
 func classify(repoRoot string, files []string) (include, tech []string, infra []manifest.InfraEntry) {
-	include, tech, infra = classifyPaths(files, func(file string) string { return readCapped(filepath.Join(repoRoot, filepath.FromSlash(file))) })
+	include, tech, infra, _ = classifyExts(repoRoot, files)
+	return include, tech, infra
+}
+
+// classifyExts is classify that also returns the extensions that earned a glob.
+func classifyExts(repoRoot string, files []string) (include, tech []string, infra []manifest.InfraEntry, exts []string) {
+	include, tech, infra, exts = classifyPathsExts(files,
+		func(file string) string { return readCapped(filepath.Join(repoRoot, filepath.FromSlash(file))) },
+		func(file string) []byte { return sniffFile(filepath.Join(repoRoot, filepath.FromSlash(file))) })
 	// files no extension lists that their content shows to be source join the seed by path (spec W9 R7)
 	if adm := admitByContent(newSourceStore(repoRoot, &graph.ConfigHosts{}), lexicon.Default(), files); len(adm) > 0 {
 		include = append(include, sortedMapKeys(adm)...)
 	}
+	return include, tech, infra, exts
+}
+
+// classifyPaths is classifyPathsExts for a caller that has no files to look into: only the extensions the lexicon
+// lists as source earn a glob.
+func classifyPaths(files []string, read func(string) string) (include, tech []string, infra []manifest.InfraEntry) {
+	include, tech, infra, _ = classifyPathsExts(files, read, nil)
 	return include, tech, infra
 }
 
-func classifyPaths(files []string, read func(string) string) (include, tech []string, infra []manifest.InfraEntry) {
+// classifyPathsExts derives the include globs, the tech list and the infrastructure from tracked files. sniff
+// returns the first bytes of a tracked file (nil: unreadable); with it an extension no list names earns a glob when
+// the lexicon reads a file of it as source (see readSourceExts). exts are the extensions that earned a glob.
+func classifyPathsExts(files []string, read func(string) string, sniff func(string) []byte) (include, tech []string, infra []manifest.InfraEntry, srcExts []string) {
 	exts := map[string]bool{}
 	hasBase := map[string]bool{}
 	var pkgJSONs []string
@@ -206,11 +224,15 @@ func classifyPaths(files []string, read func(string) string) (include, tech []st
 
 	for _, e := range bootstrapSourceExts { // already alphabetical
 		if exts[e] {
-			include = append(include, "**/*"+e)
+			srcExts = append(srcExts, e)
 		}
 	}
+	if sniff != nil {
+		srcExts = append(srcExts, readSourceExts(lexicon.Default(), files, sniff)...)
+		sort.Strings(srcExts)
+	}
 	// Build and deployment files, in byte order of the glob.
-	for _, b := range []struct {
+	buildFiles := []struct {
 		glob string
 		has  bool
 	}{
@@ -220,7 +242,22 @@ func classifyPaths(files []string, read func(string) string) (include, tech []st
 		{"**/docker-compose*.yml", hasCompose[".yml"]},
 		{"**/go.mod", hasBase["go.mod"]},
 		{"**/package.json", hasBase["package.json"]},
-	} {
+	}
+	// an extension the build files already name keeps its place among them: one glob, not two
+	isBuild := map[string]bool{}
+	for _, b := range buildFiles {
+		isBuild[b.glob] = true
+	}
+	kept := srcExts[:0:0]
+	for _, e := range srcExts {
+		if isBuild["**/*"+e] {
+			continue
+		}
+		kept = append(kept, e)
+		include = append(include, "**/*"+e)
+	}
+	srcExts = kept
+	for _, b := range buildFiles {
 		if b.has {
 			include = append(include, b.glob)
 		}
@@ -275,7 +312,7 @@ func classifyPaths(files []string, read func(string) string) (include, tech []st
 	if kafka {
 		tech = append(tech, "kafka")
 	}
-	return include, tech, infra
+	return include, tech, infra, srcExts
 }
 
 // infraDeps maps dependency names (as they appear in package.json, go.mod,
@@ -373,12 +410,16 @@ func writeFileAtomic(mpath string, data []byte) error {
 type SeedResult struct {
 	Include, Exclude, Tech []string
 	Infra                  []manifest.InfraEntry
+	// Exts are the extensions that earned an include glob because the engine reads their files as source: the
+	// lexicon's seed_source_exts the repository has, and the extensions whose files it reads with the fallback
+	// syntax (readSourceExts). Sorted. Empty for a seed built by hand.
+	Exts []string
 }
 
 // Seed classifies the tracked files without a model.
 func Seed(repoRoot string, files []string) SeedResult {
-	include, tech, infra := classify(repoRoot, files)
-	return SeedResult{Include: include, Exclude: append([]string(nil), bootstrapExclude...), Tech: tech, Infra: infra}
+	include, tech, infra, exts := classifyExts(repoRoot, files)
+	return SeedResult{Include: include, Exclude: append([]string(nil), bootstrapExclude...), Tech: tech, Infra: infra, Exts: exts}
 }
 
 // renderManifest renders the manifest text. ScanConfigFor matches domains by

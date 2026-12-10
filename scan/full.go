@@ -15,6 +15,7 @@ import (
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/graph/prompts"
 	"github.com/alexdx2/chronicle-core/headless"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/llm"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
@@ -231,8 +232,8 @@ func (r *fullRun) noteDomain(key string) {
 
 // refusedDomain judges one domain by its stored readings. The domain is
 // refused when no reading of a file the model has read holds a fact the model
-// stated and allEmptyIncomplete or more of its files have been read; the count
-// of those files is returned. Their coverage rows are then removed — none of
+// stated and allEmptyIncomplete or more of its source files (sourceFiles) have
+// been read; the count of the files read is returned. Their coverage rows are then removed — none of
 // them holds a model fact — so the next run sends the files again and the
 // condition persists until the model answers.
 //
@@ -246,10 +247,23 @@ func (r *fullRun) refusedDomain(key string) (int, bool, error) {
 		return 0, false, err
 	}
 	read, err := r.readByModel(key)
-	if err != nil || len(read) < allEmptyIncomplete {
+	if err != nil || sourceFiles(read) < allEmptyIncomplete {
 		return 0, false, err
 	}
 	return len(read), true, st.DeleteCoverageOf(key, scanExtractorID, read)
+}
+
+// sourceFiles counts the files that are not data or documents (lexicon non_code_exts). A manifest or a configuration
+// document is read by the model too, and "nothing to state" is its expected answer: a repository of deployment
+// manifests is not a silent model, so only source files count towards allEmptyIncomplete.
+func sourceFiles(files []string) int {
+	lx, n := lexicon.Default(), 0
+	for _, f := range files {
+		if !lx.NonCodeExt(f) {
+			n++
+		}
+	}
+	return n
 }
 
 // finish fills the report's closing fields from what the run accumulated. A

@@ -464,6 +464,8 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 		return res, fmt.Errorf("scan: profile file: %w", err)
 	}
 	res.Limitations = append(res.Limitations, checkLims...)
+	res.QualityWarnings = append(res.QualityWarnings, stage.qualityWarnings()...)
+	res.QualityWarnings = append(res.QualityWarnings, checkQualityWarnings(checks)...)
 	if res.SnapshotID, err = res.Files.ContentID(); err != nil {
 		return res, fmt.Errorf("scan: snapshot id: %w", err)
 	}

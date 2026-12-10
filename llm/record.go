@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"github.com/alexdx2/chronicle-core/graph/prompts"
 )
@@ -27,7 +28,9 @@ import (
 //
 // Replay (fake:<dir>) looks a request up by hash first, so a run that sends the
 // very same prompts gets the very same answers, retries and failures included;
-// a prompt that changed falls back to the per-file answer.
+// a prompt that changed falls back to the per-file answer. A request with no key
+// (the profile request) whose prompt changed gets the recording's keyless answers
+// in the order they were recorded.
 
 // recorded is one by-hash file.
 type recorded struct {
@@ -39,6 +42,9 @@ type recorded struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	// Key is the per-file key of the request, for people reading the directory.
 	Key string `json:"key,omitempty"`
+	// Seq is the number of the call within its recorder (1, 2, ...): the order of two answers written in the
+	// same instant.
+	Seq int64 `json:"seq,omitempty"`
 }
 
 // recordMeta is _meta.json.
@@ -60,6 +66,7 @@ func PromptSHA() string {
 type recordBackend struct {
 	dir   string
 	inner Backend
+	seq   atomic.Int64
 }
 
 // NewRecorder wraps inner so that every call is saved under dir.
@@ -94,7 +101,7 @@ func (r *recordBackend) Complete(ctx context.Context, req Request) (Response, er
 	if ctx.Err() != nil {
 		return resp, err // a cancelled call says nothing about the model
 	}
-	rec := recorded{Text: resp.Text, Model: resp.Model, Usage: resp.Usage, Key: fixtureKey(req)}
+	rec := recorded{Text: resp.Text, Model: resp.Model, Usage: resp.Usage, Key: fixtureKey(req), Seq: r.seq.Add(1)}
 	if err != nil {
 		rec.Error = err.Error()
 		rec.Truncated = errors.Is(err, ErrTruncated)
