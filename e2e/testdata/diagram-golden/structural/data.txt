@@ -1,5 +1,5 @@
 # Data Models — tom-and-jerry
-level: data · domain: tom-and-jerry · 4 groups · 9 nodes · 2 arrows · 61 hidden
+level: data · domain: tom-and-jerry · 4 groups · 9 nodes · 2 arrows · 62 hidden
 
 ## arena-api (service) — 1 model
 - BattleEvent [model]
@@ -33,6 +33,7 @@ level: data · domain: tom-and-jerry · 4 groups · 9 nodes · 2 arrows · 61 hi
 - 2 actor — declared: Player, Spectator
 - 1 file — filter:layers: package
 - 1 broker — filter:layers: kafka
+- 1 external_system — address only: notifications
 - 1 product — declared: tom-and-jerry-arena
 
 ---- mermaid ----
@@ -57,4 +58,4 @@ subgraph owner_unknown["owner unknown (no service owns these)"]
 end
 catweapon -->|"refs"| cat
 trap -->|"refs"| mouse
-%% hidden: 18 provider (filter:layers), 13 package (filter:layers), 13 endpoint (filter:layers), 4 controller (filter:layers), 4 module (filter:layers), 2 topic (filter:layers: battle-queue, battle-results), 2 service (filter:layers: scoreboardapi, spectators-api), 2 actor (declared: Player, Spectator), 1 file (filter:layers: package), 1 broker (filter:layers: kafka), 1 product (declared: tom-and-jerry-arena)
+%% hidden: 18 provider (filter:layers), 13 package (filter:layers), 13 endpoint (filter:layers), 4 controller (filter:layers), 4 module (filter:layers), 2 topic (filter:layers: battle-queue, battle-results), 2 service (filter:layers: scoreboardapi, spectators-api), 2 actor (declared: Player, Spectator), 1 file (filter:layers: package), 1 broker (filter:layers: kafka), 1 external_system (address only: notifications), 1 product (declared: tom-and-jerry-arena)

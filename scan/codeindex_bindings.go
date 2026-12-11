@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/alexdx2/chronicle-core/addrname"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
@@ -56,6 +57,20 @@ type bindCollector struct {
 	dotenv  map[string]map[string]string
 	seen    map[string]bool
 	tracked map[string]bool // the files in scope: nothing else is read for a value
+	// consumed are the env files a unit pulled in by reference: their rows are that unit's bindings, and
+	// are not read again as an address table.
+	consumed map[string]bool
+	// tables are the config maps no workload references, read once every unit is declared: a name that says which
+	// unit a table is the table of is known only then (nameTables).
+	tables []pendingTable
+}
+
+// pendingTable is the address table of one config map object whose rows wait for a unit.
+type pendingTable struct {
+	d       *bindDoc
+	m       *yaml.Node
+	name    string
+	entries []envEntry
 }
 
 // dotenvNames are the interpolation files of a directory, strongest first. A
@@ -65,7 +80,7 @@ var dotenvNames = []string{".env", ".env.defaults", ".env.example", ".env.dist"}
 
 // collectBindings reads the deploy documents among files (repo-relative, tracked, sorted).
 func collectBindings(t *graph.ConfigHosts, root string, files []string) {
-	c := &bindCollector{t: t, root: root, dotenv: map[string]map[string]string{}, seen: map[string]bool{}, tracked: map[string]bool{},
+	c := &bindCollector{t: t, root: root, dotenv: map[string]map[string]string{}, seen: map[string]bool{}, tracked: map[string]bool{}, consumed: map[string]bool{},
 		idx: bindIndex{imageOfKey: map[string]string{}, imageOfDir: map[string]string{}, workload: map[string]string{}, configMap: map[string]string{}, chart: map[string]string{}}}
 	var tf []string
 	for _, p := range files {
@@ -95,6 +110,9 @@ func collectBindings(t *graph.ConfigHosts, root string, files []string) {
 	if len(tf) > 0 {
 		collectTerraformBindings(c, tf)
 	}
+	c.envTables(files)
+	c.declareUnits()
+	c.nameTables()
 }
 
 // skipDeployPath: CI, template sources, dependencies and tests hold no deploy document.
@@ -122,6 +140,15 @@ func mayBindEnv(p string, body []byte) bool {
 			return true
 		}
 	}
+	// a document that declares units, or an address table, without any environment
+	for _, list := range [][]string{lx.DeployEnvForms.TableKinds, lx.DeployUnitKeys.WorkloadKinds, lx.DeployUnitKeys.ServiceKinds,
+		lx.DeployUnitKeys.IngressKinds, lx.DeployUnitKeys.Collections} {
+		for _, k := range list {
+			if bytes.Contains(body, []byte(k)) {
+				return true
+			}
+		}
+	}
 	return isChart
 }
 
@@ -144,6 +171,12 @@ func (c *bindCollector) addDocs(p string, body []byte) {
 			continue
 		}
 		d := &bindDoc{file: p, dir: path.Dir(p), env: deployEnvOf(p), raw: lines, root: root}
+		if d.env == "base" {
+			// the path states no environment: the object's own namespace may (W13b part 5, D3)
+			if e := addrname.EnvOfNamespace(namespaceOf(root)); e != "" {
+				d.env = e
+			}
+		}
 		if k := mapScalar(root, "kind"); k != "" && lexicon.Default().DeployUnitWord("workload_kinds", k) {
 			d.kind = k
 		}
@@ -152,46 +185,20 @@ func (c *bindCollector) addDocs(p string, body []byte) {
 	}
 }
 
-// deployEnvOf is the environment a deploy file states: the directory under one of env_dirs, else
-// the one word of a file named for a kind of document (values-prod.yaml, compose.override.yml),
-// else "base".
-func deployEnvOf(p string) string {
-	lx := lexicon.Default()
-	segs := strings.Split(path.Dir(p), "/")
-	for i, s := range segs {
-		if lx.DeployWord("env_dirs", s) && i+1 < len(segs) {
-			return strings.ToLower(segs[i+1])
+// namespaceOf is the namespace an object writes for itself, under the first key of the lexicon's namespace_keys
+// that gives one; "" when it writes none.
+func namespaceOf(root *yaml.Node) string {
+	for _, k := range lexicon.Default().DeployEnvForms.NamespaceKeys {
+		if v := dotted(root, k); v != "" {
+			return v
 		}
 	}
-	return envWordOfFile(path.Base(p))
+	return ""
 }
 
-// envWordOfFile: the file name without its extensions, split at - _ . ; when it holds a word that
-// names a kind of document (values, compose, kustomization) and exactly one other word, that word
-// is the environment.
-func envWordOfFile(base string) string {
-	lx := lexicon.Default()
-	stem := strings.ToLower(base)
-	for _, ext := range []string{".yaml", ".yml", ".json", ".tfvars", ".tf"} {
-		stem = strings.TrimSuffix(stem, ext)
-	}
-	words := strings.FieldsFunc(stem, func(r rune) bool { return r == '-' || r == '_' || r == '.' })
-	kind, other := 0, []string{}
-	for _, w := range words {
-		if lx.DeployWord("env_ignore_words", w) {
-			kind++
-		} else {
-			other = append(other, w)
-		}
-	}
-	if kind == 0 || len(other) != 1 {
-		return "base"
-	}
-	if r, ok := lx.DeployEnvForms.EnvWords[other[0]]; ok {
-		return r
-	}
-	return other[0]
-}
+// deployEnvOf is the environment a deploy file states by its path (addrname.EnvOfPath, the one rule
+// the graph asks for the repository's own configuration files too).
+func deployEnvOf(p string) string { return addrname.EnvOfPath(p) }
 
 // ---- YAML helpers -------------------------------------------------------------------------
 
@@ -437,6 +444,25 @@ func (c *bindCollector) imageOnly(m *yaml.Node, dir string, withBuild bool) stri
 		return ""
 	}
 	// no image: the unit is built from a directory, and goes by that directory's name
+	if ctx := buildContextOf(m); ctx != "" {
+		name := path.Base(path.Clean(path.Join(dir, ctx)))
+		if name == "." || name == "/" {
+			name = filepath.Base(c.root)
+		}
+		name = strings.ToLower(name)
+		// the directory the deployment documents are kept in is where the author keeps them, not a name the
+		// author gave anything (W13b part 5, D1): a context that is that directory names nothing
+		if lexicon.Default().DeployWord("deploy_dirs", name) {
+			return ""
+		}
+		return name
+	}
+	return ""
+}
+
+// buildContextOf is the build context a mapping states, as written: the first of the lexicon's build keys that gives
+// a path (a scalar, or the `context` of a mapping). "" when it states none, or one that is a template or a URL.
+func buildContextOf(m *yaml.Node) string {
 	for _, k := range lexicon.Default().DeployUnitKeys.Build {
 		n, _ := dottedNode(m, k)
 		if n == nil {
@@ -452,13 +478,19 @@ func (c *bindCollector) imageOnly(m *yaml.Node, dir string, withBuild bool) stri
 		if ctx == "" || strings.ContainsAny(ctx, "{$}") || strings.Contains(ctx, "://") {
 			continue
 		}
-		name := path.Base(path.Clean(path.Join(dir, ctx)))
-		if name == "." || name == "/" {
-			name = filepath.Base(c.root)
-		}
-		return strings.ToLower(name)
+		return ctx
 	}
 	return ""
+}
+
+// runsSomething says a mapping states an image or a build: whatever its name, it runs.
+func runsSomething(m *yaml.Node) bool {
+	for _, k := range lexicon.Default().DeployUnitKeys.Image {
+		if n, _ := dottedNode(m, k); n != nil && n.Kind == yaml.ScalarNode && imageUnit(n.Value) != "" {
+			return true
+		}
+	}
+	return buildContextOf(m) != ""
 }
 
 // rootUnit is the unit the root mapping of a document names for itself: an image, else a name.
@@ -541,6 +573,8 @@ func (c *bindCollector) walkDoc(d *bindDoc) {
 					c.emit(d, n, c.generatorKey(n), c.entriesOf(p[1]))
 				case lx.DeployWord("env_file_keys", k):
 					c.emit(d, n, c.generatorKey(n, key), c.envFileEntries(d, p[1]))
+				case lx.DeployWord("table_keys", k) && top && lx.DeployWord("table_kinds", mapScalar(d.root, "kind")):
+					c.emit(d, n, tableKey+d.name, c.entriesOf(p[1]))
 				}
 				walk(p[1], k, false)
 			}
@@ -637,23 +671,36 @@ func (c *bindCollector) envFileEntries(d *bindDoc, v *yaml.Node) []envEntry {
 	var out []envEntry
 	for _, n := range names {
 		rel := path.Clean(path.Join(d.dir, n))
-		body, ok := readSmall(c.root, rel)
-		if !ok {
+		if !c.tracked[rel] {
+			if _, ok := readSmall(c.root, rel); ok {
+				c.t.NoteSkip(rel, graph.CodeBindUntrackedEnv, "an untracked env file differs per machine: its values are not read")
+			}
 			continue
 		}
-		lines := strings.Split(string(body), "\n")
-		for i, l := range lines {
-			t := strings.TrimSpace(strings.TrimSuffix(l, "\r"))
-			if t == "" || strings.HasPrefix(t, "#") {
-				continue
-			}
-			t = strings.TrimPrefix(t, "export ")
-			j := strings.IndexByte(t, '=')
-			if j <= 0 {
-				continue
-			}
-			out = append(out, envEntry{name: strings.TrimSpace(t[:j]), value: t[j+1:], file: rel, line: i + 1, text: t})
+		c.consumed[rel] = true
+		out = append(out, c.dotenvEntries(rel)...)
+	}
+	return out
+}
+
+// dotenvEntries reads the NAME=value lines of an env file: each row with its file, line and text.
+func (c *bindCollector) dotenvEntries(rel string) []envEntry {
+	body, ok := readSmall(c.root, rel)
+	if !ok {
+		return nil
+	}
+	var out []envEntry
+	for i, l := range strings.Split(string(body), "\n") {
+		t := strings.TrimSpace(strings.TrimSuffix(l, "\r"))
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
 		}
+		t = strings.TrimPrefix(t, "export ")
+		j := strings.IndexByte(t, '=')
+		if j <= 0 {
+			continue
+		}
+		out = append(out, envEntry{name: strings.TrimSpace(t[:j]), value: t[j+1:], file: rel, line: i + 1, text: t})
 	}
 	return out
 }
@@ -702,18 +749,33 @@ func (c *bindCollector) emit(d *bindDoc, m *yaml.Node, key string, entries []env
 		return
 	}
 	var unit unitRef
-	if strings.HasPrefix(key, "\x00cm:") {
+	switch {
+	case strings.HasPrefix(key, "\x00cm:"):
 		name := strings.TrimPrefix(key, "\x00cm:")
 		unit = unitRef{name: strings.ToLower(name), node: nil}
 		if u := c.idx.configMap[name]; u != "" {
 			unit.name = u
 		}
-	} else {
+	case strings.HasPrefix(key, tableKey):
+		// an address table: a unit that pulls it in by name owns its rows, else nobody does
+		name := strings.TrimPrefix(key, tableKey)
+		if u := c.idx.configMap[name]; u != "" {
+			unit = unitRef{name: u}
+		} else if name != "" {
+			// a config map nobody references: its own name may still say whose it is, once every unit is
+			// declared (nameTables)
+			c.tables = append(c.tables, pendingTable{d: d, m: m, name: name, entries: entries})
+			return
+		}
+	default:
 		unit = c.unitOf(d, m, key)
 	}
-	if unit.name == "" {
-		return
-	}
+	c.emitFor(d, unit, entries)
+}
+
+// emitFor writes the rows of entries as the bindings of unit (none: of the document).
+func (c *bindCollector) emitFor(d *bindDoc, unit unitRef, entries []envEntry) {
+	noUnit := unit.name == ""
 	vars := c.varsOf(d.dir)
 	for _, e := range entries {
 		resolved := interpolate(e.value, vars)
@@ -724,7 +786,9 @@ func (c *bindCollector) emit(d *bindDoc, m *yaml.Node, key string, entries []env
 		} else if e.node != nil {
 			dsite = siteOfNode(d, e.node)
 		}
-		c.t.AddDeployEnv(graph.DeployEnvValue{Unit: unit.name, Var: e.name, Value: strings.TrimSpace(resolved), Site: dsite})
+		if !noUnit {
+			c.t.AddDeployEnv(graph.DeployEnvValue{Unit: unit.name, Var: e.name, Value: strings.TrimSpace(resolved), Site: dsite})
+		}
 		target, ok := bindingTarget(e.name, resolved)
 		if !ok {
 			continue
@@ -736,14 +800,17 @@ func (c *bindCollector) emit(d *bindDoc, m *yaml.Node, key string, entries []env
 			site = siteOfNode(d, e.node)
 		}
 		usite := graph.PrefixSite{File: d.file}
-		if unit.node != nil {
+		switch {
+		case noUnit:
+			usite = graph.PrefixSite{}
+		case unit.node != nil:
 			usite = siteOfNode(d, unit.node)
-		} else {
+		default:
 			usite = c.unitLine(d, unit.name)
 		}
 		target = c.targetUnit(d.dir, target)
 		c.add(graph.EnvBinding{Unit: unit.name, UnitSite: usite, Var: e.name, Value: strings.TrimSpace(e.value), Resolved: resolved,
-			Site: site, Env: d.env, Target: target})
+			Site: site, Env: d.env, Target: target, Origin: graph.BindOriginDeploy, NoUnit: noUnit})
 	}
 }
 
@@ -785,4 +852,87 @@ func (c *bindCollector) add(b graph.EnvBinding) {
 	}
 	c.seen[k] = true
 	c.t.AddBinding(b)
+}
+
+// tableKey marks the owner key of an address table (a config-map style data block): the name that
+// follows is the table's own name, by which a unit may pull it in.
+const tableKey = "\x00tbl:"
+
+// envTables reads the environment files of the deployment directories that no unit pulled in by
+// reference as address tables: their rows bind variables to addresses and name no unit.
+func (c *bindCollector) envTables(files []string) {
+	lx := lexicon.Default()
+	for _, p := range files {
+		if c.consumed[p] || skipDeployPath(p) || !lx.EnvFile(path.Base(p)) || !underDeployDir(p) {
+			continue
+		}
+		d := &bindDoc{file: p, dir: path.Dir(p), env: deployEnvOf(p)}
+		c.emit(d, nil, tableKey, c.dotenvEntries(p))
+	}
+}
+
+// underDeployDir: a directory of the path is one a deployment or an environment lives in.
+func underDeployDir(p string) bool {
+	lx := lexicon.Default()
+	for _, seg := range strings.Split(path.Dir(p), "/") {
+		seg = strings.ToLower(seg)
+		if lx.DeployWord("deploy_dirs", seg) || lx.DeployWord("env_dirs", seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// nameTables reads the address tables (config maps) no workload references, now that every unit is declared (W13b
+// part 5, D2). A table whose own name, without its trailing role words (table_role_words: `wr-scheduling-config`),
+// is the name of exactly one unit the repository's deployment documents declare is that unit's table: its rows are
+// the unit's, written exactly as if a workload had referenced it, and the table has a record of its own
+// (graph.NamedTable, ledger W13-BIND-TABLE-NAMED). A name that fits no unit, or two, leaves the rows on the file.
+func (c *bindCollector) nameTables() {
+	if len(c.tables) == 0 {
+		return
+	}
+	byWords := map[string][]string{}
+	for _, u := range c.t.Units {
+		k := strings.Join(addrname.NameWords(u.Name), "-")
+		if k == "" || inList(byWords[k], u.Name) {
+			continue
+		}
+		byWords[k] = append(byWords[k], u.Name)
+	}
+	for _, pt := range c.tables {
+		matched := map[string]bool{}
+		for _, cand := range tableNameCandidates(pt.name) {
+			for _, n := range byWords[cand] {
+				matched[n] = true
+			}
+		}
+		unit := unitRef{}
+		if len(matched) == 1 {
+			for n := range matched {
+				unit = unitRef{name: n, node: c.docNameNode(pt.d)}
+			}
+		}
+		c.emitFor(pt.d, unit, pt.entries)
+		if unit.name != "" && unit.node != nil {
+			c.t.NamedTables = append(c.t.NamedTables, graph.NamedTable{File: pt.d.file, Line: unit.node.Line, Table: pt.name, Unit: unit.name})
+		}
+	}
+}
+
+// tableNameCandidates are the names a table's name may stand for: its words, then the same without each trailing role
+// word, up to the first word that is none (`wr-scheduling-env-config`: itself, `wr-scheduling-env`,
+// `wr-scheduling`). Words are lower case, joined by "-".
+func tableNameCandidates(name string) []string {
+	lx := lexicon.Default()
+	words := addrname.NameWords(name)
+	var out []string
+	for len(words) > 0 {
+		out = append(out, strings.Join(words, "-"))
+		if !lx.DeployWord("table_role_words", words[len(words)-1]) {
+			break
+		}
+		words = words[:len(words)-1]
+	}
+	return out
 }

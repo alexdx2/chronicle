@@ -90,7 +90,8 @@ func TestOracleCanonicalKeys_FixedPoint(t *testing.T) {
 		// post-pass still materializes its endpoint (Task 5: isExternalHost
 		// only routes dotted, unmatched hosts to the external-only path).
 		"service:external_system:testapp:battle-svc",
-		"contract:endpoint:testapp:post:/status",
+		// (W13b: a reference to a service by its host is keyed by the host)
+		"contract:endpoint:testapp:post-battle-svc:/status",
 		"service:service:testapp:spectators-api",
 		"service:service:testapp:scoreboard-api",
 	} {

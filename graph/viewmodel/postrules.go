@@ -6,6 +6,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/graph/salience"
 	"github.com/alexdx2/chronicle-core/manifestkind"
+	"github.com/alexdx2/chronicle-core/store"
 )
 
 // Post-rules run once the view's cards, frames and arrows exist: they hide
@@ -15,13 +16,14 @@ import (
 // View.Edges — an arrow into a hidden card is not data either.
 
 const (
-	reasonNoFrame    = "no frame"
-	reasonUnowned    = "unowned"
-	reasonBudget     = "budget"
-	reasonDependency = "dependency"
-	reasonDeclared   = "declared"
-	reasonLocalEvent = "local event"
-	reasonNoise      = "noise:identifier"
+	reasonNoFrame     = "no frame"
+	reasonUnowned     = "unowned"
+	reasonBudget      = "budget"
+	reasonDependency  = "dependency"
+	reasonDeclared    = "declared"
+	reasonLocalEvent  = "local event"
+	reasonNoise       = "noise:identifier"
+	reasonAddressOnly = "address only"
 )
 
 // PresetBudget is the number of cards (free nodes, framed members and
@@ -268,4 +270,82 @@ func applyDeclaredProductRule(view *View, declared, keep map[string]bool) {
 		hidden[n.Key] = true
 	}
 	stripEdgesTouching(view, hidden)
+}
+
+// addressOnlyExternals lists the external systems every active edge of which is a BINDS_ADDRESS edge: a system
+// the graph knows only as the value of a binding, an address with no conversation behind it (W13b part 5, B1). An
+// external with no edge at all is not one of them. The test runs on the graph's edges, not the view's, so a preset
+// that filters bindings out reads it the same as one that draws them.
+func addressOnlyExternals(nodes []store.NodeRow, active []store.EdgeRow) map[int64]bool {
+	ext := map[int64]bool{}
+	for i := range nodes {
+		if nodes[i].NodeType == "external_system" {
+			ext[nodes[i].NodeID] = true
+		}
+	}
+	if len(ext) == 0 {
+		return nil
+	}
+	binds, other := map[int64]bool{}, map[int64]bool{}
+	for i := range active {
+		e := &active[i]
+		for _, id := range []int64{e.FromNodeID, e.ToNodeID} {
+			if !ext[id] {
+				continue
+			}
+			if e.EdgeType == "BINDS_ADDRESS" {
+				binds[id] = true
+			} else {
+				other[id] = true
+			}
+		}
+	}
+	out := map[int64]bool{}
+	for id := range binds {
+		if !other[id] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// applyAddressOnlyRule hides, on every preset but C1 (which classifies externals itself), an external system that
+// is only an address. Pinned, focus and path nodes stay.
+func applyAddressOnlyRule(view *View, addressOnly map[string]bool, keep map[string]bool) {
+	if len(addressOnly) == 0 {
+		return
+	}
+	hidden := map[string]bool{}
+	for i := range view.Nodes {
+		n := &view.Nodes[i]
+		if n.Type != "external_system" || keep[n.Key] || n.RenderMode == string(salience.RenderHidden) || !addressOnly[n.Key] {
+			continue
+		}
+		hideNode(n, reasonAddressOnly)
+		hidden[n.Key] = true
+	}
+	stripEdgesTouching(view, hidden)
+}
+
+// dropBindingsBesideCalls removes a BINDS_ADDRESS arrow where a call arrow (edge class sync) joins the same two
+// cards in the same direction: the call is the stronger statement of the same dependency. A binding between two
+// cards with no call between them stays (a dashed arrow, "binds address").
+func dropBindingsBesideCalls(view *View) {
+	calls := map[[2]string]bool{}
+	for _, e := range view.Edges {
+		if e.Kind == "CALLS_SERVICE" || e.Kind == "CALLS_ENDPOINT" {
+			calls[[2]string{e.From, e.To}] = true
+		}
+	}
+	if len(calls) == 0 {
+		return
+	}
+	kept := view.Edges[:0]
+	for _, e := range view.Edges {
+		if e.Kind == "BINDS_ADDRESS" && calls[[2]string{e.From, e.To}] {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	view.Edges = kept
 }

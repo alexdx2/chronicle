@@ -209,6 +209,34 @@ func (g *Graph) detNoteUnresolved(filePath, kind, name string, candidates []stri
 	return &UnresolvedRef{FromFile: filePath, Kind: kind, Target: name, Reason: reason}
 }
 
+// detUnresolvedMark remembers how many refusals the file has, to take back
+// the ones a call made after it (detUnresolvedRollback).
+func (g *Graph) detUnresolvedMark(filePath string) int {
+	if g.det == nil {
+		return 0
+	}
+	return len(g.det.unresolvedByFile[filePath])
+}
+
+// detUnresolvedRollback takes back the refusals noted for the file since the
+// mark: the call they spoke of is kept after all (a reference, W13), so the
+// extraction row must not list it as a name the resolver refused.
+func (g *Graph) detUnresolvedRollback(filePath string, mark int) {
+	if g.det == nil {
+		return
+	}
+	l := g.det.unresolvedByFile[filePath]
+	if len(l) <= mark {
+		return
+	}
+	g.det.unresolvedCount -= len(l) - mark
+	if mark == 0 {
+		delete(g.det.unresolvedByFile, filePath)
+		return
+	}
+	g.det.unresolvedByFile[filePath] = l[:mark]
+}
+
 // detFlush writes the deterministic outputs: the unresolved list onto each
 // extraction row's metadata, and the evidence ids / counts onto the result.
 func (g *Graph) detFlush(result *ResolveExtractionsResult) error {

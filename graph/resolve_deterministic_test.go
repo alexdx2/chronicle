@@ -24,7 +24,7 @@ const (
 	snapController     = "code:controller:" + snapshotDomain + ":src/tom-controller"
 	snapService        = "code:provider:" + snapshotDomain + ":src/tom-service"
 	snapArmEndpoint    = "contract:endpoint:" + snapshotDomain + ":post:/tom/arm"
-	snapStatusEndpoint = "contract:endpoint:" + snapshotDomain + ":get:/jerry/status"
+	snapStatusEndpoint = "contract:endpoint:" + snapshotDomain + ":get-jerry-api:/jerry/status" // a reference is keyed by its addressee (W13b)
 	snapSpikeEndpoint  = "contract:endpoint:" + snapshotDomain + ":put:/spike/deploy"
 	snapRepository     = "code:provider:" + snapshotDomain + ":src/tom-repository"
 	snapCatModel       = "data:model:" + snapshotDomain + ":cat"
@@ -570,11 +570,14 @@ func TestResolveDeterministic_NoPhantomExternalEndpoint(t *testing.T) {
 		t.Fatalf("ResolveExtractionsWithOptions: %v", err)
 	}
 
-	if _, err := g.Store().GetNodeIDByKey(snapStatusEndpoint); err == nil {
-		t.Errorf("http_call materialized the phantom endpoint node %s", snapStatusEndpoint)
-	}
-	if _, err := g.Store().GetEdgeByKey(snapController + "->" + snapStatusEndpoint + ":CALLS_ENDPOINT"); err == nil {
-		t.Errorf("http_call linked a CALLS_ENDPOINT edge to a node nothing exposes")
+	// neither the reference's key (with its addressee) nor the key of the path alone
+	for _, key := range []string{snapStatusEndpoint, "contract:endpoint:" + snapshotDomain + ":get:/jerry/status"} {
+		if _, err := g.Store().GetNodeIDByKey(key); err == nil {
+			t.Errorf("http_call materialized the phantom endpoint node %s", key)
+		}
+		if _, err := g.Store().GetEdgeByKey(snapController + "->" + key + ":CALLS_ENDPOINT"); err == nil {
+			t.Errorf("http_call linked a CALLS_ENDPOINT edge to %s, a node nothing exposes", key)
+		}
 	}
 	var sawPath bool
 	for _, u := range result.Unresolved {

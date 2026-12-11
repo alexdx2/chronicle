@@ -250,12 +250,25 @@ func parseEnvDefaults(t *graph.ConfigHosts, file string, body []byte) {
 			}
 		}
 		rest := win[m[1]:]
+		// One read, one default: the text a read's default is looked for in ends where the next read begins,
+		// on the same line or the one after it.
+		if next := envReadRe.FindStringIndex(rest); next != nil {
+			rest = rest[:next[0]]
+		}
+		// A read that has a literal after it on its own line has its default there: the next line is another
+		// setting (`clientId: process.env.CLIENT_ID ?? "web",` over `redirectUri: "https://..."`). The line
+		// after is asked only for a default wrapped onto it.
+		if m[1] <= len(l) {
+			if own := win[m[1]:len(l)]; len(own) < len(rest) && plainLitRe.MatchString(own) {
+				rest = own
+			}
+		}
 		if channelEnvNameRe.MatchString(name) {
 			// ORDERS_TOPIC = os.getenv("ORDERS_TOPIC", "orders"): the default is the channel
 			if lit := plainLitRe.FindStringSubmatch(rest); lit != nil && !strings.Contains(lit[1], "://") {
 				t.Add(name, lit[1], file)
 				if a := assignedNameRe.FindStringSubmatch(l); a != nil && a[1] != name && channelEnvNameRe.MatchString(a[1]) {
-					t.Add(a[1], lit[1], file)
+					t.AddAlias(a[1], name, lit[1], file)
 				}
 				continue
 			}
@@ -265,7 +278,7 @@ func parseEnvDefaults(t *graph.ConfigHosts, file string, body []byte) {
 			// CATALOG_API_URL = os.getenv("x", "http://..."): the constant the
 			// rest of the code uses is a name for the same address
 			if a := assignedNameRe.FindStringSubmatch(l); a != nil && a[1] != name && addressNameRe.MatchString(a[1]) {
-				t.Add(a[1], u[1], file)
+				t.AddAlias(a[1], name, u[1], file)
 			}
 		}
 	}

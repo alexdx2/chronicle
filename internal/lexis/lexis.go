@@ -151,7 +151,8 @@ type Scope struct {
 	Kind       ScopeKind
 	Name       string
 	Params     []string
-	Line       int // line of the declaration's name (or opener)
+	Ctor       []string // a type scope: the parameters of its primary constructor, `class A(val x: T)` (absent when the type has none)
+	Line       int      // line of the declaration's name (or opener)
 	EndLine    int
 	BodyLess   bool // a method declaration with no body (interface member, abstract method)
 	Interface  bool // a type scope that holds only declarations (interface, protocol, trait, abstract class)

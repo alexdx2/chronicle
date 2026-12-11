@@ -163,8 +163,15 @@ func TestBadPrefixValue(t *testing.T) {
 	for _, v := range []string{"${base}", "VOICE_BASE", "/:", "process.env.PFX"} {
 		c.AddRoutePrefix(RoutePrefix{Framework: "node", Layer: RouteLayerMount, Files: []string{"src/a.ts"}, Prefix: v})
 	}
-	if len(c.RoutePrefixes) != 0 {
-		t.Fatalf("a non-literal was recorded as a prefix: %+v", c.RoutePrefixes)
+	// an expression is kept as the expression the composer settles (W13b part 3), never as a prefix value;
+	// a malformed literal ("/:") is dropped
+	if len(c.RoutePrefixes) != 3 {
+		t.Fatalf("expressions are kept as expressions, the malformed literal is not: %+v", c.RoutePrefixes)
+	}
+	for _, rp := range c.RoutePrefixes {
+		if rp.Prefix != "" || rp.Expr == "" {
+			t.Fatalf("a non-literal was recorded as a prefix value: %+v", rp)
+		}
 	}
 	if len(c.RouteNotes) != 4 {
 		t.Fatalf("each refusal has a note, got %d: %+v", len(c.RouteNotes), c.RouteNotes)

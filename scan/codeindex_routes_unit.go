@@ -221,8 +221,20 @@ func (b *routeBuilder) unitCalls(rf *routeFile) {
 				continue
 			}
 			g := unitGlobal{dir: appRootDir(rf.path), file: rf.path, site: rf.site(c.Line), row: row}
+			if len(c.Callee) >= 2 {
+				g.recv = c.Callee[0]
+			}
+			for _, as := range rf.f.Assigns {
+				if as.ExprOff <= c.Off && c.Off < as.ExprOff+len(as.Expr) {
+					g.bound = true
+				}
+			}
 			if v, interp, ok := rf.strOf(c.Args[0]); ok && !interp {
 				g.prefix, g.ok = v, true
+			} else if exprLike(c.Args[0].Text) {
+				// an expression: kept as one, the composer settles it with the repository's values (W13b part 3)
+				b.note(rf.path, row.Name+" argument "+strings.TrimSpace(c.Args[0].Text)+" is not a literal; its value is read from the repository's values")
+				g.expr = strings.TrimSpace(c.Args[0].Text)
 			} else {
 				b.note(rf.path, row.Name+" argument "+strings.TrimSpace(c.Args[0].Text)+" is not a literal; no prefix applied")
 				continue
@@ -267,7 +279,10 @@ func (b *routeBuilder) unitCalls(rf *routeFile) {
 		for _, m := range re.FindAllStringSubmatchIndex(masked, -1) {
 			line := 1 + strings.Count(masked[:m[0]], "\n")
 			if m[4] < 0 {
-				b.note(rf.path, row.Key+" is not a literal; no prefix applied")
+				b.note(rf.path, row.Key+" is not a literal; its value is read from the repository's values")
+				if m[6] >= 0 {
+					b.unitFiles = append(b.unitFiles, unitFilePrefix{dir: path.Dir(rf.path), expr: strings.TrimSpace(masked[m[6]:m[7]]), site: rf.site(line), row: row})
+				}
 				continue
 			}
 			b.unitFiles = append(b.unitFiles, unitFilePrefix{dir: path.Dir(rf.path), prefix: masked[m[4]:m[5]], site: rf.site(line), row: row})
@@ -278,6 +293,7 @@ func (b *routeBuilder) unitCalls(rf *routeFile) {
 type unitFilePrefix struct {
 	dir    string
 	prefix string
+	expr   string // the expression the prefix is configured by, when it is not a literal
 	site   graph.PrefixSite
 	row    lexicon.UnitFile
 }
@@ -432,10 +448,11 @@ var placeholderRe2 = regexp.MustCompile(`\$\{\s*([A-Za-z0-9_.\-]+)\s*(?::[^}]*)?
 func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, modFiles map[string][]string, moduleDir func(string) string) {
 	// a prefix written in code no entry point reaches applies to nothing (spec W10 D5): dropped when it is the only
 	// prefix its application shows; several different ones stay, the ambiguity rule decides
+	b.keepConfiguringExprs()
 	var live []unitGlobal
 	distinct := map[string]bool{}
 	for _, g := range b.globals {
-		distinct[g.prefix] = true
+		distinct[g.prefix+"\x00"+g.expr] = true
 	}
 	for _, g := range b.globals {
 		if ok, why := b.m.Reach.At(g.file, g.site.Line); !ok && len(distinct) == 1 {
@@ -491,9 +508,12 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 				continue
 			}
 			val, resolved := resolvePropValue(v.value)
-			if !resolved {
-				t.NoteRoute(row.Framework, v.site.File, "the value of "+row.Keys[0]+" ("+v.value+") cannot be resolved; no prefix applied")
-				continue
+			expr := ""
+			if !resolved || val == "" && strings.Contains(v.value, "${") {
+				// a value the properties alone do not give (another property, an environment read with no default or an empty
+				// one): kept as the expression, the composer settles it with the repository's values (W13b part 3)
+				t.NoteRoute(row.Framework, v.site.File, "the value of "+row.Keys[0]+" ("+v.value+") is not a literal; it is read from the repository's values")
+				val, expr = "", v.value
 			}
 			fl := engineOf(m, row.Exts)
 			if len(fl) == 0 {
@@ -502,7 +522,10 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 			if len(row.OnlyFiles) > 0 && !hasKey(row.OnlyFiles, path.Base(v.site.File)) {
 				continue
 			}
-			rp := graph.RoutePrefix{Framework: row.Framework, Layer: routeLayer(row.Layer), Files: fl, Prefix: val, Sites: []graph.PrefixSite{v.site}}
+			rp := graph.RoutePrefix{Framework: row.Framework, Layer: routeLayer(row.Layer), Files: fl, Prefix: val, Expr: expr, Sites: []graph.PrefixSite{v.site}}
+			if expr != "" {
+				rp.Refs = propRefs(props, m, expr, 0)
+			}
 			if len(row.OnlyAnnots) > 0 {
 				rp.Files = b.filesWithAnnot(fl, row.OnlyAnnots)
 				if len(rp.Files) == 0 {
@@ -548,13 +571,16 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 	// annotation prefixes (application path), beaten by a servlet table row
 	servlet := b.servletApp(root, files, moduleDir)
 	byModule := map[string][]valued{}
+	openApp := map[string][]valued{}        // the application paths that are expressions no constant gives
 	rowOf := map[string]lexicon.UnitAnnot{} // the annotation row a module's application path came from
 	for _, a := range b.appPaths {
 		v := a.path.Text
 		if a.path.Expr {
 			c, ok := constOf(b, a.path.Text)
 			if !ok {
-				t.NoteRoute(a.row.Framework, a.site.File, "@"+a.row.Name+"("+a.path.Text+") is not a literal; no prefix applied")
+				t.NoteRoute(a.row.Framework, a.site.File, "@"+a.row.Name+"("+a.path.Text+") is not a literal; its value is read from the repository's values")
+				openApp[a.module] = append(openApp[a.module], valued{a.path.Text, a.site})
+				rowOf[a.module] = a.row
 				continue
 			}
 			v = c
@@ -584,25 +610,54 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 		t.AddRoutePrefix(graph.RoutePrefix{Framework: rowOf[m].Framework, Layer: routeLayer(rowOf[m].Layer), Files: fl, Prefix: v.value, Sites: []graph.PrefixSite{v.site}})
 		b.contextRoot(t, root, files, m, fl, moduleDir)
 	}
+	// an application path written as an expression nothing in the code gives: the prefix is configured, its value is not known here
+	for _, m := range sortedMapKeys(openApp) {
+		if _, has := byModule[m]; has {
+			continue
+		}
+		v, ok, amb := uniqueValue(openApp[m])
+		if amb || !ok {
+			continue
+		}
+		fl := b.filesImporting(engineOf(m, rowOf[m].Exts), up.ContainerImports)
+		if len(fl) == 0 {
+			continue
+		}
+		t.AddRoutePrefix(graph.RoutePrefix{Framework: rowOf[m].Framework, Layer: routeLayer(rowOf[m].Layer), Files: fl, Expr: v.value, Sites: []graph.PrefixSite{v.site}})
+	}
 	// global prefixes
 	byDir := map[string][]unitGlobal{}
 	for _, g := range b.globals {
 		byDir[g.dir] = append(byDir[g.dir], g)
 	}
 	for _, dir := range sortedMapKeys(byDir) {
-		gs := byDir[dir]
-		amb := false
-		for _, g := range gs[1:] {
-			if g.prefix != gs[0].prefix {
-				amb = true
+		// the literal prefixes and the expressions are two sets: the literals decide as before, the expressions
+		// are carried beside them (the composer settles them; a literal never loses to one it cannot read)
+		var lits, exprs []unitGlobal
+		for _, g := range byDir[dir] {
+			if g.expr != "" {
+				exprs = append(exprs, g)
+			} else {
+				lits = append(lits, g)
 			}
 		}
-		if amb {
-			t.NoteRoute(gs[0].row.Framework, dir, "two different "+gs[0].row.Name+" values for one application; no prefix applied")
-			continue
+		for _, gs := range [][]unitGlobal{lits, exprs} {
+			if len(gs) == 0 {
+				continue
+			}
+			amb := false
+			for _, g := range gs[1:] {
+				if g.prefix != gs[0].prefix || g.expr != gs[0].expr {
+					amb = true
+				}
+			}
+			if amb {
+				t.NoteRoute(gs[0].row.Framework, dir, "two different "+gs[0].row.Name+" values for one application; no prefix applied")
+				continue
+			}
+			t.AddRoutePrefix(graph.RoutePrefix{Framework: gs[0].row.Framework, Layer: routeLayer(gs[0].row.Layer), Dir: dir, Exts: gs[0].row.Exts,
+				Prefix: gs[0].prefix, Expr: gs[0].expr, Exclude: gs[0].exclude, Sites: []graph.PrefixSite{gs[0].site}})
 		}
-		t.AddRoutePrefix(graph.RoutePrefix{Framework: gs[0].row.Framework, Layer: routeLayer(gs[0].row.Layer), Dir: dir, Exts: gs[0].row.Exts,
-			Prefix: gs[0].prefix, Exclude: gs[0].exclude, Sites: []graph.PrefixSite{gs[0].site}})
 	}
 	// versions per controller file
 	byFile := map[string][]ctrlVersion{}
@@ -648,7 +703,7 @@ func (b *routeBuilder) units(t *graph.ConfigHosts, root string, files []string, 
 	}
 	for _, uf := range b.unitFiles {
 		t.AddRoutePrefix(graph.RoutePrefix{Framework: uf.row.Framework, Layer: routeLayer(uf.row.Layer), Dir: uf.dir, Exts: uf.row.Exts,
-			Only: uf.row.Only, Prefix: uf.prefix, Sites: []graph.PrefixSite{uf.site}})
+			Only: uf.row.Only, Prefix: uf.prefix, Expr: uf.expr, Sites: []graph.PrefixSite{uf.site}})
 	}
 }
 
@@ -867,4 +922,93 @@ func (b *routeBuilder) contextRoot(t *graph.ConfigHosts, root string, files []st
 		}
 		t.AddRoutePrefix(graph.RoutePrefix{Framework: cr.Framework, Layer: graph.RouteLayerContext, Files: fl, Prefix: "/" + src[m[2]:m[3]], Sites: []graph.PrefixSite{siteAt(routeScanFile{path: p, raw: src}, m[0])}})
 	}
+}
+
+// propRefs reads the properties of a module's configuration an expression names (`${key}` or `${key:default}`),
+// and the ones their values name in turn: what the composer needs to settle the expression (W13b part 3).
+func propRefs(props []roProp, module, text string, depth int) []graph.RouteProp {
+	if depth > 4 {
+		return nil
+	}
+	var out []graph.RouteProp
+	seen := map[string]bool{}
+	for _, k := range placeholderRe2.FindAllStringSubmatch(text, -1) {
+		if seen[k[1]] {
+			continue
+		}
+		seen[k[1]] = true
+		v, ok, _ := uniqueValue(propsOf(props, module, k[1]))
+		if !ok {
+			continue
+		}
+		out = append(out, graph.RouteProp{File: v.site.File, Key: k[1], Value: v.value, Site: v.site})
+		out = append(out, propRefs(props, module, v.value, depth+1)...)
+	}
+	return out
+}
+
+// exprLike says the text of an argument reads as an expression a value can be found for (a name, a member, a call, a
+// template), not a number, a flag or a block.
+func exprLike(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" || isNumberText(t) {
+		return false
+	}
+	lx := lexicon.Default()
+	if lx.LiteralWord(t) || lx.LiteralWord(strings.ToLower(t)) || lx.IsSelfWord(t) {
+		return false
+	}
+	c := t[0]
+	return c == '_' || c == '$' || c == '`' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// keepConfiguringExprs drops the prefixes that are only an expression (nothing literal to read) when the call is not a
+// configuration of the application: the call is the value of an assignment, it is a function the repository declares,
+// or its receiver is not an object the unit registers routes on while other objects are (W13b: an expression is
+// settled with the repository's values, so it must not be taken from a call that merely shares a word with a prefix call).
+func (b *routeBuilder) keepConfiguringExprs() {
+	recvs := map[string]map[string]bool{}
+	for _, s := range b.m.Sites {
+		rf := b.files[s.File]
+		if rf == nil {
+			continue
+		}
+		d := appRootDir(s.File)
+		for _, c := range rf.f.Calls {
+			if c.Decl || c.Line != s.Line {
+				continue
+			}
+			cc := c
+			for i := 0; cc.Chained && cc.Recv >= 0 && cc.Recv < len(rf.f.Calls) && i < 32; i++ {
+				cc = rf.f.Calls[cc.Recv]
+			}
+			if len(cc.Callee) >= 2 {
+				if recvs[d] == nil {
+					recvs[d] = map[string]bool{}
+				}
+				recvs[d][cc.Callee[0]] = true
+			}
+		}
+	}
+	var out []unitGlobal
+	for _, g := range b.globals {
+		if g.expr != "" {
+			why := ""
+			switch {
+			case g.bound:
+				why = "the call builds a value that is assigned"
+			case len(b.funcDecls[g.row.Name]) > 0:
+				why = g.row.Name + " is a function the repository declares"
+			case g.recv != "" && len(recvs[g.dir]) > 0 && !recvs[g.dir][g.recv]:
+				why = g.recv + " is no object the unit registers its routes on"
+			}
+			if why != "" {
+				b.m.Ledger = append(b.m.Ledger, graph.RouteLedger{File: g.file, Line: g.site.Line, Text: g.site.Text, Code: graph.CodeUnitCallSkip,
+					Detail: g.row.Name + " is no application-wide prefix here: " + why})
+				continue
+			}
+		}
+		out = append(out, g)
+	}
+	b.globals = out
 }

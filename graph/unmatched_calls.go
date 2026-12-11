@@ -3,7 +3,6 @@ package graph
 import (
 	"encoding/json"
 	"path"
-	"regexp"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -46,27 +45,25 @@ type pendingCall struct {
 	// viaEntry: the call is already an edge to the service that serves the
 	// page (the web entry point); it is not an outbound call.
 	viaEntry bool
+	// reference: the base address of the call is a name nothing in the
+	// repository binds (W13): the path is the caller's statement "I request
+	// METHOD path", never a route of this repository, whatever it serves.
+	reference bool
+	// addressee is who a reference is addressed to as the code writes it (the
+	// literal host, else the name its base address is read from); "" for a call
+	// that writes a path only. It is part of the key of the reference (referenceKey).
+	addressee string
 	// fact is the fact the call came from (ledger).
 	fact Fact
 }
 
-var (
-	uuidSegRe   = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	digitsSegRe = regexp.MustCompile(`^\d+$`)
-	hexSegRe    = regexp.MustCompile(`(?i)^[0-9a-f]{12,}$`)
-	wordNumRe   = regexp.MustCompile(`^[A-Za-z]+[-_]\d+$`)
-)
-
 // pathHasInstanceValue says a path embeds a concrete value (a numeric id, a
-// UUID, a hash, abc-123): a route written like that is an instance of a
-// route, not a route, and no endpoint is named after it. Version segments
-// (v2, oauth2) are not instance values.
+// UUID, a token, abc-123): a route written like that is an instance of a
+// route, not a route, and no endpoint is named after it. A segment is an
+// instance value by isInstanceSegment: version segments (v2, oauth2) are not.
 func pathHasInstanceValue(p string) bool {
 	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || strings.HasPrefix(seg, ":") || strings.ContainsAny(seg, "{}<>[]") {
-			continue
-		}
-		if digitsSegRe.MatchString(seg) || uuidSegRe.MatchString(seg) || hexSegRe.MatchString(seg) || wordNumRe.MatchString(seg) {
+		if isInstanceSegment(seg) {
 			return true
 		}
 	}
@@ -87,9 +84,7 @@ func (g *Graph) queueCall(c pendingCall) {
 // spelling as ":name".
 func routeSegments(p string) []string {
 	p = validate.CanonicalRoutePath(strings.TrimSpace(p))
-	if i := strings.IndexAny(p, "?#"); i >= 0 {
-		p = p[:i]
-	}
+	p = cutQueryFragment(p)
 	p = strings.Trim(p, "/")
 	if p == "" {
 		return nil
@@ -292,12 +287,15 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 		if method == "" {
 			method = "GET"
 		}
-		epKey, epName := normalizeEndpointKey(domainKey, method, c.path)
+		epKey, epName := referenceKey(domainKey, method, c.path, c.addressee)
 
 		// 1. an endpoint of this repository that something serves
 		var target *ownRoute
 		for i := range own {
 			r := &own[i]
+			if c.reference {
+				break
+			}
 			if (r.method == method || r.method == "ANY") && sameRoute(callSegs, r.segs) {
 				target = r
 				break
@@ -320,7 +318,7 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 		}
 
 		// 2. a gateway route of the service that serves the page
-		if g.browserCodeFile(c.file) {
+		if !c.reference && g.browserCodeFile(c.file) {
 			if !gatewaysLoaded {
 				gatewaysLoaded = true
 				active := true
@@ -356,12 +354,26 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 			g.noteCall(c, OutcomeMerged, CodeCallViaEntry, "")
 			continue
 		}
+		if c.reference && c.addressee == "" {
+			// A reference with no addressee has the key of its path alone, and that
+			// can be an endpoint this repository exposes: the base address is not
+			// this repository's, so the call names none of its endpoints. (A
+			// reference with an addressee never has such a key.)
+			if n, err := g.store.GetNodeByKey(epKey); err == nil && n != nil && n.Status == "active" {
+				g.noteCall(c, OutcomeDropped, CodeCallRefOwnKey, epKey)
+				continue
+			}
+		}
 		epID := g.ensureNodeID(domainKey, revisionID, epKey, epName, "")
 		if epID == 0 {
 			g.noteCall(c, OutcomeDropped, CodeLinkNoNode, epKey)
 			continue
 		}
-		g.mergeBraceEndpointTwin(domainKey, method, c.path, epKey, epID)
+		if c.addressee == "" {
+			g.mergeBraceEndpointTwin(domainKey, method, c.path, epKey, epID)
+		} else {
+			g.noteAddressee(epKey, c.addressee)
+		}
 		g.touchEndpoint(epKey)
 		deriv, conf := "linked", 0.80
 		if c.kind == "calls_endpoint" {
@@ -373,7 +385,11 @@ func (g *Graph) linkPendingCalls(domainKey string, revisionID int64, result *Res
 		}
 		result.EdgesCreated += e
 		result.EvidenceCreated += ev
-		g.noteCall(c, OutcomeKept, CodeLinkOutbound, epKey)
+		code := CodeLinkOutbound
+		if c.reference {
+			code = CodeCallUnboundBase
+		}
+		g.noteCall(c, OutcomeKept, code, epKey)
 	}
 	return nil
 }
@@ -450,9 +466,9 @@ func (g *Graph) addUnmatchedCall(edgeKey string, call unmatchedCall) error {
 }
 
 // ceAssertion is the assertion of a calls_endpoint row: the path as the file
-// writes it.
-func ceAssertion(sub string) []byte {
-	b, _ := json.Marshal(map[string]any{"substring": sub})
+// writes it, and the record of the call (no host: a path is all it names).
+func ceAssertion(sub string, rec callAddr) []byte {
+	b, _ := json.Marshal(map[string]any{"substring": sub, "addr": rec.record()})
 	return b
 }
 

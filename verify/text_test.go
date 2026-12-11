@@ -40,3 +40,30 @@ func TestTextContains_TokenBounded(t *testing.T) {
 		}
 	}
 }
+
+// A claim that cites a line on which its text stands is located there, whatever earlier line holds the text or
+// a segment of it (two calls of a file write one path; a route above them declares it).
+func TestTextVerifier_CitedLineThatHoldsTheTextIsTheLocator(t *testing.T) {
+	src := "route('/readyz')\nprobe(RESERVATIONS, '/readyz')\nprobe(BILLING, '/readyz')\n"
+	v := &TextVerifier{}
+	// context "fetch" stands on no line: the text is found piecewise, at the first line that holds its segment
+	r, err := v.Verify([]byte(src), []byte(`{"substring":"/readyz","context":"fetch","line":3}`), nil)
+	if err != nil || r.Status != "valid" || r.NewLocator == nil || r.NewLocator.LineStart != 3 {
+		t.Fatalf("cited line 3 holds the text: %+v %v", r, err)
+	}
+	// a cited line that does not hold the text is no locator
+	r, _ = v.Verify([]byte(src), []byte(`{"substring":"/readyz","context":"fetch","line":4}`), nil)
+	if r.NewLocator == nil || r.NewLocator.LineStart != 1 {
+		t.Fatalf("line 4 holds nothing, the verifier's own line stands: %+v", r)
+	}
+	// no cited line: as before
+	r, _ = v.Verify([]byte(src), []byte(`{"substring":"/readyz","context":"fetch"}`), nil)
+	if r.NewLocator == nil || r.NewLocator.LineStart != 1 {
+		t.Fatalf("no cited line: %+v", r)
+	}
+	// several exact matches stay ambiguous, cited or not
+	r, _ = v.Verify([]byte(src), []byte(`{"substring":"/readyz","line":3}`), nil)
+	if r.Status != "ambiguous" {
+		t.Fatalf("status must not change: %+v", r)
+	}
+}

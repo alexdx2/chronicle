@@ -707,7 +707,7 @@ func (mv *mountVerifier) followedByCall(cf *lexis.File, t lexis.Tok) bool {
 func (mv *mountVerifier) frontIsComposed(file string, holder int, target string, front []string) bool {
 	want := strings.Join(routeSegsOf(front), "/")
 	var cands []string
-	pre, post, _, _ := mv.c.unitChain(file, target)
+	pre, post, _, _ := mv.c.unitChain(file, target, mv.comp)
 	cands = append(cands, strings.Join(routeSegsOf(pre), "/"), strings.Join(routeSegsOf(post), "/"),
 		strings.Join(routeSegsOf(append(append([]string{}, pre...), post...)), "/"))
 	if holder >= 0 {
@@ -1430,7 +1430,7 @@ func (mv *mountVerifier) engineComposesAbove(mt RouteMount, v verifiedMount) boo
 	if len(want) == 0 || mt.From < 0 {
 		return false
 	}
-	pre, post, _, _ := mv.c.unitChain(v.file, v.f.Target)
+	pre, post, _, _ := mv.c.unitChain(v.file, v.f.Target, mv.comp)
 	for _, ch := range mv.m.chains(mt.From, mv.comp, 0, map[int]bool{}) {
 		chain := append(append([]string{}, ch.Mount...), ch.Own...)
 		for _, seq := range [][]string{chain, append(append([]string{}, pre...), chain...), append(append(append([]string{}, pre...), ch.Mount...), append(append([]string{}, post...), ch.Own...)...)} {

@@ -81,7 +81,23 @@ func (v *TextVerifier) Verify(fileContent []byte, assertion json.RawMessage, old
 	return verifyTextAssertion(fileContent, a), nil
 }
 
+// verifyTextAssertion locates the text anywhere in the file, then lets the claim's own line stand: a claim that
+// cites a line on which its text stands is located there. The first line that holds the text, or one segment
+// of it, is a guess; several calls of a file may write the same path, and only the cited line says which one
+// the row is about. The status is not changed.
 func verifyTextAssertion(fileContent []byte, a TextAssertion) *Result {
+	r := locateTextAssertion(fileContent, a)
+	if r == nil || r.Status != "valid" || r.NewLocator == nil || a.Line <= 0 || r.NewLocator.LineStart == a.Line {
+		return r
+	}
+	lines := strings.Split(string(fileContent), "\n")
+	if a.Line <= len(lines) && containsToken(lines[a.Line-1], a.Substring) {
+		r.NewLocator = &Locator{LineStart: a.Line, LineEnd: a.Line}
+	}
+	return r
+}
+
+func locateTextAssertion(fileContent []byte, a TextAssertion) *Result {
 	content := string(fileContent)
 	lines := strings.Split(content, "\n")
 

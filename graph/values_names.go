@@ -492,7 +492,15 @@ func (r *Resolver) paramValue(c vctx, fn lexis.Scope, idx int, name string) Valu
 	var sites []CodeCall
 	for _, s := range r.Index.Calls[callee] {
 		// a call of the same name on an unrelated receiver, or in a file that does not reach the function, passes nothing to it
-		if s.File == c.file && s.Scope == fn.ID || r.Index.CallReaches(s, c.file, class, callee) {
+		// a call inside the function itself is a recursion only when it goes through no receiver, its own or its
+		// type's; another variable's method of the same name passes nothing to this function
+		if s.File == c.file && s.Scope == fn.ID {
+			if len(s.Recv) == 0 || len(s.Recv) == 1 && (isRecv(s.Recv[0]) || s.Recv[0] == class) {
+				sites = append(sites, s)
+			}
+			continue
+		}
+		if r.Index.CallReaches(s, c.file, class, callee) {
 			sites = append(sites, s)
 		}
 		if len(sites) == 8 {

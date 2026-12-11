@@ -29,6 +29,47 @@ type ConfigEntry struct {
 	// the host says nothing about the system, the last path segment does. An
 	// entry with only a Channel has no URL and is not an address.
 	Channel string
+	// BasePath is the path of the configured address ("/internal" of
+	// http://sched:8080/internal), kept only when it reads as a path of words
+	// (configBasePath); PathWithheld says the address had a path that was not
+	// kept: the base path of calls through this entry is then unknown, not empty.
+	BasePath     string
+	PathWithheld bool
+	// AliasOf is set on an entry that is another name for the value of the read named AliasOf: the field or
+	// constant a read is assigned to (`gatewayUrl` of `process.env.BW_GATEWAY_URL ?? "http://..."`). The
+	// table keeps it so that the resolver finds the address under that name; as a binding it is no row of
+	// its own but an `as` name of the row of the read (W13b Amendment 4). Empty = the entry is not one.
+	AliasOf string
+	// Reader says how the repository's code reads the document this entry stands in (W13b A1); nil = nothing
+	// reads it, or the entry is not of a document. Source-file entries have none: a value the code writes is
+	// a default (C3), not a document the code reads.
+	Reader *EntryReader
+}
+
+// EntryReader is how the code of the repository reads a configuration document, and where.
+type EntryReader struct {
+	How  string // ReaderNamed | ReaderKey | ReaderEnv
+	File string // the source file that reads it
+	Line int    // 1-based line of the literal or of the read
+}
+
+// The ways a document is read (W13b A1).
+const (
+	ReaderNamed = "named" // a string literal of a source file names the document
+	ReaderKey   = "key"   // a string literal spells the entry's key (or a ${...} placeholder holds it)
+	ReaderEnv   = "env"   // an environment file whose variable a source file of a service reads (EnvRead)
+)
+
+// EnvRead is one read of an environment variable by name, found in a source file of the repository: the
+// first read of a name in a file. A read is one the lexicon's environment reads tell (env_calls, env_roots,
+// a function that hands its parameter to one), or, with Spelled set, a string literal that is nothing but
+// the name of a variable of two or more words ("BW_OUTAGE_URL"): whatever function takes it, in whatever
+// language, the code that spells the whole name of a variable of its own environment file reads it.
+type EnvRead struct {
+	Name    string
+	File    string
+	Line    int
+	Spelled bool
 }
 
 // ClientBinding says a typed HTTP client class (AddHttpClient<T>,
@@ -69,8 +110,17 @@ type ConfigHosts struct {
 	// (spec W10 D3).
 	EnvDirs map[string]map[string][]string
 	Entries []ConfigEntry
-	Clients []ClientBinding
-	Uses    []ConfigUse
+	// EnvDocs are the entries of the environment files that sit beside the code (config/prod.env, W13b A3): an
+	// address with a scheme (URL set) or a bare host under an address name (Host only). Such a file gives the
+	// bindings of one environment and nothing else: it stands apart from Entries and HostValues, so that no
+	// lookup of the resolver, no prompt and no host test sees it. A call keeps the name it reads, and the
+	// value of an environment is joined to it where the fleet is resolved.
+	EnvDocs []ConfigEntry
+	// EnvReads are the environment variables the source files of the repository read by name; the reader of an
+	// environment file's entry is one of them in a file owned by the same service (W13b A1).
+	EnvReads []EnvRead
+	Clients  []ClientBinding
+	Uses     []ConfigUse
 	// RuleChannels are the channel facts the project's scan configuration
 	// (.depbot/scan.yaml) found deterministically: the resolver turns each
 	// into a produces/consumes/declares fact of its file.
@@ -120,6 +170,12 @@ type ConfigHosts struct {
 	// Bindings are the variables of deployed units that deploy documents bind to
 	// an address (bindings.go; spec W7 B5).
 	Bindings []EnvBinding
+	// Units are the units deployment documents declare, with the names, image, build context and ports
+	// each states (address contract, role "unit").
+	Units []DeployUnit
+	// NamedTables are the address tables (config maps) no workload references whose own name says which declared
+	// unit they are the table of (W13b part 5, D2): their rows are that unit's. One entry per table.
+	NamedTables []NamedTable
 	// DeclaredCalls are the route-annotated methods of declarative HTTP
 	// clients (OpenFeign, @HttpExchange, Retrofit, Refit): each is a call.
 	DeclaredCalls []DeclaredCall
@@ -130,6 +186,15 @@ type ConfigHosts struct {
 	ClientSpecs    []ClientSpec
 	ProtoServices  []ProtoService
 	ChannelRenames []ChannelRename
+}
+
+// NamedTable is a config map that no workload of the repository references and whose name, without its trailing role
+// words, is the name of exactly one unit the repository's deployment documents declare: the unit's table.
+type NamedTable struct {
+	File  string // the document that holds the table
+	Line  int    // the line of the table's name
+	Table string // the table's own name
+	Unit  string // the unit it is the table of
 }
 
 // GatewayRoute is one Spring Cloud Gateway route: `uri` is where traffic is
@@ -215,6 +280,48 @@ func SanitizeConfigURL(raw string) (clean, host string, ok bool) {
 	return clean, host, true
 }
 
+// A path enters the config table only when it is a path of words: every
+// segment starts with a lower-case letter and is made of lower-case letters,
+// digits and . _ -, is no instance value (isInstanceSegment) and, from twelve
+// characters on, is a hyphenated name or letters only. A token a path can hold
+// (Slack hooks, Telegram /bot<token>/) is none of these; where one segment is
+// not, the whole path is withheld.
+var configSegRe = regexp.MustCompile(`^[a-z][a-z0-9_.\-]{0,31}$`)
+
+func safeConfigSegment(seg string) bool {
+	if !configSegRe.MatchString(seg) || isInstanceSegment(seg) {
+		return false
+	}
+	if len(seg) >= 12 && !strings.ContainsAny(seg, "-_.") {
+		for _, r := range seg {
+			if r >= '0' && r <= '9' {
+				return false // a long run of letters and digits with no separator reads as a token
+			}
+		}
+	}
+	return true
+}
+
+// configBasePath reads the path of a configured address: the path when it is
+// safe to keep, withheld when the address has a path that is not.
+func configBasePath(rawURL string) (path string, withheld bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	p := strings.Trim(u.Path, "/")
+	if p == "" {
+		return "", false
+	}
+	segs := strings.Split(p, "/")
+	for _, seg := range segs {
+		if !safeConfigSegment(seg) {
+			return "", true
+		}
+	}
+	return "/" + p, false
+}
+
 // Add records a key/URL pair read from file; values that are not absolute
 // http(s) URLs are ignored.
 func (c *ConfigHosts) Add(key, rawURL, file string) {
@@ -230,7 +337,18 @@ func (c *ConfigHosts) Add(key, rawURL, file string) {
 		}
 		return
 	}
-	c.Entries = append(c.Entries, ConfigEntry{Key: key, URL: clean, Host: host, File: file, Dir: dirOf(file), Routing: isRoutingKey(key), Channel: sqsQueueName(rawURL)})
+	bp, withheld := configBasePath(rawURL)
+	c.Entries = append(c.Entries, ConfigEntry{Key: key, URL: clean, Host: host, File: file, Dir: dirOf(file), Routing: isRoutingKey(key), Channel: sqsQueueName(rawURL), BasePath: bp, PathWithheld: withheld})
+}
+
+// AddAlias records an entry that is another name for the value the read named read gives (see
+// ConfigEntry.AliasOf). Like Add, a value that is no address is ignored.
+func (c *ConfigHosts) AddAlias(key, read, rawURL, file string) {
+	n := len(c.Entries)
+	c.Add(key, rawURL, file)
+	if len(c.Entries) > n {
+		c.Entries[len(c.Entries)-1].AliasOf = read
+	}
 }
 
 // hostOnlyConfigValue reports a bare host name ("ledger", "ledger:4000") held
@@ -865,7 +983,8 @@ func (c *ConfigHosts) AddAddressValue(key, rawURL, file string) {
 	if !ok || key == "" {
 		return
 	}
-	c.Entries = append(c.Entries, ConfigEntry{Key: key, URL: clean, Host: host, File: file, Dir: dirOf(file), Routing: isRoutingKey(key)})
+	bp, withheld := configBasePath(rawURL)
+	c.Entries = append(c.Entries, ConfigEntry{Key: key, URL: clean, Host: host, File: file, Dir: dirOf(file), Routing: isRoutingKey(key), BasePath: bp, PathWithheld: withheld})
 }
 
 // DropKeys removes every entry whose key matches (config.keys: as: ignore).

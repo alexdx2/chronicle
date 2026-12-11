@@ -37,6 +37,10 @@ const (
 	tomCallsWeapon = tomClientKey + "->contract:endpoint:tom-and-jerry:get:/tom/weapons:CALLS_ENDPOINT"
 )
 
+// The default the client file spells (`|| 'http://tom-api:...'`) is a binding of the owning
+// service; its only evidence is that file, so it goes with the file.
+const tomBinds = "service:service:tom-and-jerry:arena-api->service:service:tom-and-jerry:tom-api:BINDS_ADDRESS"
+
 // updateStand is the fixture as a git repository with one full scan behind it.
 type updateStand struct {
 	t    *testing.T
@@ -342,7 +346,7 @@ func TestUpdatePaths_NewCallAddsOnlyTheCall(t *testing.T) {
 func TestUpdatePaths_DeletedFileRetiresItsFacts(t *testing.T) {
 	const arena = "arena-api/src/arena/"
 	lost := []string{
-		tomCallsStatus, tomCallsSvc,
+		tomCallsStatus, tomCallsSvc, tomBinds,
 		"code:module:tom-and-jerry:" + arena + "arena-module->" + tomClientKey + ":CONTAINS",
 		"code:provider:tom-and-jerry:" + arena + "arena-service->" + tomClientKey + ":INJECTS",
 	}

@@ -195,6 +195,9 @@ type RootChain struct {
 	// Unserved: the chain starts at a scope nothing reaches (a sub-router nothing mounts, an imperative scope no
 	// root reaches), by node index + 1 (spec W9 R8): what hangs on it serves nothing.
 	Unserved int
+	// Open: the pieces of the chain nobody resolved (a mount or scope prefix that is an expression no value
+	// settles, a chain that could not be followed to a root): the path above holds the resolved pieces only (W13b part 3).
+	Open []openPiece
 }
 
 const maxRouteDepth = 12
@@ -225,6 +228,7 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			continue // a cycle serves nothing new
 		}
 		preSegs, preSites, preOK := c.resolve(mt.Prefix, mt.Site)
+		var open []openPiece
 		if !preOK {
 			if !mt.Prefix.Guess {
 				c.note(mt.Site.File, "the prefix of a mount ("+mt.Prefix.Text+") is not a literal; no prefix applied")
@@ -235,20 +239,31 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 				c.row(mt.Site.File, mt.Site.Line, CodeMountAmbiguous, "the prefix "+mt.Prefix.Text+" reads as no path; no prefix applied")
 			}
 			preSegs, preSites = nil, nil
+			open = append(open, c.openAt(CodeBaseMountOpen, mt.Prefix.Text, mt.Site.File, mt.Site.Line, "the prefix of a mount"))
 		}
 		bases := []RootChain{{}}
 		if mt.From >= 0 {
 			bases = m.chains(mt.From, c, depth+1, visiting)
 			if len(bases) == 0 {
 				bases = []RootChain{{}}
+				name := ""
+				if mt.From < len(m.Nodes) {
+					name = m.Nodes[mt.From].Name
+				}
+				open = append(open, c.openAt(CodeBaseChainOpen, name, mt.Site.File, mt.Site.Line, "the chain above a mount"))
 			}
 		}
 		for _, b := range bases {
 			ch := RootChain{Mount: append(append(append([]string{}, b.Mount...), b.Own...), preSegs...), Reached: true, Mounted: b.Mounted || !mt.Inner, Dead: b.Dead, Unserved: b.Unserved, Claim: b.Claim || mt.Claim}
 			ch.Sites = append(append([]PrefixSite{}, b.Sites...), preSites...)
-			if !mt.Replace && ownOK {
-				ch.Own = ownSegs
-				ch.Sites = append(ch.Sites, ownSites...)
+			ch.Open = append(append([]openPiece{}, b.Open...), open...)
+			if !mt.Replace {
+				if ownOK {
+					ch.Own = ownSegs
+					ch.Sites = append(ch.Sites, ownSites...)
+				} else if n.Own != nil {
+					ch.Open = append(ch.Open, c.openAt(CodeBaseScopeOpen, n.Own.Text, n.OwnSite.File, n.OwnSite.Line, "the own prefix of a scope"))
+				}
 			}
 			out = append(out, ch)
 		}
@@ -262,21 +277,34 @@ func (m *RouteModel) chains(node int, c *routeComposer, depth int, visiting map[
 			ch.Own, ch.Sites, ch.Reached = ownSegs, ownSites, len(ownSegs) > 0
 		} else if n.Own != nil {
 			c.note(n.OwnSite.File, "the prefix of a scope ("+n.Own.Text+") is not a literal; no prefix applied")
+			ch.Open = append(ch.Open, c.openAt(CodeBaseScopeOpen, n.Own.Text, n.OwnSite.File, n.OwnSite.Line, "the own prefix of a scope"))
 		}
 		out = []RootChain{ch}
 	}
 	return dedupChains(out)
 }
 
+// openAt makes the piece of a path nobody resolved and, when the composer writes a ledger, its row.
+func (c *routeComposer) openAt(code, text, file string, line int, what string) openPiece {
+	if c.row != nil {
+		c.row(file, line, code, what+" ("+strings.TrimSpace(text)+") is not settled by the code or the repository's values: the endpoint's front part is incomplete")
+	}
+	return openPiece{Code: code, Text: strings.TrimSpace(text), File: file, Line: line}
+}
+
 func dedupChains(in []RootChain) []RootChain {
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	var out []RootChain
 	for _, c := range in {
 		k := strings.Join(c.Mount, "/") + "|" + strings.Join(c.Own, "/")
-		if seen[k] {
+		if i, dup := seen[k]; dup {
+			// the same path by two ways: the one with every piece resolved says more
+			if len(out[i].Open) > 0 && len(c.Open) == 0 {
+				out[i] = c
+			}
 			continue
 		}
-		seen[k] = true
+		seen[k] = len(out)
 		out = append(out, c)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -292,6 +320,11 @@ type routeComposer struct {
 	// row writes a decision of the composer into the ledger (spec W8); nil in tools that read no ledger
 	row   func(file string, line int, code, detail string)
 	cache map[RoutePath][]string
+	// unitTable is the table of unit prefixes of unitFor with its expressions settled (unitPrefixes)
+	unitFor   *ConfigHosts
+	unitTable []RoutePrefix
+	// withDeploy: an environment read also takes the values the deploy documents give the unit (unit-wide prefixes)
+	withDeploy bool
 }
 
 func (c *routeComposer) note(file, reason string) {

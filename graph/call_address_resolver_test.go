@@ -136,7 +136,7 @@ func TestResolve_SchemeAndUserinfoDoNotChangeTheAnswer(t *testing.T) {
 	const src = "await call('/pkg.Svc/Do')\nawait fetch('https://api.acme.com:8443/x')\nconst s = new WebSocket('wss://stream.acme.io/feed')\nawait fetch('http://billing:9090/x')\n"
 	lower := probeCall(t, "grpc://billing:9090/pkg.Svc/Do", src, false, nil)
 	upper := probeCall(t, "GRPC://billing:9090/pkg.Svc/Do", src, false, nil)
-	if strings.Join(lower.endpoints, ",") != strings.Join(upper.endpoints, ",") || len(lower.endpoints) != 1 || !strings.Contains(lower.endpoints[0], ":grpc:") {
+	if strings.Join(lower.endpoints, ",") != strings.Join(upper.endpoints, ",") || len(lower.endpoints) != 1 || !strings.Contains(lower.endpoints[0], ":grpc-billing:") {
 		t.Errorf("grpc endpoints: lower %v, upper %v; want the same one grpc-keyed endpoint", lower.endpoints, upper.endpoints)
 	}
 	if strings.Join(upper.externals, ",") != "billing" {

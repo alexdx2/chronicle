@@ -1,5 +1,5 @@
 # C3 — tom-and-jerry (all services)
-level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 21 hidden
+level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 30 arrows · 22 hidden
 
 ## kafka (broker, inferred: only declared broker) — 2 topics · 1 publisher · 2 subscribers
 - battle-queue [topic]
@@ -75,12 +75,17 @@ level: c3 · domain: tom-and-jerry · 7 groups · 33 nodes · 26 arrows · 21 hi
 - battle-results → battle-result.consumer: sub
 - CatWeapon → Cat: refs
 - Trap → Mouse: refs
+- arena-api → jerry-api: binds address
+- arena-api → tom-api: binds address
+- spectators-api → jerry-api: binds address
+- spectators-api → tom-api: binds address
 
 ## Hidden
 - 13 package — dependency
 - 4 module — hierarchy
 - 2 actor — declared: Player, Spectator
 - 1 file — type:code.file: package
+- 1 external_system — address only: notifications
 - 1 product — declared: tom-and-jerry-arena
 
 ---- mermaid ----
@@ -158,4 +163,8 @@ battle_queue_2 -->|"sub"| battle_queue
 battle_results -->|"sub"| battle_result_consumer
 catweapon -->|"refs"| cat
 trap -->|"refs"| mouse
-%% hidden: 13 package (dependency), 4 module (hierarchy), 2 actor (declared: Player, Spectator), 1 file (type:code.file: package), 1 product (declared: tom-and-jerry-arena)
+arena_api_2 -.->|"binds address"| jerry_api_2
+arena_api_2 -.->|"binds address"| tom_api_2
+spectators_api_2 -.->|"binds address"| jerry_api_2
+spectators_api_2 -.->|"binds address"| tom_api_2
+%% hidden: 13 package (dependency), 4 module (hierarchy), 2 actor (declared: Player, Spectator), 1 file (type:code.file: package), 1 external_system (address only: notifications), 1 product (declared: tom-and-jerry-arena)

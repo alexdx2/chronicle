@@ -60,6 +60,9 @@ type CallSite struct {
 	fwdDone   bool
 	methodVar string // the parameter of the enclosing function that holds the verb
 	collapsed bool   // a pass-through wrapper whose callers reach one service: the sink is the call
+	callee    string // a direct sink: the name the call is written with
+	wrapperFn string // a call of a summarized function: its name
+	keyWord   string // the word a caller passed for a table the wrapper indexes, when the table's value for it is no base
 	callers   bool   // a pass-through wrapper some code outside its file calls: the callers carry the facts (spec W9 K11)
 	order     int
 }
@@ -108,8 +111,9 @@ type fileSites struct {
 	file     string
 	f        *lexis.File
 	sites    []*CallSite
-	argSpans []sinkSpan  // the argument text of every sink, to tell which sink takes a string
-	opaque   []*CallSite // sinks whose address the code does not spell here: claims may be attached
+	argSpans []sinkSpan         // the argument text of every sink, to tell which sink takes a string
+	fitted   map[*CallSite]bool // the sinks some claim of the file is about (set by matchClaims)
+	opaque   []*CallSite        // sinks whose address the code does not spell here: claims may be attached
 	links    []linkSite
 	baseLns  map[int]bool // lines that give a client its base
 	sinkLns  map[int]bool
@@ -533,7 +537,7 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	if c.Decl {
 		return nil
 	}
-	site := &CallSite{File: fs.file, Line: c.Line, Kind: "sink", Method: verb, Recv: recvName, Scope: c.Scope}
+	site := &CallSite{File: fs.file, Line: c.Line, Kind: "sink", Method: verb, Recv: recvName, Scope: c.Scope, callee: c.Name()}
 	site.Func, site.Params = enclosingFunc(f, c.Scope)
 	text := lineText(f, c.Line)
 	site.Text = clipText(text)
@@ -568,6 +572,7 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 
 	// the address: a keyed argument, a key of an options object, else the first plain argument
 	var urlExpr, methodExpr string
+	urlIdx := -1
 	var plain []int
 	for i, a := range c.Args {
 		if a.Name != "" {
@@ -611,12 +616,12 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 		for _, i := range plain {
 			v := res.Resolve(fs.file, unwrapURL(c.Args[i].Text), c.Line)
 			if cn := v.Canonical(); strings.Contains(cn, "/") || strings.Contains(cn, "://") || len(v.Parts) > 0 && (v.Parts[0].Kind == PartEnv || v.Parts[0].Kind == PartKey || v.Parts[0].Kind == PartEntry) {
-				urlExpr = c.Args[i].Text
+				urlExpr, urlIdx = c.Args[i].Text, i
 				break
 			}
 		}
 		if urlExpr == "" && len(plain) > 0 {
-			urlExpr = c.Args[plain[0]].Text
+			urlExpr, urlIdx = c.Args[plain[0]].Text, plain[0]
 		}
 	}
 	if methodExpr != "" && site.Method == "" || verb == "" && methodExpr != "" {
@@ -650,6 +655,12 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	v := res.Resolve(fs.file, urlExpr, c.Line)
 	res.holdParams.on = false
 	site.URL = g.fillParamMembers(res, fs, c, v)
+	if base, ok := g.argBaseOfRepoFunc(fs, c, urlIdx); ok && strings.HasPrefix(site.URL.Canonical(), "/") {
+		// a call of a function of the repository that takes the base address as an
+		// argument: the request goes to that base and the path (W13b K2)
+		site.URL = joinValue(base, site.URL)
+		site.HasBase = true
+	}
 	return g.finishSite(fs, site, c, verb != "", urlExpr)
 }
 
@@ -790,6 +801,12 @@ func (g *Graph) finishSite(fs *fileSites, site *CallSite, c lexis.Call, verbCall
 	}
 	if baseOK && (rel || strings.HasPrefix(canon, "/")) {
 		site.URL = joinValue(base, v)
+		site.HasBase = true
+	} else if baseOK && paramOnly && first == PartParam && g.paramsOfFunc(site, base) {
+		// a wrapper whose receiver is built on an element of a table its own parameter
+		// selects (W13b K1): the address is the element and the path the wrapper is given,
+		// and each caller's word picks the entry
+		site.URL = appendValue(base, v)
 		site.HasBase = true
 	}
 	if baseOK {

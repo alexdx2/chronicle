@@ -15,14 +15,14 @@ import (
 // then stands as a site of its own, composed under the innermost holder that has a mount.
 
 // claimAnchor finds the line a claim is anchored on; ok is false with the reason when there is none.
-func (g *Graph) claimAnchor(fp string, f Fact, path string, c *ConfigHosts) (line int, why string, ok bool) {
+func (g *Graph) claimAnchor(fp string, f Fact, path string, c *ConfigHosts, comp *routeComposer) (line int, why string, ok bool) {
 	cf := g.codeFile(fp)
 	if cf == nil || !cf.Known() {
 		return 0, "the file is no code the reader knows", false
 	}
 	segs := splitRoute(path)
 	if c != nil {
-		pre, post, _, _ := c.unitChain(fp, path)
+		pre, post, _, _ := c.unitChain(fp, path, comp)
 		segs = stripLead(segs, pre)
 		segs = stripLead(segs, post)
 	}
@@ -299,12 +299,12 @@ func stripLead(segs, lead []string) []string {
 
 // anchoredTargets composes a claim under the holder of its line: every way the holder is reached with the
 // prefixes its mounts and the unit give. With no mount the claim's own path stands.
-func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel, comp *routeComposer, c *ConfigHosts) (targets []string, sites [][]PrefixSite, unreached string) {
+func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel, comp *routeComposer, c *ConfigHosts) (targets []string, sites [][]PrefixSite, addrs []EndpointAddr, unreached string) {
 	own := []string{path}
 	ownSites := [][]PrefixSite{nil}
 	node, ok := m.HolderAt(fp, line)
 	if !ok {
-		return own, ownSites, ""
+		return own, ownSites, nil, ""
 	}
 	nd := m.Nodes[node]
 	chains := m.chains(node, comp, 0, map[int]bool{})
@@ -316,9 +316,9 @@ func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel,
 	}
 	if !mounted {
 		if nd.Sub || nd.Unreached {
-			return nil, nil, unreachedWhy(nd)
+			return nil, nil, nil, unreachedWhy(nd)
 		}
-		return own, ownSites, ""
+		return own, ownSites, nil, ""
 	}
 	claim := splitRoute(path)
 	targets, sites = nil, nil
@@ -326,23 +326,33 @@ func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel,
 		if !ch.Mounted || ch.Dead || ch.Unserved > 0 {
 			continue
 		}
-		pre, post, usites, _ := c.unitChain(fp, path)
+		pre, post, usites, _, uopen := c.unitChainOpen(fp, path, comp)
+		open := append([]openPiece{}, ch.Open...)
+		for _, u := range uopen {
+			if comp != nil && comp.row != nil {
+				comp.row(fp, line, u.Code, "the unit prefix "+u.Text+" ("+u.File+openLine(u.Line)+") is not settled by the repository's values: the endpoint's front part is incomplete")
+			}
+			open = append(open, u)
+		}
 		prefix := append(append(append(append([]string{}, pre...), ch.Mount...), post...), ch.Own...)
 		tail := stripLead(stripLead(claim, pre), post)
-		var all []string
+		var all, base, local []string
 		chain := append(append([]string{}, ch.Mount...), ch.Own...)
 		switch {
 		case len(stripLead(claim, prefix)) < len(claim) || len(prefix) == 0:
 			all = claim // the claim already carries the composed prefix
+			base, local = prefix, stripLead(claim, prefix)
 			if ch.Claim && len(chain) > 0 && len(stripLead(claim, chain)) < len(claim) {
 				g.noteContained(fp, path, strings.Join(chain, "/"))
 			}
 		case ch.Claim && len(chain) > 0 && len(stripLead(tail, chain)) < len(tail):
 			// the claim holds the whole chain of its holder and not the unit prefix: it keeps its path, the unit prefix goes in front
 			all = append(append([]string{}, pre...), tail...)
+			base, local = append(append([]string{}, pre...), chain...), stripLead(tail, chain)
 			g.noteContained(fp, path, strings.Join(chain, "/"))
 		default:
 			all = append(append([]string{}, prefix...), tail...)
+			base, local = prefix, tail
 		}
 		t := "/" + strings.Join(all, "/")
 		dup := false
@@ -354,11 +364,12 @@ func (g *Graph) anchoredTargets(fp string, path string, line int, m *RouteModel,
 		}
 		targets = append(targets, t)
 		sites = append(sites, append(append([]PrefixSite{}, usites...), ch.Sites...))
+		addrs = append(addrs, newEndpointAddr(local, base, uniqueOpen(open)))
 	}
 	if len(targets) == 0 {
-		return own, ownSites, ""
+		return own, ownSites, nil, ""
 	}
-	return targets, sites, ""
+	return targets, sites, addrs, ""
 }
 
 // callTakesFunction says a call on the line takes a function value: a registration or a scope, not a request.

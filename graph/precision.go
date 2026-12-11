@@ -544,7 +544,7 @@ func (g *Graph) precisionEndpoints(files []fileFacts) {
 				// the text rules no longer decide alone for a file of a family the engine reads (spec W10 D1.4): a claim
 				// whose anchor the file writes, beside a registration, in code the entry points reach, stands as a site of
 				// its own. A file of any other family stays judged by the text rules: nothing there says what is served.
-				if line, _, ok := g.claimAnchor(fp, f, endpointFactPath(f), c); ok {
+				if line, _, ok := g.claimAnchor(fp, f, endpointFactPath(f), c, nil); ok {
 					if reached, _ := c.RouteReach.At(fp, line); reached {
 						g.note(Disposition{File: fp, Line: f.Line, Kind: "endpoint", Origin: OriginModelAnchored, Stage: StagePrecision, Raw: rawFact(f), Outcome: OutcomeKept, Code: CodeEpAnchored,
 							Detail: "the file shows no server evidence (" + verdictWhy + ") but writes the route's anchor at line " + itoa(line)})

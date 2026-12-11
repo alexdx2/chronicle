@@ -50,14 +50,18 @@ func ExternalClassGroup(c manifestkind.ExternalClass, names []string) VGroup {
 // c1Input is what applyC1Product needs from buildView: the domain's own
 // (non-foreign) in-view nodes and edges, and how to weigh an edge.
 type c1Input struct {
-	Domain     string
-	Nodes      []*store.NodeRow // this domain's nodes, in view
-	Edges      []store.EdgeRow
-	NodeByID   map[int64]*store.NodeRow
-	InView     map[int64]bool
-	EdgePasses func(*store.EdgeRow) bool
-	EdgeSum    map[int64]store.EvidenceSummary
-	EdgeProof  map[int64]EdgeProof
+	// AddressOnly names the external systems that exist only as the target of bindings, by node id; Keep the
+	// node keys a rule may not hide (pinned, focus, path).
+	AddressOnly map[int64]bool
+	Keep        map[string]bool
+	Domain      string
+	Nodes       []*store.NodeRow // this domain's nodes, in view
+	Edges       []store.EdgeRow
+	NodeByID    map[int64]*store.NodeRow
+	InView      map[int64]bool
+	EdgePasses  func(*store.EdgeRow) bool
+	EdgeSum     map[int64]store.EvidenceSummary
+	EdgeProof   map[int64]EdgeProof
 }
 
 func isProductNode(n *store.NodeRow) bool { return n.Layer == "ui" && n.NodeType == "product" }
@@ -212,6 +216,10 @@ func applyC1Product(view *View, in c1Input) {
 	// free card beside them); arrows come only from passing edges below.
 	for _, n := range in.Nodes {
 		if n.NodeType != "external_system" {
+			continue
+		}
+		if in.AddressOnly[n.NodeID] && !in.Keep[n.NodeKey] {
+			hide(n.NodeKey, reasonAddressOnly)
 			continue
 		}
 		cl := manifestkind.ClassifyExternal(n.Name, opts)

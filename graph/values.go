@@ -54,6 +54,8 @@ type Part struct {
 	// resolves it with the caller's literal (tableEntry).
 	Key   string
 	Table PrefixSite
+	// Fn: a PartIndex read through a function of the file that returns an expression of the entry (tableFnCall).
+	Fn PrefixSite
 }
 
 // ValueNote is one thing the resolver could not decide, with a ledger code.
@@ -756,10 +758,27 @@ func (p *px) interp(expr string) Value {
 	p.r.quiet++
 	v := p.r.evalText(p.c, expr, p.lexPath())
 	p.r.quiet--
-	if v.Known() {
+	if v.Known() || indexOnly(v) {
 		return v
 	}
 	return paramValue(paramName(expr))
+}
+
+// indexOnly says the value is a keyed table read by a parameter (a PartIndex) and
+// nothing else is unknown: an interpolated name that holds `table[key]` keeps the
+// read, so a caller's literal picks the entry (W13b K1) instead of the name
+// becoming a parameter of its own.
+func indexOnly(v Value) bool {
+	idx := false
+	for _, pt := range v.Parts {
+		switch pt.Kind {
+		case PartUnknown:
+			return false
+		case PartIndex:
+			idx = true
+		}
+	}
+	return idx
 }
 
 func (p *px) lexPath() string {
@@ -923,6 +942,14 @@ func (p *px) call(recv *Value, callee []string, args [][2]int, text string) Valu
 	if len(args) > 0 {
 		if key, _ := arg(0); len(key.Parts) == 1 && key.Parts[0].Kind == PartLit && r.readsEnvOfParam(p.c, name, 0) {
 			return Value{Parts: []Part{{Kind: PartEnv, Text: key.Parts[0].Text}}, Sites: []PrefixSite{{File: p.c.file, Line: p.c.line}}}
+		}
+	}
+	// a function of the same file that reads a table by its parameter and returns an expression of the entry (spec W13b K1)
+	if len(args) == 1 && recv == nil {
+		if key, _ := arg(0); len(key.Parts) == 1 && (key.Parts[0].Kind == PartLit || key.Parts[0].Kind == PartParam) {
+			if v, ok := p.tableFnCall(callee, key); ok {
+				return v
+			}
 		}
 	}
 	// a zero-argument function of the same type that returns a named base (spec W8 K8)

@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -85,7 +86,12 @@ func TestOutbound_ConfigKeyNotInCallerKeepsEdgeActive(t *testing.T) {
 			t.Errorf("row %s %s: %s/%s %s", e.FilePath, e.Assertion, e.EvidenceStatus, e.VerificationStatus, e.VerificationReason)
 		}
 		if e.FilePath == code {
-			if strings.Contains(e.Assertion, "FLEET_URL") {
+			// the text the row asserts (the record's via names the key: it is no assertion)
+			var as struct {
+				Substring string `json:"substring"`
+			}
+			_ = json.Unmarshal([]byte(e.Assertion), &as)
+			if strings.Contains(as.Substring, "FLEET_URL") {
 				t.Errorf("caller row asserts the config key: %s", e.Assertion)
 			}
 			callLines = append(callLines, e.LineStart)

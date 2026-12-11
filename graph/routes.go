@@ -31,6 +31,8 @@ type routeCand struct {
 	paths []string
 	in    []string // path with the scope's own prefix and the local path only
 	sites [][]PrefixSite
+	// addr is the record of the endpoint of each chain (address contract v1, role "endpoint")
+	addr []EndpointAddr
 }
 
 // composeSite composes every full path of a site.
@@ -71,14 +73,29 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 		inFile := "/" + strings.Join(own, "/")
 		var pre, post []string
 		var sites []PrefixSite
+		open := append([]openPiece{}, ch.Open...)
 		if !s.Bare {
 			var note string
-			pre, post, sites, note = c.unitChain(s.File, inFile)
+			var uopen []openPiece
+			pre, post, sites, note, uopen = c.unitChainOpen(s.File, inFile, comp)
 			if note != "" {
 				comp.note(s.File, note)
 			}
+			for _, u := range uopen {
+				if comp.row != nil {
+					comp.row(s.File, s.Line, u.Code, "the unit prefix "+u.Text+" ("+u.File+openLine(u.Line)+") is not settled by the repository's values: the endpoint's front part is incomplete")
+				}
+				open = append(open, u)
+			}
 		}
 		all := append(append(append(append([]string{}, pre...), ch.Mount...), post...), own...)
+		base := append(append(append(append([]string{}, pre...), ch.Mount...), post...), ch.Own...)
+		if s.FS || ch.Reached || len(pre)+len(post) > 0 || len(open) > 0 {
+			cand.addr = append(cand.addr, newEndpointAddr(local, base, uniqueOpen(open)))
+		} else {
+			// no mount, no prefix of the scope, no unit prefix: the engine read no layer in front of the site
+			cand.addr = append(cand.addr, unseenLayersAddr(local))
+		}
 		full := "/" + strings.Join(all, "/")
 		sts := append(append(append([]PrefixSite{}, sites...), ch.Sites...), lsites...)
 		cand.chains = append(cand.chains, ch)
@@ -90,16 +107,53 @@ func composeSite(c *ConfigHosts, m *RouteModel, comp *routeComposer, si int) rou
 }
 
 // unitChain gives the unit-wide prefixes of a file, before and after the mounts.
-func (c *ConfigHosts) unitChain(file, inFile string) (pre, post []string, sites []PrefixSite, note string) {
+func (c *ConfigHosts) unitChain(file, inFile string, comp *routeComposer) (pre, post []string, sites []PrefixSite, note string) {
+	pre, post, sites, note, _ = c.unitChainOpen(file, inFile, comp)
+	return
+}
+
+func openLine(l int) string {
+	if l <= 0 {
+		return ""
+	}
+	return ":" + itoa(l)
+}
+
+// unitChainOpen is unitChain with the prefixes nobody could settle: a prefix that is an expression the
+// repository's values do not give, and two different prefixes of one layer (none applies, as before). The path
+// holds what is known; the pieces say what is not (W13b part 3).
+func (c *ConfigHosts) unitChainOpen(file, inFile string, comp *routeComposer) (pre, post []string, sites []PrefixSite, note string, open []openPiece) {
 	if c == nil || len(c.RoutePrefixes) == 0 {
 		return
 	}
-	chosen, n := c.choosePrefixes(file)
+	table := c.RoutePrefixes
+	if comp != nil {
+		table = comp.unitPrefixes(c)
+	}
+	chosen, shadowed, n := choosePrefixesIn(table, file)
 	if n != "" {
-		return nil, nil, nil, n
+		return nil, nil, nil, n, []openPiece{{Code: CodeBaseUnitAmbiguous, Text: n, File: file}}
+	}
+	for _, rp := range shadowed {
+		if skipByExclude(rp, inFile) {
+			continue
+		}
+		p := openPiece{Code: CodeBaseUnitOpen, Text: rp.Expr}
+		if len(rp.Sites) > 0 {
+			p.File, p.Line = rp.Sites[0].File, rp.Sites[0].Line
+		}
+		open = append(open, p)
 	}
 	for _, rp := range chosen {
 		if skipByExclude(rp, inFile) {
+			continue
+		}
+		if rp.Expr != "" {
+			p := openPiece{Code: CodeBaseUnitOpen, Text: rp.Expr}
+			if len(rp.Sites) > 0 {
+				p.File, p.Line = rp.Sites[0].File, rp.Sites[0].Line
+			}
+			open = append(open, p)
 			continue
 		}
 		if rp.Layer < RouteLayerVersion {
@@ -299,7 +353,7 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint; the engine composes the route from a site of its unit")
 					continue
 				}
-				if line, why, ok := g.claimAnchor(fp, f, path, c); !ok {
+				if line, why, ok := g.claimAnchor(fp, f, path, c, comp); !ok {
 					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeRouteNoSite, "no registration site of the file backs the endpoint; "+why)
 					continue
 				} else if routeSeg(lastSeg(path)) != ":" && mountLine(m, fp, line) {
@@ -309,13 +363,14 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpUnreached, rwhy)
 					continue
 				} else {
-					targets, tsites, unreached := g.anchoredTargets(fp, path, line, m, comp, c)
+					targets, tsites, taddrs, unreached := g.anchoredTargets(fp, path, line, m, comp, c)
 					if unreached != "" {
 						g.noteFact(StagePrecision, fp, f, OutcomeDropped, CodeEpUnreached, unreached)
 						continue
 					}
 					for ti, target := range targets {
 						nf := f
+						nf.Addr = addrAt(taddrs, ti)
 						if target != path || len(tsites[ti]) > 0 {
 							nf.InFilePath = path
 							nf.Target = target
@@ -404,6 +459,14 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 							g.noteFact(StagePrecision, fp, f, OutcomeRewritten, CodeRouteComposed, path+" -> "+target)
 						}
 					}
+					if ci < len(cd.addr) {
+						a := cd.addr[ci]
+						if kept {
+							// the claim says more in front of the route than the composition put there: the chain was not followed to its end
+							a = a.incomplete()
+						}
+						nf.Addr = &a
+					}
 					out = append(out, nf)
 				}
 			}
@@ -488,6 +551,7 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					Kind: "endpoint", Method: v, Target: full, FromType: "controller", Origin: configUseOrigin,
 					Line: anchor.Line, Text: anchor.Text, EvidenceText: anchor.Text,
 					PrefixSites: dedupSites(ev), InFilePath: cd.in[ci], ComposedRoute: true, Confidence: 1.0,
+					Addr: addrAt(cd.addr, ci),
 				})
 			}
 		}
@@ -677,6 +741,8 @@ type ComposedRoute struct {
 	Method string
 	Path   string
 	InFile string
+	// Addr is the record of the endpoint (address contract v1, role "endpoint")
+	Addr EndpointAddr
 }
 
 // ComposedRoutes composes every server site of the model (tests and tools).
@@ -699,7 +765,7 @@ func (c *ConfigHosts) ComposedRoutes(load func(string) *lexis.File) []ComposedRo
 				verbs = []string{""}
 			}
 			for _, v := range verbs {
-				out = append(out, ComposedRoute{File: s.File, Line: s.Line, Method: v, Path: p, InFile: cd.in[ci]})
+				out = append(out, ComposedRoute{File: s.File, Line: s.Line, Method: v, Path: p, InFile: cd.in[ci], Addr: cd.addr[ci]})
 			}
 		}
 	}
@@ -745,7 +811,7 @@ func httpPrefixable(method string) bool {
 // prefix from another file: the declaring line. Like the config row of a
 // channel it only vouches (store.ConfigValueRule): when the declaration is
 // gone the endpoint retires with it. Returns the number of rows written.
-func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID string, revisionID int64) int {
+func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID string, revisionID int64, record map[string]any) int {
 	n := 0
 	seen := map[PrefixSite]bool{}
 	for _, s := range fact.PrefixSites {
@@ -753,7 +819,11 @@ func (g *Graph) routePrefixEvidence(edgeKey string, fact Fact, extractorID strin
 			continue
 		}
 		seen[s] = true
-		assertion, _ := json.Marshal(map[string]any{"substring": s.Text, "route_prefix": fact.Target, "in_file": fact.InFilePath})
+		body := map[string]any{"substring": s.Text, "route_prefix": fact.Target, "in_file": fact.InFilePath}
+		// the row of a prefix declaration can end up the only row of the edge (it shares file and line with the row of
+		// the route when the claim is anchored there, and a later re-anchoring merges them): it carries the record too
+		body["addr"] = record
+		assertion, _ := json.Marshal(body)
 		_, _ = g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 			TargetKind: "edge", SourceKind: "file", FilePath: s.File,
 			LineStart: s.Line, LineEnd: s.Line,

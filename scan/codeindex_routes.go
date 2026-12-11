@@ -224,6 +224,8 @@ type unitGlobal struct {
 	row     lexicon.UnitCall
 	ok      bool
 	expr    string
+	recv    string // the first name of the receiver of the call (an expression is kept only for the object the unit serves from)
+	bound   bool   // the call is the value of an assignment or declaration: it builds a value, it configures nothing
 }
 
 type unitVersion struct {

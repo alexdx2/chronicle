@@ -31,6 +31,12 @@ func (c *routeComposer) settle(file string, line int, v Value, depth int) (Value
 			for _, x := range c.res.Cfg.EnvValuesOf(file, p.Text) {
 				vals[x] = true
 			}
+			if c.withDeploy && c.res.Cfg != nil && c.res.Cfg.RouteModel != nil {
+				// a unit-wide prefix is a deployment setting as much as a code one: what the deploy documents give the unit counts (W13b part 3)
+				for _, x := range c.res.Cfg.DeployEnvValuesOf(c.res.Cfg.RouteModel.UnitOf(file), c.res.Cfg.RouteModel.UnitDirs, p.Text) {
+					vals[x] = true
+				}
+			}
 			if p.Default != "" {
 				vals[p.Default] = true
 			}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alexdx2/chronicle-core/addrname"
 	"github.com/alexdx2/chronicle-core/deps"
 	"github.com/alexdx2/chronicle-core/extract/structural"
 	"github.com/alexdx2/chronicle-core/gitutil"
@@ -60,6 +61,10 @@ type Fact struct {
 	// declarations (route_endpoints.go): the file's own prefixes (context path,
 	// application path) still apply to the in-file path it states.
 	ComposedRoute bool `json:"-"`
+	// Addr is the record of an endpoint the route composer made: the path the route site writes and what the
+	// layers in front of it add (address contract v1, role "endpoint"); nil for an endpoint that did not pass
+	// through the composer.
+	Addr *EndpointAddr `json:"-"`
 	// site is the request sink the fact was matched to or made from (calls.go).
 	site      *CallSite
 	Reason    string `json:"reason,omitempty"`    // reason for relationship (e.g. parent container justification)
@@ -779,6 +784,11 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	}
 	g.pendingExtEndpoints = nil
 	g.pendingCalls, g.servesCache = nil, nil
+	g.ownDefaults = map[string]EnvBinding{}
+	g.batchFiles = map[string]bool{}
+	for _, e := range extractions {
+		g.batchFiles[e.FilePath] = true
+	}
 	g.evidenceErr = nil
 	g.ensuredNodeIDs = map[int64]bool{}
 	g.infraNodes, g.infraLoaded = nil, false
@@ -883,6 +893,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.codeCache, g.codeCacheOrder, g.codeCacheBytes = nil, nil, 0
 		g.mountFB, g.mountFBOrder, g.mountFBBytes = nil, nil, 0
 		g.valRes = nil
+		g.stmt, g.stmtFor = nil, nil
 		g.currentDomain = ""
 		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
 	}()
@@ -1586,6 +1597,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			}
 			fact.Target = bare
 		}
+		statedTarget := fact.Target
 		// What the claim's target says, then, when that names no peer and the claim is matched to a
 		// request sink, what the sink says: the code's own reading of the address.
 		evalTarget := func(f Fact) (httpTarget, Fact, *UnresolvedRef) {
@@ -1610,6 +1622,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			}
 			return t, f, nil
 		}
+		detMark := g.detUnresolvedMark(filePath)
 		tgt, fact2, unres := evalTarget(fact)
 		if unres != nil && fact.site != nil && fact.Origin != callSiteOrigin {
 			if st := fact.site.Target(); st != "" && st != strings.TrimSpace(fact.Target) && fact.site.URL.Bound() {
@@ -1621,6 +1634,15 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 				}
 			}
 		}
+		if unres != nil && (unres.Code == CodeCallConfigUnresolved || unres.Code == CodeCallNotPeer) {
+			// The base address is a name nothing in the repository gives a value
+			// and the call writes a path: the call is kept as a reference, the
+			// name in the record (W13). Nothing is named after the variable.
+			if ub, ok := g.unboundCallOf(fact); ok {
+				g.detUnresolvedRollback(filePath, detMark)
+				return g.keepUnboundCall(counts, domainKey, revisionID, filePath, fact, ub, fromNodeKey, fromID, extractorID)
+			}
+		}
 		if unres != nil {
 			return counts, unres, nil
 		}
@@ -1628,6 +1650,13 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		pathOnly := tgt.pathOnly
 
 		targetName := inferExternalSystemName(fact.Target)
+		if hostIsName(fact.Target) && !g.peerNameResolves(domainKey, callAddressOf(fact.Target).host) {
+			// a name in host position names the callee by its words, not by the
+			// variable's spelling
+			if c := calleeNameFromConfigKey(lastMemberOf(callAddressOf(fact.Target).host)); c != "" {
+				targetName = c
+			}
+		}
 		// gRPC targets ("grpc://host/pkg.Service/Method") are endpoints too —
 		// the method is the transport, not an HTTP verb.
 		callMethod := fact.Method
@@ -1685,10 +1714,36 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		if fact.Origin != configUseOrigin {
 			assertSubstring, assertCtx, callLine = g.siteAnchor(filePath, fact, callMethod, extractPathFromURL(fact.Target), assertSubstring, assertCtx)
 		}
+		callRec := g.buildCallAddr(callAddrIn{
+			file: filePath, line: callLine, method: callMethod,
+			stated: statedTarget, target: fact.Target, tgt: tgt,
+		})
+		// The base path of the configured address is what a binding's value says:
+		// it finds the endpoint of an own service and stays on the arrow's
+		// metadata, but the record and the key of the reference hold the path the
+		// code writes (refBase: the literal base path of an address written in the
+		// code, "" for one read through a name).
+		basePrefix := ""
+		if tgt.cfg != nil && !tgt.cfg.PathWithheld {
+			basePrefix = tgt.cfg.BasePath
+		}
+		refBase := ""
+		if callRec.BasePath != nil {
+			refBase = *callRec.BasePath
+		}
+		addressee := callRec.addressee()
+		writtenAddressee := addressee // who the code addresses, before an own host takes the name away
+		if callRec.Host != "" && (g.hostIsOwn(targetName) || g.hostIsOwn(callRec.Host)) {
+			// a host the domain declared as its own: the call is into the domain's
+			// own surface, not a reference to somebody else's endpoint, and its
+			// key stays the path's (it is the endpoint the domain serves there)
+			addressee = ""
+		}
 		assertionMap := map[string]any{
 			"substring": assertSubstring,
 			"url":       fact.Target,
 			"method":    fact.Method,
+			"addr":      callRec.record(),
 		}
 		if callLine > 0 && fact.Origin != configUseOrigin {
 			// one call, one evidence row: two calls of a file to one service
@@ -1704,6 +1759,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			// Check if hostname matches a known service via DNS alias
 			var toNodeKey string
 			var toID int64
+			toStatus := ""
 			resolved := false
 			if aliases, err := g.store.ListAliasesByNormalized(strings.ToLower(targetName), "dns"); err == nil && len(aliases) > 0 {
 				// Deterministic: a host that matches several services is a name
@@ -1721,6 +1777,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 				if node, err := g.store.GetNodeByID(aliases[0].NodeID); err == nil {
 					toNodeKey = node.NodeKey
 					toID = node.NodeID
+					toStatus = node.Status
 					resolved = true
 					aliasLocal = node.DomainKey == domainKey
 				}
@@ -1749,10 +1806,27 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 				// contract node out of a client's guess, which is exactly what
 				// "no edge without a unique target" forbids. The path is
 				// recorded as unresolved below instead.
-				if p := extractPathFromURL(fact.Target); p != "" && !external && !g.detOn() {
+				// A host written in full under a cluster-internal suffix of the lexicon is the
+				// fleet's own network, whatever its dots say: it has its reference too (W13b 1d).
+				clusterHost := external && addrname.InternalSuffix(callAddressOf(fact.Target).host) != ""
+				if p := extractPathFromURL(fact.Target); p != "" && (!external || clusterHost) && !g.detOn() {
 					g.pendingExtEndpoints = append(g.pendingExtEndpoints, pendingExtEndpoint{
 						FromNodeKey: fromNodeKey, FromNodeID: fromID,
-						ToNodeKey: toNodeKey, Method: callMethod, Path: p, File: filePath,
+						ToNodeKey: toNodeKey, Method: callMethod, Path: basePrefix + p, File: filePath,
+						Line: callLine, Assertion: string(assertion), ExtractorID: extractorID,
+						Addressee: addressee, HostName: targetName, RefPath: refBase + p,
+					})
+				}
+			} else if aliasLocal && toStatus == "external" && !g.detOn() {
+				// The host is a placeholder of a service another repository runs (a deployment
+				// document lists the fleet's services): the call is a reference to that
+				// service's endpoint, like one to a host nothing knows (W13b 1d).
+				if p := extractPathFromURL(fact.Target); p != "" {
+					g.pendingExtEndpoints = append(g.pendingExtEndpoints, pendingExtEndpoint{
+						FromNodeKey: fromNodeKey, FromNodeID: fromID,
+						ToNodeKey: toNodeKey, Method: callMethod, Path: basePrefix + p, File: filePath,
+						Line: callLine, Assertion: string(assertion), ExtractorID: extractorID,
+						Addressee: writtenAddressee, HostName: targetName, RefPath: refBase + p, Placeholder: true,
 					})
 				}
 			}
@@ -1836,6 +1910,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		// local match; a path with no host is matched only to an endpoint that has
 		// an owner.
 		if endpointPath := extractPathFromURL(fact.Target); endpointPath != "" && !external && tgt.pathPattern == "" {
+			endpointPath = basePrefix + endpointPath
 			epNodeKey, epDisplayName := normalizeEndpointKey(domainKey, callMethod, endpointPath)
 			// Only create edge if the endpoint node already exists (was exposed by another file)
 			epID, err2 := g.store.GetNodeIDByKey(epNodeKey)
@@ -2294,6 +2369,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		epKey, epName := normalizeEndpointKey(domainKey, fact.Method, fact.Target)
 		// The path as this file writes it, and the line it stands on.
 		ceSub, _, ceLine := g.siteAnchor(filePath, fact, fact.Method, fact.Target, fact.Target, "")
+		ceRec := g.buildCallAddr(callAddrIn{file: filePath, line: ceLine, method: fact.Method, stated: fact.Target, target: fact.Target, tgt: httpTarget{target: fact.Target, pathOnly: true}})
 		// Deterministic: link to an endpoint the graph already exposes. A call
 		// to an endpoint nobody declares is a name with no target — recorded,
 		// never minted (minting it is how a client's guess becomes a contract).
@@ -2314,7 +2390,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			}) {
 				counts.edges++
 			}
-			assertion, _ := json.Marshal(map[string]any{"substring": ceSub})
+			assertion := ceAssertion(ceSub, ceRec)
 			if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 				LineStart: ceLine, LineEnd: ceLine,
@@ -2335,7 +2411,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			g.queueCall(pendingCall{
 				kind: "calls_endpoint", fromNodeKey: fromNodeKey, fromID: fromID,
 				file: filePath, line: ceLine, method: fact.Method, path: fact.Target,
-				assertion: string(ceAssertion(ceSub)), extractorID: extractorID,
+				assertion: string(ceAssertion(ceSub, ceRec)), extractorID: extractorID,
 			})
 			return g.skip(counts, "")
 		}
@@ -2353,7 +2429,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		if err == nil {
 			counts.edges++
 		}
-		assertion, _ := json.Marshal(map[string]any{"substring": ceSub})
+		assertion := ceAssertion(ceSub, ceRec)
 		if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 			LineStart: ceLine, LineEnd: ceLine,
@@ -2712,6 +2788,15 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			// that declares it is what this file shows.
 			assertion, _ = json.Marshal(verify.TextAssertion{Substring: fact.EvidenceText})
 		}
+		// the record of the endpoint: what the route site writes and what the layers in front of it add; an
+		// endpoint that did not pass through the composer (a documented route, a gateway route) has its path as
+		// the document says it and nothing of layers
+		addr := fact.Addr
+		if addr == nil {
+			a := declaredOnlyAddr(path)
+			addr = &a
+		}
+		assertion = withAddr(assertion, addr.record(fact.Method))
 
 		// Endpoint — contract node + evidence
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
@@ -2746,7 +2831,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		}
 		_, _ = g.resolverEdgeEvidence(edgeKey, input)
 		counts.evidence++
-		counts.evidence += g.routePrefixEvidence(edgeKey, fact, extractorID, revisionID)
+		counts.evidence += g.routePrefixEvidence(edgeKey, fact, extractorID, revisionID, addr.record(fact.Method))
 
 	case "declares_channel":
 		// A channel declared by infrastructure code (terraform, CDK, compose):
@@ -4363,12 +4448,24 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 		return nil
 	}
 	externals, err := g.store.ListNodes(store.NodeFilter{Domain: domainKey, NodeType: "external_system", Status: "active"})
-	if err != nil || len(externals) == 0 {
+	if err != nil {
 		return nil
 	}
 	extKeys := make(map[string]bool, len(externals))
 	for _, n := range externals {
 		extKeys[n.NodeKey] = true
+	}
+	// a placeholder service of the domain (status external) is a target of the same kind
+	for _, p := range g.pendingExtEndpoints {
+		if p.Placeholder && !extKeys[p.ToNodeKey] {
+			if n, err := g.store.GetNodeByKey(p.ToNodeKey); err == nil && n != nil && n.Status == "external" {
+				extKeys[p.ToNodeKey] = true
+			}
+		}
+	}
+	if len(extKeys) == 0 {
+		g.pendingExtEndpoints = nil
+		return nil
 	}
 
 	dynamicByEdge := map[string][]map[string]string{}
@@ -4399,7 +4496,14 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 		if method == "" {
 			method = "GET"
 		}
-		epKey, epName := normalizeEndpointKey(domainKey, method, p.Path)
+		if g.exposedByHost(domainKey, method, p.Path, p.HostName) {
+			// The call is addressed to a service of this domain (the host names the
+			// service that exposes the endpoint): the call lands on that endpoint
+			// (it is linked there, or reconciled later), it is no reference to
+			// somebody else's.
+			continue
+		}
+		epKey, epName := referenceKey(domainKey, method, p.RefPath, p.Addressee)
 		g.touchEndpoint(epKey)
 		epID, err := g.store.GetNodeIDByKey(epKey)
 		if err == nil {
@@ -4418,11 +4522,13 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 				NodeKey: epKey, Layer: "contract", NodeType: "endpoint",
 				DomainKey: domainKey, Name: epName, Status: "external",
 				FirstSeenRevisionID: revisionID, LastSeenRevisionID: revisionID,
-				Confidence: 0.8, Freshness: 1.0, TrustScore: 0.8, Metadata: "{}",
+				Confidence: 0.8, Freshness: 1.0, TrustScore: 0.8, Metadata: referenceMetadata(p.Addressee),
 			})
 			if err != nil {
 				continue
 			}
+		} else {
+			g.noteAddressee(epKey, p.Addressee)
 		}
 		edgeKey := p.FromNodeKey + "->" + epKey + ":CALLS_ENDPOINT"
 		_, _ = g.store.UpsertEdge(store.EdgeRow{
@@ -4438,9 +4544,15 @@ func (g *Graph) materializeExternalEndpoints(domainKey string, revisionID int64)
 		// retire step withdraws the edge when it is not. Stated as a new claim:
 		// what a verifier said of the row before the file changed is not said
 		// of this one.
-		if err := g.addEdgeCreationEvidenceAs(edgeKey, revisionID, p.File,
-			"chronicle:resolve:external_endpoint", "system_generated", "",
-			"unverified", "derived from the http call of this file"); err != nil {
+		// The row is the call's own: the call text at the call line with the
+		// record of the call, the one the arrow to the host carries.
+		if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
+			TargetKind: "edge", SourceKind: "file", FilePath: p.File,
+			LineStart: p.Line, LineEnd: p.Line,
+			ExtractorID: p.ExtractorID, ExtractorVersion: "1.0",
+			Confidence: 0.80, RevisionID: revisionID,
+			AssertionKind: "text_contains", Assertion: p.Assertion,
+		}); err != nil {
 			return err
 		}
 	}
@@ -4474,6 +4586,59 @@ func (g *Graph) touchEndpoint(nodeKey string) {
 		g.touchedEndpoints = map[string]bool{}
 	}
 	g.touchedEndpoints[nodeKey] = true
+}
+
+// exposedByHost says the endpoint a path names is exposed under the host's
+// name: an endpoint node of the domain, not a reference, with an owner (a
+// controller, a route table) whose key carries the host (endpointHasOwner).
+func (g *Graph) exposedByHost(domainKey, method, path, host string) bool {
+	if strings.TrimSpace(host) == "" {
+		return false
+	}
+	key, _ := normalizeEndpointKey(domainKey, method, path)
+	n, err := g.store.GetNodeByKey(key)
+	if err != nil || n == nil || n.Status == "external" || n.Status == "stale" || n.Status == "deleted" {
+		return false
+	}
+	return g.endpointHasOwner(n.NodeID, host)
+}
+
+// referenceMetadata is the metadata of a reference node: who the calls to it
+// are addressed to, as the code writes it. "{}" for a reference with no addressee.
+func referenceMetadata(addressee string) string {
+	if addressee == "" {
+		return "{}"
+	}
+	b, _ := json.Marshal(map[string]string{"addressee": addressee})
+	return string(b)
+}
+
+// noteAddressee writes the addressee into the metadata of an existing reference
+// node, through the store method that journals (a node upsert); a node that
+// already says it is not written again. Two addressees that share a key (they
+// differ only in characters the key cannot hold) keep the first one written.
+func (g *Graph) noteAddressee(nodeKey, addressee string) {
+	if addressee == "" {
+		return
+	}
+	n, err := g.store.GetNodeByKey(nodeKey)
+	if err != nil || n == nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal([]byte(n.Metadata), &meta)
+	if _, has := meta["addressee"]; has {
+		return
+	}
+	meta["addressee"] = addressee
+	buf, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	n.Metadata = string(buf)
+	n.ValidFromRevisionID = 0 // update in place, as every resolver write
+	_, uerr := g.store.UpsertNode(*n)
+	g.noteEvidenceErr(uerr)
 }
 
 // endpointHasOwnEvidence reports whether a valid evidence row on the endpoint
@@ -4679,17 +4844,12 @@ func (g *Graph) foldBraceEndpoints(domainKey string, revisionID int64) {
 	}
 }
 
-// pathLooksDynamic reports whether a URL path probably embeds a concrete
-// value (ID, UUID, number) rather than being a static route. Segments with
-// digits are the practical signal: /users/abc-123, /orders/42, hex hashes.
-func pathLooksDynamic(path string) bool {
-	for _, seg := range strings.Split(path, "/") {
-		if strings.ContainsAny(seg, "0123456789") {
-			return true
-		}
-	}
-	return false
-}
+// pathLooksDynamic reports whether a URL path embeds a concrete value (an id, a
+// UUID, a token) rather than being a static route: /orders/42, /users/abc-123.
+// The rule is the one pathHasInstanceValue states (isInstanceSegment): a
+// segment is an instance value when it IS a value. A version or a name that
+// merely contains a digit (/api/v1/orders, /oauth2/token) is literal.
+func pathLooksDynamic(path string) bool { return pathHasInstanceValue(path) }
 
 // fixModuleEdges reclassifies edges for nodes that the agent explicitly typed as "module".
 // Only touches nodes that are already code:module (agent set from_type="module").
@@ -6310,14 +6470,9 @@ func extractPathFromURL(url string) string {
 	if !strings.HasPrefix(path, "/") {
 		return "" // "?q=1" after a host is a query, not a path
 	}
-	// Strip query string
-	if qIdx := strings.Index(path, "?"); qIdx >= 0 {
-		path = path[:qIdx]
-	}
-	// Strip fragment
-	if fIdx := strings.Index(path, "#"); fIdx >= 0 {
-		path = path[:fIdx]
-	}
+	// Strip query string and fragment (an interpolated parameter `#{id}` or a `?` inside a
+	// placeholder is neither)
+	path = cutQueryFragment(path)
 	// Strip trailing slash for consistent matching
 	return strings.TrimRight(path, "/")
 }
@@ -6353,13 +6508,34 @@ func joinRoutePath(prefix, route string) string {
 
 // normalizeEndpointKey builds a consistent endpoint node key from method + path.
 // Format: "contract:endpoint:{domain}:{method}:{path}" where path preserves slashes.
-// This MUST be used by all code that creates or looks up endpoint nodes.
+// This MUST be used by all code that creates or looks up endpoint nodes a
+// repository exposes; a call's reference is keyed by referenceKey (the same
+// shape, with the addressee after the method).
 //
 // The route shape is the one canonicalNodeKey preserves verbatim (SQ-Contract
 // 3, rule 1): "[invoiceId]" lowercases to "[invoiceid]" and keeps its brackets
 // as one path segment, so a reference normalized on the import_all side lands
 // on this very key.
 func normalizeEndpointKey(domainKey, method, path string) (nodeKey string, displayName string) {
+	return referenceKey(domainKey, method, path, "")
+}
+
+// referenceKey is THE function that builds the key of an endpoint node: of an
+// endpoint the repository exposes (no addressee) and of the reference a call
+// makes to somebody else's endpoint (W13b, address contract Amendment 1).
+//
+// Form: contract:endpoint:<domain>:<method>[-<addressee>]:<path>
+//
+// The addressee is who the call is addressed to as the code writes it (the
+// literal host without port, else the name its base address is read from); it
+// goes into the key after the method, lower-case, a character the key cannot
+// hold ([a-z0-9_-] are the ones the route shape of a key keeps) as "-". So
+// `GET ${ORDERS_URL}/health` and `GET ${STOCK_URL}/health` are two nodes
+// (get-orders_url, get-stock_url), and a reference never has the key of an
+// endpoint the repository exposes, whatever the path: no method of an endpoint
+// holds a "-". The node's name stays "METHOD /path"; the addressee as written
+// is in the node's metadata (`addressee`).
+func referenceKey(domainKey, method, path, addressee string) (nodeKey string, displayName string) {
 	method = strings.ToUpper(method)
 	if method == "" {
 		method = "GET"
@@ -6369,8 +6545,9 @@ func normalizeEndpointKey(domainKey, method, path string) (nodeKey string, displ
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	// ":id" (code) and "{id}" (OpenAPI) are one endpoint.
-	path = validate.CanonicalRoutePath(path)
+	// ":id" (code) and "{id}" (OpenAPI) are one endpoint; so is "#{id}", the interpolation of a
+	// path parameter in the source of a call (W13b 1e).
+	path = validate.CanonicalRoutePath(strings.ReplaceAll(path, "#{", "{"))
 	displayName = method + " " + path
 	if method == "GRPC" {
 		// A gRPC method is named package.Service/Method, as the .proto declares
@@ -6378,8 +6555,31 @@ func normalizeEndpointKey(domainKey, method, path string) (nodeKey string, displ
 		// the dots of the package), the name has no leading slash.
 		displayName = method + " " + strings.TrimLeft(path, "/")
 	}
-	nodeKey = canonicalNodeKey("contract:endpoint:" + domainKey + ":" + strings.ToLower(method+":"+path))
+	prefix := strings.ToLower(method)
+	if tok := addresseeToken(addressee); tok != "" {
+		prefix += "-" + tok
+	}
+	nodeKey = canonicalNodeKey("contract:endpoint:" + domainKey + ":" + prefix + ":" + strings.ToLower(path))
 	return
+}
+
+// addresseeToken writes an addressee into a key: lower case, every character
+// outside [a-z0-9_-] as "-". "" for no addressee.
+func addresseeToken(addressee string) string {
+	addressee = strings.ToLower(strings.TrimSpace(addressee))
+	if addressee == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range addressee {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
 }
 
 func inferExternalSystemName(url string) string {
@@ -7091,6 +7291,9 @@ func (g *Graph) classifyHTTPTargetRaw(filePath string, fact Fact) httpTarget {
 	}
 	if t2.cfg == nil {
 		t2.cfg = v.Entry
+	} else if te, ok := traceEntryOfValue(v, canon); ok && !sameConfigEntry(*t2.cfg, te) {
+		// the text lookup found another entry of the same host: the trace says which one the code read
+		t2.cfg, t2.codeText = &te, ""
 	}
 	return t2
 }
@@ -7155,7 +7358,12 @@ func (g *Graph) classifyHTTPTargetOld(filePath string, fact Fact) httpTarget {
 			}
 		}
 		if u, err := url.Parse(strings.TrimSpace(cleanCallTarget(raw))); err == nil && u.Hostname() != "" {
-			if e, text, ok := g.hostFromConfigSymbol(filePath, fact, u.Hostname(), u.EscapedPath()); ok {
+			// The entry the value resolver read the sink's address from is the call's entry; the
+			// text of the address is never looked up again to find another (W13b 1e).
+			if te, ok := traceEntryOf(fact, raw); ok {
+				return httpTarget{target: raw, cfg: &te, codeText: g.traceEntryText(filePath, fact, te, u.Hostname(), u.Port())}
+			}
+			if e, text, ok := g.hostFromConfigSymbol(filePath, fact, u.Hostname(), u.Port(), u.EscapedPath()); ok {
 				return httpTarget{target: raw, cfg: &e, codeText: text}
 			}
 		}
@@ -7178,7 +7386,7 @@ func (g *Graph) classifyHTTPTargetOld(filePath string, fact Fact) httpTarget {
 	if kind == SymNone {
 		// A bare config key ("Services:PricingApi", "api.url") written without
 		// an accessor: the table's value is the host; a key segment never is.
-		if be, bok := g.domainConfig.lookup(filePath, base); bok && (isConfigKeyShaped(base) || strings.ContainsAny(base, "._")) {
+		if be, bok := g.domainConfig.lookup(filePath, base); bok && (isConfigKeyShaped(base) || strings.ContainsAny(base, "._") || hostIsName(base)) {
 			return httpTarget{target: be.URL + rest, cfg: &be, codeText: strings.TrimSpace(base)}
 		}
 		if isConfigKeyShaped(base) && !declaredCallKeyNamed(fact, base) {
@@ -7194,7 +7402,11 @@ func (g *Graph) classifyHTTPTargetOld(filePath string, fact Fact) httpTarget {
 		if i := strings.LastIndex(host, ":"); i > 0 {
 			host = host[:i]
 		}
-		if he, text, hok := g.hostFromConfigSymbol(filePath, fact, host, rest); hok {
+		port := ""
+		if i := strings.LastIndex(base, ":"); i > 0 && peerPortRe.MatchString(base[i+1:]) {
+			port = base[i+1:]
+		}
+		if he, text, hok := g.hostFromConfigSymbol(filePath, fact, host, port, rest); hok {
 			return httpTarget{target: he.URL + rest, cfg: &he, codeText: text}
 		}
 	}
@@ -7268,7 +7480,13 @@ func (g *Graph) readSourceForConfig(filePath string) (string, bool) {
 // of the typed client registered for the host), it returns that entry and the
 // text the code line holds instead. A file that has the host literally keeps
 // the plain behaviour.
-func (g *Graph) hostFromConfigSymbol(filePath string, fact Fact, host, rest string) (ConfigEntry, string, bool) {
+//
+// A host says which entry only when it says it alone (W13b 1e): an entry whose
+// value states another port than the address is not the address's entry; a
+// symbol that stands elsewhere in the file is not the call's symbol when a
+// symbol of another entry of the host stands on the call's own lines; and when
+// two entries still qualify none is taken (a ledger row names them).
+func (g *Graph) hostFromConfigSymbol(filePath string, fact Fact, host, port, rest string) (ConfigEntry, string, bool) {
 	cfg := g.domainConfig
 	if cfg == nil || host == "" {
 		return ConfigEntry{}, "", false
@@ -7277,32 +7495,19 @@ func (g *Graph) hostFromConfigSymbol(filePath string, fact Fact, host, rest stri
 	if !rok {
 		return ConfigEntry{}, "", false
 	}
-	// The host may also appear in the file as plain text (an error message
-	// "pricing-api answered 500"); what decides is whether the file names a
-	// config symbol that maps to the host. Without one the caller keeps the
-	// literal-host path.
-	for _, e := range cfg.Entries {
-		if !strings.EqualFold(e.Host, host) {
-			continue
-		}
-		if got, ok := cfg.lookup(filePath, e.Key); !ok || !strings.EqualFold(got.Host, host) {
-			continue
-		}
-		got, _ := cfg.lookup(filePath, e.Key)
-		cands := []string{e.Key}
-		if i := strings.LastIndexAny(e.Key, ":."); i >= 0 && i < len(e.Key)-1 {
-			// The last segment ("Pricing" of "Services:Pricing") is a weak
-			// symbol: only when it is long enough and the source sits under
-			// the config file's directory.
-			if seg := e.Key[i+1:]; len(seg) >= 5 && fileUnderDir(filePath, got.Dir) {
-				cands = append(cands, seg)
-			}
-		}
+	cands := g.entryCandidates(filePath, fact, src, host, port)
+	if len(cands) > 1 {
+		names := make([]string, 0, len(cands))
 		for _, c := range cands {
-			if containsWord(src, c) {
-				return got, c, true
-			}
+			names = append(names, c.e.Key+" ("+c.e.File+")")
 		}
+		sort.Strings(names)
+		g.noteFact(StageResolve, filePath, fact, OutcomeKept, CodeCallEntryTied,
+			"the entries "+strings.Join(names, ", ")+" all read as the address of host "+host+" and none is taken")
+		return ConfigEntry{}, "", false
+	}
+	if len(cands) == 1 {
+		return cands[0].e, cands[0].sym, true
 	}
 	if be, ok := cfg.ClientBase(filePath, fact.From, inferNameFromPath(filePath)); ok && strings.EqualFold(be.Host, host) {
 		if rest != "" && strings.Contains(src, rest) {
@@ -7313,6 +7518,155 @@ func (g *Graph) hostFromConfigSymbol(filePath string, fact Fact, host, rest stri
 		}
 	}
 	return ConfigEntry{}, "", false
+}
+
+// entryCand is an entry of the config table a call's address may be read from,
+// with the symbol of it that stands in the calling file.
+type entryCand struct {
+	e   ConfigEntry
+	sym string
+}
+
+// entryCandidates lists the entries of the host whose symbol stands in src. The
+// host is compared with the port when the address states one; the symbols that
+// stand on the lines of the call's own statement win over those found anywhere
+// else in the file; spellings of one entry (the same key in another case, same
+// value, same file) are one entry.
+func (g *Graph) entryCandidates(filePath string, fact Fact, src, host, port string) []entryCand {
+	cfg := g.domainConfig
+	var all, near []entryCand
+	lo, hi := g.callStatementLines(filePath, fact.Line)
+	lines := strings.Split(src, "\n")
+	onLines := func(sym string) bool {
+		if lo <= 0 {
+			return false
+		}
+		for l := lo; l <= hi && l <= len(lines); l++ {
+			if containsWord(lines[l-1], sym) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, e := range cfg.Entries {
+		if !strings.EqualFold(e.Host, host) {
+			continue
+		}
+		got, ok := cfg.lookup(filePath, e.Key)
+		if !ok || !strings.EqualFold(got.Host, host) {
+			continue
+		}
+		if p := entryPort(got.URL); port != "" && p != "" && p != port {
+			continue // the entry's value states another port than the address
+		}
+		syms := []string{e.Key}
+		if i := strings.LastIndexAny(e.Key, ":."); i >= 0 && i < len(e.Key)-1 {
+			// The last segment ("Pricing" of "Services:Pricing") is a weak
+			// symbol: only when it is long enough and the source sits under
+			// the config file's directory.
+			if seg := e.Key[i+1:]; len(seg) >= 5 && fileUnderDir(filePath, got.Dir) {
+				syms = append(syms, seg)
+			}
+		}
+		for _, c := range syms {
+			if !containsWord(src, c) {
+				continue
+			}
+			dup := false
+			for _, o := range all {
+				if sameConfigEntry(o.e, got) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				all = append(all, entryCand{got, c})
+				if onLines(c) {
+					near = append(near, entryCand{got, c})
+				}
+			}
+			break
+		}
+	}
+	if len(near) > 0 {
+		return near
+	}
+	return all
+}
+
+// sameConfigEntry says two entries are one: the same value in the same file
+// under a key that differs at most in case.
+func sameConfigEntry(a, b ConfigEntry) bool {
+	return strings.EqualFold(a.Key, b.Key) && a.URL == b.URL && a.File == b.File
+}
+
+// entryPort is the port an entry's value states ("" when it states none).
+func entryPort(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return u.Port()
+}
+
+// callStatementLines is the line range of the statement that holds a call's line:
+// the lines of the calls that span it (a call written over several rows), at
+// least the line itself. 0, 0 when the file has no lexical model.
+func (g *Graph) callStatementLines(filePath string, line int) (int, int) {
+	if line <= 0 {
+		return 0, 0
+	}
+	lo, hi := line, line
+	if f := g.codeFile(filePath); f != nil {
+		for _, c := range f.Calls {
+			if c.Decl || c.Line > line || c.EndLine < line || c.EndLine-c.Line > 40 {
+				continue
+			}
+			if c.Line < lo {
+				lo = c.Line
+			}
+			if c.EndLine > hi {
+				hi = c.EndLine
+			}
+		}
+	}
+	return lo, hi
+}
+
+// traceEntryOf is the config entry the value resolver read a call's request-sink
+// address from: the sink's address begins with an entry of the table, and the
+// text being classified is that address.
+func traceEntryOf(fact Fact, raw string) (ConfigEntry, bool) {
+	if fact.site == nil {
+		return ConfigEntry{}, false
+	}
+	return traceEntryOfValue(fact.site.URL, raw)
+}
+
+func traceEntryOfValue(v Value, raw string) (ConfigEntry, bool) {
+	if v.Entry == nil || len(v.Parts) == 0 || v.Parts[0].Kind != PartEntry || v.Parts[0].Text == "" {
+		return ConfigEntry{}, false
+	}
+	r := strings.ToLower(strings.TrimSpace(cleanCallTarget(raw)))
+	if !strings.HasPrefix(r, strings.ToLower(v.Parts[0].Text)) {
+		return ConfigEntry{}, false
+	}
+	return *v.Entry, true
+}
+
+// traceEntryText is the text the calling file holds for the entry the trace gave:
+// the key (or its last segment) as it stands in the file, "" when it does not.
+func (g *Graph) traceEntryText(filePath string, fact Fact, e ConfigEntry, host, port string) string {
+	src, ok := g.readSourceForConfig(filePath)
+	if !ok || g.domainConfig == nil {
+		return ""
+	}
+	for _, c := range g.entryCandidates(filePath, fact, src, host, port) {
+		if sameConfigEntry(c.e, e) {
+			return c.sym
+		}
+	}
+	return ""
 }
 
 // containsWord says whether sym occurs in src as a whole word: not flanked by

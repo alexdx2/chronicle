@@ -130,6 +130,24 @@ const (
 	CodeBindUntrackedEnv = "W7-BIND-UNTRACKED-ENV" // a .env that exists on disk but is not in scope (untracked): its values are not read
 )
 
+// W13b part 2: deployment units carry their names, every address value is a binding (address contract, role "unit"; Amendment 2).
+const (
+	CodeUnitAdd              = "W13-UNIT-ADD"               // a unit a deployment document declares has its node and a record (names, image, build context, ports) at its declaration
+	CodeUnitNoNode           = "W13-UNIT-NO-NODE"           // a declared unit whose node could not be made: no record
+	CodeBindTableAdd         = "W13-BIND-TABLE-ADD"         // a row of an address table (an env file, a config-map style block) that names no unit became a binding; its source is the node of the document
+	CodeBindOwnAdd           = "W13-BIND-OWN-ADD"           // a value the repository's own configuration or a default in its code gives a name became a binding of the service that owns the file
+	CodeBindNoOwner          = "W13-BIND-NO-OWNER"          // a value of the repository's own configuration or code that no service owns: no binding
+	CodeBindOwnerSeveral     = "W13-BIND-OWNER-SEVERAL"     // the file is owned by several services alike: no binding, a guess would name the wrong one
+	CodeBindOwnSeen          = "W13-BIND-OWN-SEEN"          // a configuration value a deployment document of the same file also gives the same name: written once, as the document's row
+	CodeBindNotRead          = "W13-BIND-NOT-READ"          // a value a document of the repository gives a name, and no code of the repository reads the document (named, key and environment ways looked for): no binding
+	CodeBindExample          = "W13-BIND-EXAMPLE"           // a value of a file whose name says it is an example or a template: such a file is never read as configuration, no binding
+	CodeBindEnvAmbiguous     = "W13-BIND-ENV-AMBIGUOUS"     // the file name holds two different environment names: the row is filed under base, never a guess
+	CodeBindTableNamed       = "W13-BIND-TABLE-NAMED"       // a config map no workload references, named for exactly one declared unit: its rows are that unit's, as if a workload had referenced it
+	CodeBindDefaultBeside    = "W13-BIND-DEFAULT-BESIDE"    // a default found beside a read in one statement: the one name read and the one address literal of the statement (E1b); the resolver told nothing of it
+	CodeBindDefaultAmbiguous = "W13-BIND-DEFAULT-AMBIGUOUS" // a statement with a read and an address literal that has two reads or two address literals: no row, counted
+	CodeBindAsName           = "W13-BIND-AS-NAME"           // a name the code keeps a read's value under (the field or constant it is assigned to): listed in the `as` of the read's row, no row of its own
+)
+
 // Round W8: routes, calls and channels read from structure and data flow (spec W8).
 const (
 	CodeMountAmbiguous   = "W8-MOUNT-AMBIGUOUS"      // a mount whose prefix is two different paths, or a type with several prefix members: no prefix applied
@@ -220,4 +238,25 @@ const (
 	CodePrefixUnwitnessed  = "W12-PREFIX-UNWITNESSED"   // a mount fact whose target flows into the app as a value, with no second witness of a route under that prefix (a model endpoint written with it, a path literal elsewhere in the repository): nothing is applied as a unit prefix
 	CodeMountLineNotFound  = "W12-MOUNT-LINE-NOT-FOUND" // a mount fact with no usable line in a file of a known family: no statement of the file shows what the fact names (the child word, the path text or the key); detail says which
 	CodeKeyDefaultTwo      = "W12-KEY-DEFAULT-TWO"      // a key fact whose statement holds two string literals next to the key: no default is chosen, the detail names both
+)
+
+// Round W13: a call is a record with fields (address contract v1).
+const (
+	CodeCallUnboundBase   = "W13-CALL-UNBOUND-BASE"   // a call whose base address is a name nothing in the repository gives a value, written with a literal path: kept as a reference (the caller's statement "I request METHOD path") with the name in the record's via
+	CodeCallRefOwnKey     = "W13-CALL-REF-OWN-KEY"    // a reference with no addressee (the call writes a path only) whose key is an endpoint this repository exposes: the call's base is not this repository, so it names no endpoint of it; no reference, no edge (a reference with an addressee never has such a key, W13b part 1b)
+	CodeCallCtorBase      = "W13-CALL-CTOR-BASE"      // the base of a client (or an address) a type receives through its constructor was read at the place the type is constructed: one site, or several that write the same expression; the detail names the site
+	CodeCallCtorAmbiguous = "W13-CALL-CTOR-AMBIGUOUS" // the type is constructed with different base expressions (or one nobody could read): the call has no base from there, and no guess stands in
+	CodeCallBaseSeveral   = "W13-CALL-BASE-SEVERAL"   // a file writes more than one base expression and the receiver of the call could not be followed to one: the file's base is not given to the call
+	CodeCallEntryTied     = "W13-CALL-ENTRY-TIED"     // an address was looked up in the config table by its host and two or more entries still qualified (same host, same port, a symbol of each in the file, none on the call's own lines): none is taken, the call has no via for its base; the detail names the entries
+)
+
+// Round W13b part 3: an endpoint says what it knows about its own path (address contract v1, role "endpoint").
+// A piece of the path in front of the route site that nobody could resolve is carried to the record as unknown
+// (base_complete false); the node's name and key are what the resolved pieces make, as before.
+const (
+	CodeBaseMountOpen     = "W13-BASE-MOUNT-OPEN"     // the prefix of a mount on the way from the route site to a server root is an expression nothing resolves: the node keeps the path the resolved pieces make, the record says the front part is incomplete; the detail names the expression
+	CodeBaseScopeOpen     = "W13-BASE-SCOPE-OPEN"     // the own prefix of a scope on the way to the root is an expression nothing resolves: same outcome as a mount prefix
+	CodeBaseChainOpen     = "W13-BASE-CHAIN-OPEN"     // the chain from the route site could not be followed to a root (too deep, or a scope the model does not know): the record says the front part is incomplete
+	CodeBaseUnitOpen      = "W13-BASE-UNIT-OPEN"      // a unit-wide prefix (context path, global prefix, application path) is configured by an expression the repository's values do not give: the record says the front part is incomplete, the path has no prefix of that layer
+	CodeBaseUnitAmbiguous = "W13-BASE-UNIT-AMBIGUOUS" // two different unit-wide prefixes of one layer apply to the file alike: none is applied (as before), the record says the front part is incomplete
 )

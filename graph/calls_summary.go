@@ -36,10 +36,25 @@ func (g *Graph) allSites(file string) []*CallSite {
 		for _, s := range fs.summaries {
 			sum[s.site] = true
 		}
-		for _, s := range fs.sites {
-			if !sum[s] || s.collapsed {
-				out = append(out, s)
+		// a call of a summarized function written on a receiver reads as a sink by its name;
+		// the call is the one request the function sends, which the derived site states
+		viaWrapper := map[int]map[string]bool{}
+		for _, d := range g.derived[file] {
+			if d.wrapperFn != "" {
+				if viaWrapper[d.Line] == nil {
+					viaWrapper[d.Line] = map[string]bool{}
+				}
+				viaWrapper[d.Line][d.wrapperFn] = true
 			}
+		}
+		for _, s := range fs.sites {
+			if sum[s] && !s.collapsed {
+				continue
+			}
+			if s.callee != "" && viaWrapper[s.Line][s.callee] {
+				continue
+			}
+			out = append(out, s)
 		}
 	}
 	out = append(out, g.derived[file]...)
@@ -116,7 +131,7 @@ func (g *Graph) propagate(fs *fileSites, sm sinkSummary, fn string, depth int, s
 			continue
 		}
 		seen[key] = true
-		if cc.File != fs.file && !fs.generated && !g.reaches(cc.File, fs.file, fn) {
+		if cc.File != fs.file && !fs.generated && !g.reaches(cc.File, fs.file, fn) && !g.reachesMethod(fs, sm.fnScope, cc, fn) {
 			continue
 		}
 		cf := g.codeFile(cc.File)
@@ -175,6 +190,22 @@ func (g *Graph) reaches(caller, file, fn string) bool {
 	return path.Dir(caller) == path.Dir(file)
 }
 
+// reachesMethod says a call written in another file is a call of the method fn of
+// a type of fs: the caller imports the type's file and calls the name on a
+// receiver (the code index's own test of a method call), where reaches only sees a
+// caller that imports the function by its name.
+func (g *Graph) reachesMethod(fs *fileSites, fnScope int, cc CodeCall, fn string) bool {
+	f := fs.f
+	if f == nil || fnScope < 0 || fnScope >= len(f.Scopes) || len(cc.Recv) == 0 {
+		return false
+	}
+	ts := typeScopeOf(f, fnScope)
+	if ts < 0 || isCtorName(f.Scopes[fnScope].Name) {
+		return false
+	}
+	return g.resolver().Index.CallReaches(cc, fs.file, f.Scopes[ts].Name, fn)
+}
+
 // wrapperSite makes the site a call of a summarized function stands for.
 func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sinkSummary, fn string) *CallSite {
 	res := g.resolver()
@@ -196,7 +227,7 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 		}
 	}
 	site := &CallSite{File: cc.File, Line: cc.Line, Kind: "summary", Method: method, Scope: cc.Scope,
-		Text: clipText(lineText(cf, cc.Line)), Func: "", Recv: ""}
+		Text: clipText(lineText(cf, cc.Line)), Func: "", Recv: "", wrapperFn: fn}
 	site.Func, site.Params = enclosingFunc(cf, cc.Scope)
 	// the names the call passes in place of the ones the sink received whole (K4)
 	for _, id := range sm.site.argIdents {
@@ -216,10 +247,24 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 		if p.Kind == PartIndex && !generatedSink {
 			// a keyed table indexed by a parameter: the caller's literal picks the entry
 			if arg, ok := argFor(call, sm.params, p.Key); ok {
-				if kv := res.Resolve(cc.File, unwrapURL(arg), cc.Line); len(kv.Parts) == 1 && kv.Parts[0].Kind == PartLit {
-					ev := res.tableEntryAt(p, kv.Parts[0].Text)
-					url = appendValue(url, ev)
+				kv := res.Resolve(cc.File, unwrapURL(arg), cc.Line)
+				word, isWord := "", false
+				if len(kv.Parts) == 1 && kv.Parts[0].Kind == PartLit {
+					word, isWord = kv.Parts[0].Text, true
+				} else if t := strings.TrimSpace(unwrapURL(arg)); literalWordRe.MatchString(t) {
+					// a word written as a name of its own (`:alerts`, `alerts:`)
+					word, isWord = strings.Trim(t, ":?!"), true
+				}
+				if isWord {
+					ev := res.tableEntryAt(p, word)
 					g.noteValueNotes(cc.File, cc.Line, ev)
+					if unreadableBase(ev) && placeholderExprRe.MatchString(word) {
+						// the table has an entry for the word and nothing in it reads as a base: the
+						// word the caller passed is the name of the base (kind key in the record)
+						ev = paramValue(word)
+						site.keyWord = word
+					}
+					url = appendValue(url, ev)
 					continue
 				}
 			}
@@ -237,6 +282,12 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 			continue
 		}
 		av := res.Resolve(cc.File, unwrapURL(arg), cc.Line)
+		if len(url.Parts) == 0 && !av.Bound() {
+			// the argument stands where the wrapper's address begins: its base
+			if kv, ok := g.keyReadBase(cc.File, cc.Line, arg); ok {
+				av = kv
+			}
+		}
 		url = appendValue(url, av)
 	}
 	if !generatedSink && !url.Bound() {
@@ -255,6 +306,10 @@ func (g *Graph) wrapperSite(cfs *fileSites, cf *lexis.File, cc CodeCall, sm sink
 		}
 	}
 	site.URL = url
+	if !generatedSink && sm.site.HasBase {
+		// the sink's receiver was built on a base the url starts with: the call is made on it
+		site.HasBase = true
+	}
 	return site
 }
 
@@ -432,4 +487,18 @@ func sortedStringKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// unreadableBase says a table entry's value holds nothing a base can be read
+// from: every piece is unknown.
+func unreadableBase(v Value) bool {
+	if len(v.Parts) == 0 {
+		return true
+	}
+	for _, p := range v.Parts {
+		if p.Kind != PartUnknown {
+			return false
+		}
+	}
+	return true
 }

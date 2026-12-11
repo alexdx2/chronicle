@@ -434,3 +434,18 @@ func TestUnspacedPlusAndWrappedEnvReadReachTheClient(t *testing.T) {
 		})
 	}
 }
+
+// A read that has a default on its own line does not take the address of the next line: that line is another
+// setting. A default wrapped onto the next line is still the read's.
+func TestEnvDefaultOfTheNextSettingIsNotTheReadsDefault(t *testing.T) {
+	tab := &graph.ConfigHosts{}
+	parseEnvDefaults(tab, "src/config/auth.ts", []byte("export const oauthSettings = {\n  clientId: process.env.OAUTH_CLIENT_ID ?? \"portal-web\",\n  redirectUri: \"https://portal.example.test/auth/callback\",\n};\n"))
+	if got := entriesOf(tab); len(got) != 0 {
+		t.Errorf("entries = %v, want none: the address belongs to redirectUri, which reads nothing", got)
+	}
+	tab = &graph.ConfigHosts{}
+	parseEnvDefaults(tab, "app/settings.py", []byte("CATALOG_URL = os.environ.get(\"CATALOG_URL\",\n    \"http://catalog-api:3000\")\n"))
+	if got := entriesOf(tab); got["CATALOG_URL"] != "catalog-api" {
+		t.Errorf("entries = %v, want the wrapped default of CATALOG_URL", got)
+	}
+}

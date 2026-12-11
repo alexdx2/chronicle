@@ -1,5 +1,5 @@
 # Services — tom-and-jerry
-level: services · domain: tom-and-jerry · 4 groups · 0 nodes · 0 arrows · 43 hidden
+level: services · domain: tom-and-jerry · 4 groups · 0 nodes · 4 arrows · 44 hidden
 
 ## arena-api (service) — 5 endpoints · 9 components · 1 model · publishes 1 · consumes 1
 
@@ -8,6 +8,12 @@ level: services · domain: tom-and-jerry · 4 groups · 0 nodes · 0 arrows · 4
 ## spectators-api (service) — 2 endpoints · 4 components · consumes 1
 
 ## tom-api (service) — 3 endpoints · 5 components · 2 models
+
+## Arrows
+- arena-api → jerry-api: binds address
+- arena-api → tom-api: binds address
+- spectators-api → jerry-api: binds address
+- spectators-api → tom-api: binds address
 
 ## Boundary
 - in: battle-results (async)
@@ -21,6 +27,7 @@ level: services · domain: tom-and-jerry · 4 groups · 0 nodes · 0 arrows · 4
 - 2 actor — declared: Player, Spectator
 - 1 file — type:code.file: package
 - 1 broker — filter:layers: kafka
+- 1 external_system — address only: notifications
 - 1 service — empty: scoreboardapi
 - 1 product — declared: tom-and-jerry-arena
 
@@ -31,4 +38,8 @@ arena_api_2["arena-api<br/>5 endpoints · 9 components · 1 model · publishes 1
 jerry_api_2["jerry-api<br/>3 endpoints · 4 components · 2 models"]
 spectators_api_2["spectators-api<br/>2 endpoints · 4 components · consumes 1"]
 tom_api_2["tom-api<br/>3 endpoints · 5 components · 2 models"]
-%% hidden: 13 package (dependency), 13 endpoint (filter:layers), 5 model (filter:layers), 4 enum (filter:layers), 2 topic (filter:layers: battle-queue, battle-results), 2 actor (declared: Player, Spectator), 1 file (type:code.file: package), 1 broker (filter:layers: kafka), 1 service (empty: scoreboardapi), 1 product (declared: tom-and-jerry-arena)
+arena_api_2 -.->|"binds address"| jerry_api_2
+arena_api_2 -.->|"binds address"| tom_api_2
+spectators_api_2 -.->|"binds address"| jerry_api_2
+spectators_api_2 -.->|"binds address"| tom_api_2
+%% hidden: 13 package (dependency), 13 endpoint (filter:layers), 5 model (filter:layers), 4 enum (filter:layers), 2 topic (filter:layers: battle-queue, battle-results), 2 actor (declared: Player, Spectator), 1 file (type:code.file: package), 1 broker (filter:layers: kafka), 1 external_system (address only: notifications), 1 service (empty: scoreboardapi), 1 product (declared: tom-and-jerry-arena)

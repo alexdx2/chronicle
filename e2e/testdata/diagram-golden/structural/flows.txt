@@ -1,5 +1,5 @@
 # Flows — tom-and-jerry
-level: flows · domain: tom-and-jerry · 0 groups · 13 nodes · 0 arrows · 73 hidden
+level: flows · domain: tom-and-jerry · 0 groups · 13 nodes · 0 arrows · 74 hidden
 
 ## arena-api
 - GET /arena/history → arena.controller → history
@@ -35,4 +35,5 @@ level: flows · domain: tom-and-jerry · 0 groups · 13 nodes · 0 arrows · 73 
 - 2 actor — declared: Player, Spectator
 - 1 file — filter:layers: package
 - 1 broker — filter:layers: kafka
+- 1 external_system — address only: notifications
 - 1 product — declared: tom-and-jerry-arena

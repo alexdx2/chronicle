@@ -713,6 +713,10 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		nodeByKey[n.NodeKey] = n
 	}
 
+	// An external system the graph knows only as the target of bindings is an address, not a system
+	// (W13b part 5, B1): hidden on every preset, no class card on C1.
+	addressOnly := addressOnlyExternals(nodes, active)
+
 	// ---- foreign neighbours (rev3 task 8a) ----
 	// A node of ANOTHER domain that shares an active CALLS_SERVICE,
 	// CALLS_ENDPOINT, PUBLISHES_TOPIC or CONSUMES_TOPIC edge with a node of
@@ -1564,6 +1568,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		n := nodeByID[id]
 		if groupsByKey[n.NodeKey] != nil {
 			continue // it is a frame, not a hidden node
+		}
+		if addressOnly[id] {
+			reason = reasonAddressOnly // an address is named as one whichever filter also removes it
 		}
 		k := filteredKey{n.Layer, n.NodeType, reason}
 		filteredCounts[k]++
@@ -2809,10 +2816,21 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		}
 	}
 
+	// keepKeys names what the reader asked for — pinned, focus and path
+	// nodes — which no post-rule may hide (the address-only rule runs on C1
+	// too, so the set is made before the product model).
+	keepKeys := map[string]bool{}
+	for _, ids := range []map[int64]bool{pinned, focusFree, pathPos2bool(pathPos)} {
+		for id := range ids {
+			if n := nodeByID[id]; n != nil {
+				keepKeys[n.NodeKey] = true
+			}
+		}
+	}
 	// The product model on C1: product-named box, actor cards, external
 	// systems folded into class cards (c1_product.go).
 	if spec.Layout.Preset == "c1" && groupsByKey[domain] != nil {
-		in := c1Input{Domain: domain, NodeByID: nodeByID, InView: inView, EdgePasses: edgePasses, EdgeSum: edgeSum, EdgeProof: edgeProof, Edges: domEdges}
+		in := c1Input{AddressOnly: addressOnly, Keep: keepKeys, Domain: domain, NodeByID: nodeByID, InView: inView, EdgePasses: edgePasses, EdgeSum: edgeSum, EdgeProof: edgeProof, Edges: domEdges}
 		for id := range inView {
 			if n := nodeByID[id]; n != nil && !isForeign(id) {
 				in.Nodes = append(in.Nodes, n)
@@ -2969,14 +2987,6 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	// frame counts only what the view draws.
 	// keepKeys names what the reader asked for — pinned, focus and path
 	// nodes — which no post-rule may hide.
-	keepKeys := map[string]bool{}
-	for _, ids := range []map[int64]bool{pinned, focusFree, pathPos2bool(pathPos)} {
-		for id := range ids {
-			if n := nodeByID[id]; n != nil {
-				keepKeys[n.NodeKey] = true
-			}
-		}
-	}
 	if spec.Layout.Preset != "c1" {
 		declared := map[string]bool{}
 		for _, n := range nodeByID {
@@ -2985,6 +2995,15 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 		}
 		applyDeclaredProductRule(view, declared, keepKeys)
+	}
+	if spec.Layout.Preset != "c1" {
+		addressKeys := map[string]bool{}
+		for id := range addressOnly {
+			if n := nodeByID[id]; n != nil {
+				addressKeys[n.NodeKey] = true
+			}
+		}
+		applyAddressOnlyRule(view, addressKeys, keepKeys)
 	}
 	if spec.Layout.Preset == "c2" || spec.Layout.Preset == "services" {
 		applyUnownedCodeRule(view, keepKeys)
@@ -3000,6 +3019,8 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 	if groupBy != "none" && !pathMode && !flowScoped {
 		applyFramelessRule(view, keepKeys)
 	}
+	// A binding is the weaker statement of a dependency a call already draws (W13b part 5, B2).
+	dropBindingsBesideCalls(view)
 
 	// Frame stats speak the container's language — what it exposes,
 	// publishes, consumes and calls; what a broker carries and who talks

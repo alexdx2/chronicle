@@ -81,6 +81,15 @@ type Graph struct {
 	// multiple calls from one file. Materialized as status="external" endpoint
 	// nodes in the post-pass if the target is still external after merging.
 	pendingExtEndpoints []pendingExtEndpoint
+	// ownDefaults are the defaults the code writes where it reads a name, found while the calls of
+	// this resolve were read (W13b Amendment 2): bindings of origin "default". batchFiles are the
+	// files this resolve read: the rows a default stated in another file keeps are carried over.
+	ownDefaults map[string]EnvBinding
+	// stmt are the defaults the statements of the repository's source files give (bindings_defaults.go), worked out
+	// once for the config table stmtFor.
+	stmt       *stmtResult
+	stmtFor    *ConfigHosts
+	batchFiles map[string]bool
 	// pendingCalls holds the calls whose path no endpoint resolved so far;
 	// linkPendingCalls settles them once the batch is resolved. servesCache
 	// remembers, per file, whether it serves routes (one resolve).
@@ -192,6 +201,25 @@ type pendingExtEndpoint struct {
 	// writes is stated by that file: its row goes stale when the file is read
 	// again and the edge is retired when the file no longer makes the call.
 	File string
+	// Line, Assertion and ExtractorID are the call site's: the row of the
+	// endpoint edge repeats the row of the arrow to the host, with the record
+	// of the call (host and path of one call stay together).
+	Line        int
+	Assertion   string
+	ExtractorID string
+	// Addressee is who the call is addressed to as the code writes it, and
+	// RefPath the path the code writes (the key of the reference holds nothing
+	// a binding's value says); Path keeps the configured base path in front,
+	// for the metadata of the arrow (W13b).
+	// Placeholder: the target is a service node of the domain whose status is
+	// external (a service another repository runs, listed by a deployment
+	// document), not an external_system node (W13b part 1d).
+	Placeholder bool
+	Addressee   string
+	// HostName is the name of the system the arrow points at (the host of the
+	// address, or the word made of the variable's name).
+	HostName string
+	RefPath  string
 }
 
 // defaultEvidenceConfidence returns the confidence for an evidence row.

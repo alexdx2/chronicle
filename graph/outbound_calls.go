@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
@@ -101,6 +102,50 @@ var genericAddressWords = map[string]bool{
 
 var camelSplitRe = regexp.MustCompile(`[A-Z]+[a-z0-9]*|[a-z0-9]+`)
 
+// addressWordsLongestFirst are the words genericAddressWords knows, longest first.
+var addressWordsLongestFirst = func() []string {
+	var ws []string
+	for w, generic := range genericAddressWords {
+		if generic {
+			ws = append(ws, w)
+		}
+	}
+	sort.Slice(ws, func(i, j int) bool {
+		if len(ws[i]) != len(ws[j]) {
+			return len(ws[i]) > len(ws[j])
+		}
+		return ws[i] < ws[j]
+	})
+	return ws
+}()
+
+// splitAddressRun reads one word of a key: an upper-case run that ends in a
+// word that only says "address" is that word and what stands before it
+// (ScadaAPIURL: the run APIURL is api and url; BillingHTTPURL: http and url).
+// Any other word is itself, lower-cased.
+func splitAddressRun(w string) []string {
+	lw := strings.ToLower(w)
+	if len(w) < 4 || strings.ToUpper(w) != w || genericAddressWords[lw] {
+		return []string{lw}
+	}
+	var tail []string
+	for {
+		cut := false
+		for _, word := range addressWordsLongestFirst {
+			if len(lw) >= len(word)+2 && strings.HasSuffix(lw, word) {
+				tail = append([]string{word}, tail...)
+				lw = lw[:len(lw)-len(word)]
+				cut = true
+				break
+			}
+		}
+		if !cut {
+			break
+		}
+	}
+	return append([]string{lw}, tail...)
+}
+
 // calleeNameFromConfigKey names the service an address key points at:
 // FLEET_URL, clients.fleet-url, Services:Fleet:Url and FleetServiceUrl are all
 // "fleet". "" when the key says nothing but "url".
@@ -110,7 +155,7 @@ func calleeNameFromConfigKey(key string) string {
 		var toks []string
 		for _, part := range strings.FieldsFunc(segs[i], func(r rune) bool { return r == '_' || r == '-' || r == ' ' }) {
 			for _, w := range camelSplitRe.FindAllString(part, -1) {
-				toks = append(toks, strings.ToLower(w))
+				toks = append(toks, splitAddressRun(w)...)
 			}
 		}
 		for len(toks) > 0 && genericAddressWords[toks[len(toks)-1]] {

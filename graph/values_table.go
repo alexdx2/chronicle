@@ -11,12 +11,20 @@ import (
 // parameter stays a PartIndex, so a wrapper summary puts the caller's literal in and resolves it
 // then; a literal key no entry has is unknown (W8-VAL-NO-ENTRY).
 
+var bareCallsRe = regexp.MustCompile(`^(?:\.[A-Za-z_]\w*[!?]?(?:\(\s*\))?)+$`)
+
 var goMapTypeRe = regexp.MustCompile(`^map\[[^\]]*\][\w.*\[\]]*`)
 
 // tableLiteral reads `{k: v, ...}`, `map[string]string{"k": v}`, `['k' => v]` as its entries.
 func tableLiteral(expr string) ([]kv, bool) {
 	t := strings.TrimSpace(expr)
 	t = strings.TrimSpace(goMapTypeRe.ReplaceAllString(t, ""))
+	// a literal sealed by a call without arguments: `{...}.freeze`
+	if len(t) > 2 && (t[0] == '{' || t[0] == '[') {
+		if k := closeIdx(t); k > 0 && k < len(t)-1 && bareCallsRe.MatchString(t[k+1:]) {
+			t = t[:k+1]
+		}
+	}
 	if len(t) < 2 || !(t[0] == '{' && t[len(t)-1] == '}' || t[0] == '[' && t[len(t)-1] == ']') {
 		return nil, false
 	}
@@ -82,7 +90,7 @@ func (r *Resolver) tableDefs(c vctx, chain []string) []defRef {
 			out = append(out, d)
 			continue
 		}
-		if e := strings.TrimSpace(d.expr); identOnlyRe2.MatchString(e) && e != name && c.f != nil {
+		if e := strings.TrimSpace(d.expr); identOnlyRe.MatchString(e) && e != name && c.f != nil {
 			for _, a := range c.f.Assigns {
 				if a.Name == e {
 					if _, ok := tableLiteral(a.Expr); ok && !seen[c.file+itoa(a.Line)] {
@@ -95,8 +103,6 @@ func (r *Resolver) tableDefs(c vctx, chain []string) []defRef {
 	}
 	return out
 }
-
-var identOnlyRe2 = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
 
 // indexTable evaluates chain[key] when chain names a table the code assigns.
 func (p *px) indexTable(chain []string, key Value) (Value, bool) {
@@ -151,6 +157,9 @@ func (r *Resolver) tableEntry(c vctx, defs []defRef, name, key string) Value {
 
 // tableEntryAt resolves a PartIndex with the literal a caller passes for its key.
 func (r *Resolver) tableEntryAt(pt Part, key string) Value {
+	if pt.Fn.File != "" {
+		return r.tableFnEntryAt(pt, key)
+	}
 	c := r.ctxAt(pt.Table.File, pt.Table.Line)
 	defs := r.tableDefs(c, []string{pt.Text})
 	var at []defRef

@@ -653,6 +653,9 @@ func AsserterClass(e store.EvidenceRow) string {
 var DeterministicExtractorIDs = []string{
 	"chronicle-ast", "chronicle-structural", "chronicle:manifest",
 	DepsExtractorID, "chronicle-config", "okeep-surface",
+	// What the config pass reads from the repository's own files and deployment documents (W13b): the
+	// bindings of deploy and own origin and the units. The scanner reads them itself.
+	"chronicle-deploy-bindings", "chronicle-own-bindings", "chronicle-deploy-units",
 }
 
 // ProofClass says what an evidence row's asserter earns toward "confirmed":

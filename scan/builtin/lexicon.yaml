@@ -342,7 +342,7 @@ calls:
     # a bean or factory function that returns a client is followed by its own name
     clients: [WebClient, RestClient, RestTemplate, HttpClient, Retrofit, GraphQLClient, Client, Session, axios, Faraday, Agent]
   # Words in a receiver name that make a verb call a request (client.get, httpClient.post, session.get).
-  client_words: [client, http, rest, requests, api, session, ky, got]
+  client_words: [client, http, rest, requests, api, session, ky, got, faraday]
   # A `.get(` on one of these receivers reads a collection, not a service.
   non_client_receivers: [registry, map, Map, dict, Dict, headers, Headers, params, cache, Cache, store, env, config, Config, searchParams, query, session, localStorage, sessionStorage, settings, options, opts, formData, FormData, cookies, props, state, context, ctx, registry, mapping, lookup, memo, byId, byName, cacheMap, os.environ, process.env, request.args, request.headers, req.headers, req.query, req.params]
   # Declarative clients: an interface (no implementation in the repository) whose bodyless
@@ -637,6 +637,28 @@ deploy_env_forms:
   container_image_keys: [image]
   # A resource reference in an interpolation is read from the resource's own attribute.
   resource_name_attrs: [name, id]
+  # An address table (W13b U2): a document that gives variables address values and names no unit.
+  # A mapping under a table key of a document of a table kind lists NAME: value pairs; an environment
+  # file (by suffix or prefix) under a deploy or environment directory is read as dotenv.
+  table_keys: [data]
+  table_kinds: [ConfigMap]
+  env_file_suffixes: [.env]
+  env_file_prefixes: [".env."]
+  deploy_dirs: [deploy, deployment, deployments, k8s, kubernetes, manifests, helm, charts, infra]
+  # A directory or a file stem that is itself the environment a document states.
+  env_names: [dev, development, staging, stage, prod, production, qa, test, local]
+  # Where an object writes its namespace; a namespace whose last word (split at - _ .) is an env_names word states the
+  # environment of the object when its path states none (W13b part 5). table_role_words come after the name of the unit
+  # a table (a config map) is the table of: `wr-scheduling-config` is the table of `wr-scheduling`.
+  namespace_keys: [metadata.namespace, namespace]
+  table_role_words: [config, configs, configmap, cm, env, envs, environment, settings, vars, variables, urls, addresses, hosts, endpoints]
+  # Own files (W13b part 4): the spellings of one environment (`Production` states `prod`), applied after env_words to a
+  # configuration document of the repository only; and the words by which a file says it is an example or a template
+  # (a file whose name holds one of them is never read as configuration).
+  env_aliases: {production: prod, development: dev, stage: staging}
+  example_words: [example, sample, template, dist, tmpl, tpl]
+  # Extensions of configuration documents that the fallback syntax would otherwise read as source code.
+  document_exts: [.properties, .config]
 
 # Where a unit's name is written, in order: the first row that reads wins. `image` rows name the
 # artifact that runs (its basename without registry and tag); `names` rows name the deployment.
@@ -650,6 +672,25 @@ deploy_unit_keys:
   doc_name: metadata.name
   # The file that names the chart a directory holds (its name is the unit of a values file with none).
   chart_files: [Chart.yaml, Chart.yml]
+  # Units (W13b U1): a mapping whose entries are units (compose); the other names a unit goes by
+  # (container, host, network aliases), the ports it exposes (a list of `host:container` strings or
+  # of mappings whose port_value_keys name the container port), the containers of a workload, the
+  # kinds of documents that select a workload by labels (a service object) or route a host to a
+  # service (an ingress), and where each writes what it says.
+  collections: [services]
+  container_name: [container_name]
+  hostname: [hostname]
+  network_keys: [networks]
+  alias_keys: [aliases]
+  port_keys: [ports, expose]
+  port_value_keys: [target, containerPort]
+  containers: [containers]
+  service_kinds: [Service]
+  ingress_kinds: [Ingress]
+  selector_keys: [spec.selector]
+  label_keys: [spec.template.metadata.labels, metadata.labels]
+  host_keys: [host]
+  backend_keys: [service.name, serviceName]
 
 # Source extensions that earn an include glob in a seed manifest (scan/bootstrap.go): the
 # languages of the families the route engine reads (routes.engine_exts) plus the schema

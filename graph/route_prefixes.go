@@ -56,6 +56,13 @@ type RoutePrefix struct {
 	// setGlobalPrefix exclude).
 	Exclude []string
 	Sites   []PrefixSite
+	// Expr is the expression the prefix is configured by when the scan read no value for it (a settings
+	// field, an environment read, a property that refers to another property, `${KEY:}`): Prefix is empty
+	// and the route composer settles the expression with the repository's value resolver. When nothing
+	// gives a value the prefix is unknown, not empty (W13b part 3). The file and line it is written at are
+	// Sites[0]. Refs are the properties of the module's configuration the expression names.
+	Expr string
+	Refs []RouteProp
 
 	fileSet map[string]bool
 }
@@ -81,7 +88,16 @@ type RouteNote struct {
 // AddRoutePrefix records a prefix; one with no value and no override is dropped.
 func (c *ConfigHosts) AddRoutePrefix(p RoutePrefix) {
 	// a prefix is a literal or a constant's value: an identifier, an env or
-	// settings read, a template expression or an empty parameter is none (W5)
+	// settings read, a template expression or an empty parameter is none (W5);
+	// one that is an expression stays as an expression the composer settles (W13b part 3)
+	if p.Expr == "" {
+		if why := badPrefixValue(p.Prefix); why != "" && isExprPrefix(p.Prefix) {
+			p.Expr, p.Prefix = strings.TrimSpace(p.Prefix), ""
+			c.NoteRoute(p.Framework, prefixFile(p), "the prefix "+p.Expr+" is not a literal ("+why+"); it is settled with the repository's values")
+		}
+	} else {
+		p.Prefix = ""
+	}
 	for _, v := range []string{p.Prefix, p.Replace} {
 		if why := badPrefixValue(v); why != "" {
 			file := ""
@@ -95,7 +111,7 @@ func (c *ConfigHosts) AddRoutePrefix(p RoutePrefix) {
 		}
 	}
 	p.Prefix = NormalizePrefix(p.Prefix)
-	if p.Prefix == "" && p.Replace == "" {
+	if p.Prefix == "" && p.Replace == "" && p.Expr == "" {
 		return
 	}
 	if p.Dir == "" {
@@ -108,6 +124,24 @@ func (c *ConfigHosts) AddRoutePrefix(p RoutePrefix) {
 		}
 	}
 	c.RoutePrefixes = append(c.RoutePrefixes, p)
+}
+
+// isExprPrefix says a value that is no literal path is an expression (an environment or settings read, a
+// constant's name, a template): something a value can be read for. An empty parameter name is a malformed
+// literal, not an expression.
+func isExprPrefix(v string) bool {
+	return !strings.Contains(badPrefixValue(v), "empty")
+}
+
+// prefixFile is the file a prefix is declared in, for notes.
+func prefixFile(p RoutePrefix) string {
+	if len(p.Files) > 0 {
+		return p.Files[0]
+	}
+	if len(p.Sites) > 0 {
+		return p.Sites[0].File
+	}
+	return ""
 }
 
 // SkippedSource is a source file the scan did not read: Code is the ledger
@@ -174,11 +208,28 @@ func (c *ConfigHosts) routeProp(file, key string) (RouteProp, bool) {
 // one. Two different prefixes of one layer at the same rank are an ambiguity,
 // and then none applies: nothing is guessed.
 func (c *ConfigHosts) choosePrefixes(file string) ([]RoutePrefix, string) {
+	chosen, _, note := choosePrefixesIn(c.RoutePrefixes, file)
+	// a prefix nothing has settled is no prefix the engine composes: the readers of this table (the model's mount
+	// facts, a claim's evidence) see only the ones with a value
 	var out []RoutePrefix
+	for _, rp := range chosen {
+		if rp.Expr == "" {
+			out = append(out, rp)
+		}
+	}
+	return out, note
+}
+
+// choosePrefixesIn is choosePrefixes over a given table (the composer's, with its expressions settled). A
+// prefix that is an expression nothing settled never competes with a literal one of the same rank: the literal
+// stands, as it did before such prefixes were kept, and the expression is returned as shadowed, so the record
+// of the endpoint can say the layer is not fully known (W13b part 3).
+func choosePrefixesIn(table []RoutePrefix, file string) (out, shadowed []RoutePrefix, note string) {
 	for layer := 0; layer < routeLayerCount; layer++ {
-		var cands []RoutePrefix
-		bestRank := -1
-		for _, rp := range c.RoutePrefixes {
+		// the literal prefixes decide as they always did; the expressions nothing settled are the second set
+		var lits, exprs []RoutePrefix
+		litRank, exprRank := -1, -1
+		for _, rp := range table {
 			if rp.Layer != layer {
 				continue
 			}
@@ -186,25 +237,49 @@ func (c *ConfigHosts) choosePrefixes(file string) ([]RoutePrefix, string) {
 			if rank < 0 {
 				continue
 			}
-			switch {
-			case rank > bestRank:
-				bestRank, cands = rank, []RoutePrefix{rp}
-			case rank == bestRank:
-				cands = append(cands, rp)
+			if rp.Expr != "" {
+				switch {
+				case rank > exprRank:
+					exprRank, exprs = rank, []RoutePrefix{rp}
+				case rank == exprRank:
+					exprs = append(exprs, rp)
+				}
+				continue
 			}
+			switch {
+			case rank > litRank:
+				litRank, lits = rank, []RoutePrefix{rp}
+			case rank == litRank:
+				lits = append(lits, rp)
+			}
+		}
+		cands := lits
+		if len(lits) == 0 {
+			cands = exprs
+		} else if len(exprs) > 0 && exprRank >= litRank {
+			shadowed = append(shadowed, exprs...)
 		}
 		if len(cands) == 0 {
 			continue
 		}
 		first := cands[0]
+		differ := false
 		for _, o := range cands[1:] {
-			if o.Prefix != first.Prefix || o.Replace != first.Replace {
-				return nil, "two different " + first.Framework + " prefixes (" + first.Prefix + " and " + o.Prefix + ") apply to the file"
+			if o.Prefix != first.Prefix || o.Replace != first.Replace || o.Expr != first.Expr {
+				if len(lits) > 0 {
+					return nil, nil, "two different " + first.Framework + " prefixes (" + first.Prefix + " and " + o.Prefix + ") apply to the file"
+				}
+				differ = true
 			}
+		}
+		if differ {
+			// several different expressions of one rank and no literal: the layer is unknown, the other layers stand
+			shadowed = append(shadowed, cands...)
+			continue
 		}
 		out = append(out, first)
 	}
-	return out, ""
+	return out, shadowed, ""
 }
 
 // prefixRank is -1 when the prefix does not apply to file. Exact files rank

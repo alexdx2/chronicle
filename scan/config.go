@@ -14,8 +14,10 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/alexdx2/chronicle-core/addrname"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/srccomment"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
@@ -116,7 +118,12 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 		envSrc := !cfg && !reg && !src && isEnvDefaultSource(p)
 		tf := strings.EqualFold(path.Ext(p), ".tf")
 		maybeConnector := strings.EqualFold(path.Ext(p), ".json")
-		if !cfg && !reg && !src && !envSrc && !tf && !maybeConnector {
+		// An environment file that sits beside the code (config/prod.env), outside the deployment directories
+		// part 2 reads: a configuration document of the service that owns it (W13b A3). A file whose name says
+		// it is an example is not read.
+		envBeside := !cfg && !reg && !src && !envSrc && lexicon.Default().EnvFile(path.Base(p)) && !underDeployDir(p) &&
+			!skipDeployPath(p) && !addrname.ExampleFile(p)
+		if !cfg && !reg && !src && !envSrc && !tf && !maybeConnector && !envBeside {
 			continue
 		}
 		fp := filepath.Join(root, filepath.FromSlash(p))
@@ -173,6 +180,18 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 		}
 		lower := strings.ToLower(path.Base(p))
 		switch {
+		case envBeside:
+			// its entries are bindings of an environment and nothing else: kept apart from the table the
+			// resolver, the prompt and the host tests read (ConfigHosts.EnvDocs)
+			ne, nh := len(t.Entries), len(t.HostValues)
+			parseDotenv(t, p, body)
+			for _, e := range t.Entries[ne:] {
+				if e.URL != "" {
+					t.EnvDocs = append(t.EnvDocs, e)
+				}
+			}
+			t.EnvDocs = append(t.EnvDocs, t.HostValues[nh:]...)
+			t.Entries, t.HostValues = t.Entries[:ne], t.HostValues[:nh]
 		case isGenericConfigFile(p) && !strings.HasPrefix(lower, "appsettings") && !strings.HasPrefix(lower, ".env") &&
 			!strings.HasPrefix(lower, "docker-compose") && !strings.HasPrefix(lower, "compose."):
 			parseGenericConfig(t, p, body)
@@ -198,6 +217,7 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 	parsed = append(parsed, collectRoutePrefixes(t, ss, sorted, manifestOf)...)
 	collectBindings(t, root, sorted)
 	applyScanConfig(t, root, sorted, sc, &parsed)
+	collectReaders(t, ss, sorted)
 	sort.Slice(t.Skipped, func(i, j int) bool {
 		if t.Skipped[i].File != t.Skipped[j].File {
 			return t.Skipped[i].File < t.Skipped[j].File

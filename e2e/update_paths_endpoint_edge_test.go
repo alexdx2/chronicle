@@ -9,8 +9,8 @@ import (
 
 // The endpoints of another repository's service that a client file calls.
 const (
-	extEpPrices    = "contract:endpoint:tom-and-jerry:get:/prices"
-	extEpQuotes    = "contract:endpoint:tom-and-jerry:get:/quotes"
+	extEpPrices    = "contract:endpoint:tom-and-jerry:get-pricing-api:/prices"
+	extEpQuotes    = "contract:endpoint:tom-and-jerry:get-pricing-api:/quotes"
 	extCallsPrices = tomClientKey + "->" + extEpPrices + ":CALLS_ENDPOINT"
 	extCallsQuotes = tomClientKey + "->" + extEpQuotes + ":CALLS_ENDPOINT"
 	extSystem      = "service:external_system:tom-and-jerry:pricing-api"
@@ -141,7 +141,7 @@ func TestUpdatePaths_DeletedFileRetiresItsExternalEndpointEdges(t *testing.T) {
 				s.fullScan()
 			}
 			// The file's own node goes with them, and the edges that touch it.
-			lost := []string{extCallsPrices, extCallsQuotes, extCallsSvc, tomCallsStatus, tomCallsSvc,
+			lost := []string{extCallsPrices, extCallsQuotes, extCallsSvc, tomCallsStatus, tomCallsSvc, tomBinds,
 				"code:module:tom-and-jerry:arena-api/src/arena/arena-module->" + tomClientKey + ":CONTAINS",
 				"code:provider:tom-and-jerry:arena-api/src/arena/arena-service->" + tomClientKey + ":INJECTS"}
 			for _, flow := range []string{"get:/arena/history", "get:/arena/score", "post:/arena/attack", "post:/arena/trap", "ws:/watch-battle"} {

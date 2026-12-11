@@ -118,6 +118,12 @@ func (g *Graph) followClientAt(fs *fileSites, name, fn string, line, depth int) 
 				return v, src, true
 			}
 		}
+		// a client the type is given when it is built: the base is written where the type is constructed
+		if v, src, ok, decided := g.ctorBase(fs, name, line, depth); ok {
+			return v, src, true
+		} else if decided {
+			return Value{}, baseSrc{}, false
+		}
 		// the field is set from another name (`http: rc`, `this.http = rc`): follow it
 		for _, a := range f.Assigns {
 			if a.Name == name && identOnlyRe.MatchString(strings.TrimSpace(a.Expr)) && strings.TrimSpace(a.Expr) != name {
@@ -158,25 +164,33 @@ func (g *Graph) followClientAt(fs *fileSites, name, fn string, line, depth int) 
 		}
 	}
 	if name != "" && depth == 0 {
-		// a file that sets exactly one base gives it to the clients it uses
+		// a file that sets exactly one base gives it to the clients it uses. Every base
+		// expression the file writes counts, whether it evaluates or not: a file that
+		// writes several different ones gives none of them to a client nothing led to.
+		exprs := map[string]bool{}
 		var vals []Value
 		var srcs []baseSrc
-		for _, h := range g.baseHits(f, 0, len(f.Src), lx) {
-			if v := g.baseValue(fs.file, f, h); baseUsable(v) {
+		hits := g.baseHits(f, 0, len(f.Src), lx)
+		for _, h := range hits {
+			exprs[strings.TrimSpace(h.Expr)] = true
+			if v := g.baseValue(fs.file, f, h); baseUsable(v) || keyedByParam(f, h.Scope, v) {
 				vals = append(vals, v)
 				srcs = append(srcs, baseSrc{fs.file, h.Line})
 			}
 		}
-		if len(vals) > 0 {
-			same := true
-			for _, v := range vals[1:] {
-				if v.Canonical() != vals[0].Canonical() {
-					same = false
-				}
+		same := len(vals) == len(hits)
+		for _, v := range vals {
+			if same && v.Canonical() != vals[0].Canonical() {
+				same = false
 			}
-			if same {
-				return vals[0], srcs[0], true
+		}
+		if len(exprs) > 1 && !same {
+			if len(vals) > 0 {
+				g.note(Disposition{File: fs.file, Line: line, Kind: "call", Stage: StageResolve, Outcome: OutcomeKept, Code: CodeCallBaseSeveral,
+					Detail: itoa(len(exprs)) + " base expressions in the file; " + name + " was not followed to one of them"})
 			}
+		} else if len(vals) > 0 {
+			return vals[0], srcs[0], true
 		}
 	}
 	if name == "" && fn == "" {
@@ -226,7 +240,7 @@ func fieldOfTypeAt(f *lexis.File, a lexis.Assign, line int) bool {
 	return s.Kind == lexis.ScopeType && s.Line <= line && line <= s.EndLine
 }
 
-var identOnlyRe = regexp.MustCompile(`^[A-Za-z_$][\\w$]*$`)
+var identOnlyRe = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
 
 type span struct{ a, b int }
 
@@ -252,6 +266,27 @@ func baseUsable(v Value) bool {
 		case PartLit, PartEnv, PartKey, PartEntry:
 			return true
 		}
+	}
+	return false
+}
+
+// keyedByParam says a base is an element of a keyed table selected by a
+// parameter of the function the base is written in: its caller's word picks the
+// entry (W13b K1), so the base is not unknown, it is not known here.
+func keyedByParam(f *lexis.File, scope int, v Value) bool {
+	if f == nil || len(v.Parts) != 1 || v.Parts[0].Kind != PartIndex {
+		return false
+	}
+	for _, s := range ancestors(f, scope) {
+		if f.Scopes[s].Kind != lexis.ScopeFunc {
+			continue
+		}
+		for _, p := range f.Scopes[s].Params {
+			if strings.TrimLeft(p, "$") == v.Parts[0].Key {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -318,6 +353,11 @@ var valueKeyRe = regexp.MustCompile(`\$\{([^}:]+)(?::[^}]*)?\}`)
 func (g *Graph) baseValue(file string, f *lexis.File, h baseHit) Value {
 	expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(h.Expr), "!"))
 	v := g.resolver().Resolve(file, expr, h.Line)
+	if !baseUsable(v) {
+		if kv, ok := g.keyReadBase(file, h.Line, expr); ok {
+			return kv
+		}
+	}
 	if len(v.Parts) == 1 && v.Parts[0].Kind == PartParam {
 		if key, ok := g.annotatedParamKey(f, h.Scope, v.Parts[0].Text); ok {
 			return Value{Parts: []Part{{Kind: PartKey, Text: key}}, Sites: v.Sites}

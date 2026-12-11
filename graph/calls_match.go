@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/verify"
@@ -26,7 +27,7 @@ func pathSegs(target string) (host string, segs []string) {
 	t := strings.TrimSpace(cleanCallTarget(target))
 	if i := strings.Index(t, "://"); i >= 0 {
 		t = t[i+3:]
-		j := strings.IndexAny(t, "/?#")
+		j := hostEnd(t)
 		if j < 0 {
 			return t, nil
 		}
@@ -38,9 +39,7 @@ func pathSegs(target string) (host string, segs []string) {
 		}
 		host, t = t[:j], t[j:]
 	}
-	if i := strings.IndexAny(t, "?#"); i >= 0 {
-		t = t[:i]
-	}
+	t = cutQueryFragment(t)
 	for _, s := range strings.Split(strings.Trim(t, "/"), "/") {
 		if s == "" {
 			continue
@@ -48,6 +47,31 @@ func pathSegs(target string) (host string, segs []string) {
 		segs = append(segs, segPattern(s))
 	}
 	return host, segs
+}
+
+// hostEnd is where the host of an address (the text after its scheme) ends: the first
+// slash, query or fragment that is not part of a placeholder. -1 when the text is only a host.
+func hostEnd(t string) int {
+	depth := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case '/':
+			if depth == 0 {
+				return i
+			}
+		case '?', '#':
+			if depth == 0 && !(t[i] == '#' && i+1 < len(t) && t[i+1] == '{') {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func segPattern(s string) string {
@@ -352,13 +376,49 @@ func strongSite(s *CallSite) bool {
 	switch s.URL.Parts[0].Kind {
 	case PartEnv, PartKey, PartEntry:
 		return true
+	case PartParam:
+		return namedBaseSite(s) || keyedBaseSite(s)
 	}
 	return strings.Contains(s.URL.Canonical(), "://")
+}
+
+// valueNamesBase says an address begins with something that names where the request goes:
+// an environment variable, a config key or entry, or a literal host.
+func valueNamesBase(v Value) bool {
+	if len(v.Parts) == 0 {
+		return false
+	}
+	switch v.Parts[0].Kind {
+	case PartEnv, PartKey, PartEntry:
+		return true
+	}
+	return strings.Contains(v.Canonical(), "://")
+}
+
+// namedBaseSite says the address of a site starts with the base the client's
+// type was given when it was built, a name the code writes (a member of a
+// settings object): the name says where the request goes.
+func namedBaseSite(s *CallSite) bool {
+	return len(s.URL.Parts) > 0 && s.URL.Parts[0].Kind == PartParam && s.HasBase && placeholderExprRe.MatchString(s.URL.Parts[0].Text)
+}
+
+// keyedBaseSite says the address of a site starts with the word a caller passed
+// for a table its wrapper indexes (W13b K1): the word names the base.
+func keyedBaseSite(s *CallSite) bool {
+	return s.keyWord != "" && len(s.URL.Parts) > 0 && s.URL.Parts[0].Kind == PartParam && s.URL.Parts[0].Text == s.keyWord
 }
 
 // addable says a site no claim covers is worth a fact: it says something of
 // its own (a literal host or path piece, a base, an env read).
 func (g *Graph) addable(s *CallSite) bool {
+	if keyedBaseSite(s) {
+		return strings.Contains(s.URL.Canonical(), "/")
+	}
+	if namedBaseSite(s) {
+		// a request on a client whose base is a name: it has a path the code writes and the
+		// name of its base, which is what the reference states (W13)
+		return strings.Contains(s.URL.Canonical(), "/")
+	}
 	if len(s.URL.Parts) == 0 || !s.URL.Bound() || s.URL.Parts[0].Kind == PartParam || s.URL.Parts[0].Kind == PartUnknown {
 		return false
 	}
@@ -372,6 +432,16 @@ func (g *Graph) addable(s *CallSite) bool {
 // matchClaims matches the call facts of one file to its sites.
 func (g *Graph) matchClaims(file string, fs *fileSites, sites []*CallSite, facts []Fact) []Fact {
 	out := make([]Fact, 0, len(facts))
+	// the sinks a claim of the file is about: a claim no sink fits is judged against the
+	// others (a sink that another claim stands on is not a sink the first claim missed)
+	fs.fitted = map[*CallSite]bool{}
+	for _, fact := range facts {
+		if isCallFact(fact) && fact.Origin != configUseOrigin && fact.Origin != callSiteOrigin {
+			if s, _ := bestSite(sites, fact); s != nil {
+				fs.fitted[s] = true
+			}
+		}
+	}
 	for _, fact := range facts {
 		if !isCallFact(fact) || fact.Origin == configUseOrigin || fact.Origin == callSiteOrigin {
 			out = append(out, fact)
@@ -408,6 +478,16 @@ func (g *Graph) matchClaims(file string, fs *fileSites, sites []*CallSite, facts
 				if t := strings.TrimSpace(fact.Target); !strings.Contains(t, "://") && strings.HasPrefix(t, "/") && strongSite(s) {
 					fact.Target = s.Target()
 				}
+			} else if t := strings.TrimSpace(fact.Target); fact.Kind == "calls_endpoint" && !strings.Contains(t, "://") && strings.HasPrefix(t, "/") && strongSite(s) {
+				// a claim of an internal call that names a path only, where the sink's client goes
+				// somewhere the code names (a literal host, an env variable, a config key or entry),
+				// is a request to that address: it takes the sink's address as an http_call claim
+				// does (W13b 1e). A sink with no such base leaves the claim as it was.
+				fact.Kind, fact.site, fact.Line = "http_call", s, s.Line
+				if fact.Method == "" {
+					fact.Method = s.Method
+				}
+				fact.Target = s.Target()
 			}
 			out = append(out, fact)
 			continue
@@ -473,6 +553,13 @@ func (g *Graph) unmatchedClaim(file string, fs *fileSites, fact Fact, out []Fact
 						fact.Target = strings.ReplaceAll(v.Canonical(), "{?}", "{_}")
 					}
 				}
+			} else if t := strings.TrimSpace(fact.Target); fact.Kind == "calls_endpoint" && !strings.Contains(t, "://") && strings.HasPrefix(t, "/") {
+				// the same for a claim of an internal call: when the address around the string
+				// names where the request goes it is an http_call to that address (W13b 1e)
+				if v, ok := g.addressAround(fs, lit); ok && valueNamesBase(v) {
+					fact.Kind, fact.site, fact.Line = "http_call", sink, sink.Line
+					fact.Target = strings.ReplaceAll(v.Canonical(), "{?}", "{_}")
+				}
 			}
 			return append(out, fact)
 		}
@@ -485,7 +572,12 @@ func (g *Graph) unmatchedClaim(file string, fs *fileSites, fact Fact, out []Fact
 			fmt.Sprintf("line %d gives a client its base; no sink of the file sends to it", lits[0].Line))
 		return out
 	}
-	sinks := len(fs.sites) + len(fs.opaque)
+	sinks := len(fs.opaque)
+	for _, st := range fs.sites {
+		if !fs.fitted[st] {
+			sinks++
+		}
+	}
 	if sinks == 0 && len(lits) > 0 && strings.Contains(fact.Target, "://") {
 		// the file has no sink of a kind the lexicon names: a literal URL stands where it is written
 		fact.Line = lits[0].Line
@@ -631,9 +723,15 @@ func (g *Graph) consumer(fs *fileSites, lit litRef) *CallSite {
 		}
 	}
 	names := map[string]bool{}
+	result := map[string]bool{} // a name that holds what a call returned when it was given the string
 	for _, a := range f.Assigns {
 		if a.ExprOff > 0 && a.ExprOff <= lit.Off && lit.Off < a.ExprOff+len(a.Expr) {
 			names[a.Name] = true
+			for _, c := range f.Calls {
+				if !c.Decl && a.ExprOff <= c.Off && c.End <= a.ExprOff+len(a.Expr) && c.Off < lit.Off && lit.Off < c.End {
+					result[a.Name] = true
+				}
+			}
 		}
 	}
 	if m := lhsRe.FindStringSubmatch(lineText(f, lit.Line)); m != nil {
@@ -653,7 +751,11 @@ func (g *Graph) consumer(fs *fileSites, lit litRef) *CallSite {
 	bestD := 1 << 30
 	for _, sp := range fs.argSpans {
 		ids := map[string]bool{}
-		for _, w := range identRe.FindAllString(sp.text, -1) {
+		for _, m := range identRe.FindAllStringIndex(sp.text, -1) {
+			w := sp.text[m[0]:m[1]]
+			if result[w] && strings.HasPrefix(sp.text[m[1]:], "[") {
+				continue // a part read from a call's result (`invoice["id"]`) is not the address the string went into
+			}
 			ids[w] = true
 		}
 		for n := range names {
@@ -802,6 +904,10 @@ func pathRunsOf(p string) []string {
 func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx string) (string, string, int) {
 	fs := g.callSites(filePath)
 	if fs.f == nil {
+		// a language the call engine does not read: no site, but the claim may still say which line it is about
+		if l := g.claimLine(filePath, fact, sub, pathLit); l > 0 {
+			return sub, ctx, l
+		}
 		return sub, ctx, fact.Line
 	}
 	site := fact.site
@@ -809,7 +915,15 @@ func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx
 		site, _ = bestSite(g.allSites(filePath), fact)
 	}
 	text, c, line := sub, ctx, fact.Line
+	both := 0
+	if site == nil {
+		both = g.claimLine(filePath, fact, sub, pathLit)
+	}
 	switch {
+	case both > 0:
+		// no site answers for the claim, and one line holds both the name it reads its address from and
+		// the path it states: that line, not the first that holds one of the two
+		line = both
 	case site != nil:
 		// a text the sink's line holds and the claim names (the path, the config
 		// symbol the address came from) vouches for the call better than the
@@ -843,6 +957,60 @@ func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx
 			fmt.Sprintf("the cited line %d is a comment; the anchor moved to line %d", fact.Line, line))
 	}
 	return text, c, line
+}
+
+// claimLine is the line of a call claim that cites none and that no call site answers for (a language the call
+// engine does not read, or a call it did not see): the first live line that holds both the name the claim reads
+// its address from and the path it states. Several calls of a file go through one name, and several names
+// request one path; only the two together say which call the claim is about. 0 when the claim is not such a
+// pair or no line holds it.
+func (g *Graph) claimLine(filePath string, fact Fact, sub, pathLit string) int {
+	if fact.Line > 0 || fact.EvidenceText != "" || len(pathLit) < 2 || !strings.HasPrefix(pathLit, "/") {
+		return 0
+	}
+	// the name: the text the caller cites when it is not the path itself, else what the stated target writes
+	// in front of the path
+	name := sub
+	if name == "" || name == pathLit || strings.Contains(name, "/") {
+		t := strings.TrimSpace(fact.Target)
+		if strings.Contains(t, "://") || !strings.HasSuffix(t, pathLit) {
+			return 0
+		}
+		name = strings.TrimSuffix(t, pathLit)
+	}
+	names := identTokens(name)
+	if len(names) == 0 {
+		return 0
+	}
+	f := g.codeFile(filePath)
+	if f == nil || !f.Known() {
+		src, ok := g.readSourceForConfig(filePath)
+		if !ok {
+			return 0
+		}
+		if code, _ := lexicon.Default().SourceSkip([]byte(src)); code != "" {
+			return 0
+		}
+		if f = lexis.ScanFallback(filePath, []byte(src), nil); f == nil || !f.Known() {
+			return 0
+		}
+	}
+	for i, l := range strings.Split(string(f.MaskedBytes()), "\n") {
+		if !verify.ContainsToken(l, pathLit) {
+			continue
+		}
+		all := true
+		for _, n := range names {
+			if !verify.ContainsToken(l, n) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // isLiteralWordOf says the identifier only occurs inside a string literal of the line.

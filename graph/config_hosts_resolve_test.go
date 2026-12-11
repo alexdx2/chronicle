@@ -116,18 +116,43 @@ func TestHTTPCall_EnvironmentApiUrlIsTheConfiguredHost(t *testing.T) {
 }
 
 func TestHTTPCall_UnresolvedSymbolMintsNoNode(t *testing.T) {
-	for _, target := range []string{
-		"`${environment.apiUrl}/orders`", `Configuration["Missing:Key"]`, "config.GetValue<string>(\"Nope\") + \"/x\"",
-		"${base}/x", "environment.api.url + '/x'",
+	// A symbol nothing resolves never becomes a node named after the symbol. A
+	// call that writes no path of its own is reported unresolved; one that
+	// writes a path with a literal segment, in front of a placeholder, is kept
+	// as a reference (W13, TestW13b_*): the caller's statement "I request
+	// METHOD path". A symbol whose name says it holds an address (apiUrl) ends
+	// as an environment variable of that name does (W13b part 1c, C1): the
+	// callee the name's words stand for is an external system with an arrow to
+	// it; the symbol's own letters are no node.
+	for _, c := range []struct {
+		target string
+		kept   bool
+		callee string // the external system the name's words stand for, when the name says it holds an address
+	}{
+		{"`${environment.apiUrl}/orders`", true, "service:external_system:demo:api"}, {`Configuration["Missing:Key"]`, false, ""},
+		{"config.GetValue<string>(\"Nope\") + \"/x\"", false, ""},
+		{"${base}/x", true, ""}, {"environment.api.url + '/x'", false, ""},
 	} {
+		target := c.target
 		_, s, res := resolveFiles(t, &ConfigHosts{}, srcFacts{"portal-web/src/app/orders.service.ts", []Fact{
 			{Kind: "http_call", From: "OrdersService", FromType: "provider", Target: target, Method: "GET"},
 		}})
-		if names := externalNames(t, s); len(names) != 0 {
-			t.Errorf("%q: external systems minted: %v", target, names)
+		if c.callee == "" {
+			wantOnly(t, target+": external systems", externalNames(t, s))
+			if got := activeEdgesOf(t, s, "CALLS_SERVICE"); len(got) != 0 {
+				t.Errorf("%q: CALLS_SERVICE %v", target, got)
+			}
+		} else {
+			wantOnly(t, target+": external systems", externalNames(t, s), c.callee)
+			if got := activeEdgesOf(t, s, "CALLS_SERVICE"); len(got) != 1 {
+				t.Errorf("%q: CALLS_SERVICE %v, want one to %s", target, got, c.callee)
+			}
 		}
-		if got := activeEdgesOf(t, s, "CALLS_SERVICE"); len(got) != 0 {
-			t.Errorf("%q: CALLS_SERVICE %v", target, got)
+		if c.kept {
+			if len(res.Unresolved) != 0 || len(activeEdgesOf(t, s, "CALLS_ENDPOINT")) != 1 {
+				t.Errorf("%q: unresolved = %+v, CALLS_ENDPOINT = %v, want a kept reference", target, res.Unresolved, activeEdgesOf(t, s, "CALLS_ENDPOINT"))
+			}
+			continue
 		}
 		if len(res.Unresolved) != 1 || res.Unresolved[0].Kind != "http_call" {
 			t.Errorf("%q: unresolved = %+v", target, res.Unresolved)
@@ -176,8 +201,11 @@ func TestHTTPCall_RemotePathIsNotMatchedOnLocalEndpoint(t *testing.T) {
 			{Kind: "endpoint", From: "orders", FromType: "controller", Target: "/orders", Method: "GET"},
 			{Kind: "http_call", From: "orders", FromType: "controller", Target: "`${SALES_API_URL}/orders`", Method: "GET"},
 		}})
-	if got := activeEdgesOf(t, s, "CALLS_ENDPOINT"); len(got) != 0 {
-		t.Errorf("a call to another service's /orders was attributed to the local endpoint: %v", got)
+	// W13b part 1b: the call is kept as a reference addressed to the variable
+	// that names the other service; its key is not the local endpoint's.
+	got := activeEdgesOf(t, s, "CALLS_ENDPOINT")
+	if len(got) != 1 || !strings.HasSuffix(got[0], " -> contract:endpoint:demo:get-sales_api_url:/orders") {
+		t.Errorf("a call to another service's /orders must be a reference of its own, never the local endpoint: %v", got)
 	}
 	wantOnly(t, "external systems", externalNames(t, s), "service:external_system:demo:sales-api")
 }

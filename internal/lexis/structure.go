@@ -331,7 +331,26 @@ func (s *structure) classifyBrace(i int) Scope {
 		if nameTok >= 0 {
 			line = s.t[nameTok].Line
 		}
-		return Scope{Kind: ScopeType, Name: name, Line: line, Interface: iface, nameTok: nameTok}
+		sc := Scope{Kind: ScopeType, Name: name, Line: line, Interface: iface, nameTok: nameTok}
+		if nameTok >= 0 {
+			o := nameTok + 1
+			if s.is(o, "<") { // type parameters: class A<T>(val x: T)
+				for depth := 0; o < i; o++ {
+					if s.is(o, "<") {
+						depth++
+					} else if s.is(o, ">") {
+						if depth--; depth == 0 {
+							o++
+							break
+						}
+					}
+				}
+			}
+			if s.is(o, "(") && s.match[o] > o && s.match[o] < i {
+				sc.Ctor = s.paramNames(o) // a primary constructor: Kotlin, Scala, C#, a Java record
+			}
+		}
+		return sc
 	}
 	// 2. a function by keyword: the last one outside parentheses (an expression-bodied
 	// function before it, `fun a() = x`, is not the one this brace opens)
