@@ -131,10 +131,20 @@ of `--base` and `--head` (like `review A...B`), adds the graph neighbourhood of 
 within `--radius` (default 1), and caps the read set by `--max-files` (80) and `--max-bytes` (1 MiB).
 `--plan` prints that plan as JSON and calls no model; `--files` and `--plan-file` override it.
 `--model` takes `anthropic:<model>`, `gemini:<model>`, `openai:<model>` (any OpenAI-compatible
-server via `OPENAI_BASE_URL`), `openrouter:<model>`, `ollama:<tag>` or `fake:<dir>` (default
+server via `OPENAI_BASE_URL`), `openrouter:<model>`, `ollama:<tag>`, `claude-code:<model>` or `fake:<dir>` (default
 `$CHRONICLE_MODEL`, else the built-in Anthropic model); keys come from `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY` (`GOOGLE_API_KEY` also works), `OPENAI_API_KEY`, `OPENROUTER_API_KEY`; Ollama needs
-none (`OLLAMA_HOST`). OpenRouter reports the cost of every call, which `usage.json` carries as is. Without a key it prints `{"error":...,"skipped":true}` and exits 3,
+none (`OLLAMA_HOST`). `claude-code:<model>` (`llm/claudecode.go`; `haiku`, `sonnet` or a full id) runs on a Claude
+subscription instead of a metered key: one `claude -p` process of the unmodified Claude Code binary per request
+(`CLAUDE_CODE_BIN` picks it), signed in by a local login or by `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`
+in CI. A request is one turn with no tools, MCP servers, settings or session, in an empty directory of its own, the
+system prompt in a file. Of the calling shell's variables the process gets no `ANTHROPIC_*` (print mode would bill a
+key, or send the request and the credential to another endpoint), no `CLAUDECODE` and no `CLAUDE_CODE_*` other than
+the credential (`CLAUDE_CODE_OAUTH_*`) and the client certificate (`CLAUDE_CODE_CLIENT_*`): a request is a session of
+its own, the same from an agent's shell, a terminal and CI (`claudeCodeDropsEnv`). A binary that is signed in to
+nothing is `ErrNoKey` (exit 3, skipped), a missing binary is an error, and the token is cut out of any error text.
+The cost of such a run is `unknown` whatever the model's name (`llm.Unmetered`, `llm.CostOf`): the subscription is
+not billed per call. OpenRouter reports the cost of every call, which `usage.json` carries as is. Without a key it prints `{"error":...,"skipped":true}` and exits 3,
 so a pipeline can tell "skipped" from "failed". `--usage-out <file>` writes the full run result
 JSON (token usage included).
 

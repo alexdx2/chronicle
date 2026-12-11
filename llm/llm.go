@@ -53,7 +53,7 @@ type Response struct {
 
 // Backend is a completion provider.
 type Backend interface {
-	Name() string // "anthropic", "gemini", "openai", "openrouter", "ollama", "fake"
+	Name() string // "anthropic", "gemini", "openai", "openrouter", "ollama", "claude-code", "fake"
 	Model() string
 	Complete(ctx context.Context, req Request) (Response, error)
 }

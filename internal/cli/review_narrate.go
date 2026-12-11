@@ -73,7 +73,7 @@ func runNarrate(ctx context.Context, w io.Writer, opts narrateOptions, env func(
 		return 1, fmt.Errorf("chronicle review narrate: %w", err)
 	}
 	if opts.UsageOut != "" {
-		cost, known := llm.Cost(backend.Model(), resp.Usage)
+		cost, known := llm.CostOf(backend, resp.Usage)
 		u := map[string]any{"model": backend.Name() + ":" + backend.Model(), "usage": resp.Usage, "cost_usd": cost, "cost_known": known}
 		b, _ := json.MarshalIndent(u, "", "  ")
 		if err := os.WriteFile(opts.UsageOut, append(b, '\n'), 0o644); err != nil {

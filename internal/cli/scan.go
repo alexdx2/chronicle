@@ -328,7 +328,7 @@ Exit code 0: complete. 1: error. 2: flags that do not go together. 3: no API key
 	}
 	f := cmd.Flags()
 	f.BoolVar(&o.Full, "full", false, "Scan the whole repository without an agent (required)")
-	f.StringVar(&o.Model, "model", "", "Model spec: anthropic:<model>, gemini:<model>, openai:<model>, openrouter:<model>, ollama:<model>, fake:<dir> (default $CHRONICLE_MODEL or "+defaultExtractModel+")")
+	f.StringVar(&o.Model, "model", "", "Model spec: anthropic:<model>, gemini:<model>, openai:<model>, openrouter:<model>, ollama:<model>, claude-code:<model> (a Claude subscription through the claude binary), fake:<dir> (default $CHRONICLE_MODEL or "+defaultExtractModel+")")
 	f.IntVar(&o.Concurrency, "concurrency", 2, "Parallel model calls")
 	f.IntVar(&o.ContextWindow, "context-window", 0, "Token window to fit each request into, splitting long files into parts (0 = the backend's own)")
 	f.DurationVar(&o.FileTimeout, "file-timeout", 5*time.Minute, "Model time limit per file; a file over it is marked failed and retried by the next run (0 = no limit)")

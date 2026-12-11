@@ -9,6 +9,9 @@ import "strings"
 //	openai:<model>       OPENAI_API_KEY, optional OPENAI_BASE_URL (any OpenAI-compatible server)
 //	openrouter:<model>   OPENROUTER_API_KEY (model ids like "qwen/qwen3.5-35b-a3b")
 //	ollama:<model>       no key; OLLAMA_HOST (default localhost:11434), tags like "qwen3.5:4b"
+//	claude-code:<model>  the Claude Code CLI (`claude -p`), on whatever it is signed in with: a
+//	                     subscription login, or CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`
+//	                     in CI; models like "haiku" or a full id; CLAUDE_CODE_BIN picks the binary
 //	fake:<dir>           fixture replies (a directory made by record: replays its run exactly)
 //	record:<dir>:<spec>  the backend <spec> with every request and answer saved under <dir>
 //
@@ -64,6 +67,8 @@ func Open(spec string, env func(string) string) (Backend, error) {
 		return NewOpenRouter(arg, key), nil
 	case "ollama":
 		return NewOllama(arg, env("OLLAMA_HOST")), nil
+	case "claude-code":
+		return NewClaudeCode(arg, env)
 	}
 	return nil, ErrBadSpec
 }

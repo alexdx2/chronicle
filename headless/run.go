@@ -573,7 +573,7 @@ func summarize(res *RunResult, b llm.Backend) {
 			res.Failed++
 		}
 	}
-	res.CostUSD, res.CostKnown = llm.Cost(b.Model(), res.Totals)
+	res.CostUSD, res.CostKnown = llm.CostOf(b, res.Totals)
 	res.Limitations = []string{"reconcile_endpoints phase not run", "trace_flow phase not run"}
 	if line := WindowOverflowLimitation(res.Files); line != "" {
 		res.Limitations = append(res.Limitations, line)
