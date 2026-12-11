@@ -180,9 +180,13 @@ fallback. `graph show` JSON carries `source`, `code_sha`, `snapshot_id`, `ref`, 
 `chronicle doctor` prints a "graph publications" section.
 
 Trust: `snapshot.LoadVerifier` is fail-closed. It reads `publishers` from the manifest at the origin
-default branch (origin/HEAD, then refs/remotes/origin/main; if an `origin` remote exists but neither
-resolves, it errors (fail-closed); only without an `origin` remote does it fall back to local `main`,
-then `HEAD`), never from the working tree. Only when the manifest is absent or has no publishers does it return TrustAll (with
+default branch (`snapshot.DefaultBranchRef`: origin/HEAD, then the branch the environment names, then
+refs/remotes/origin/main; if an `origin` remote exists but none resolves, it errors (fail-closed); only without an
+`origin` remote does it fall back to local `main`, then `HEAD`), never from the working tree. A CI clone has no
+origin/HEAD, so the CI names the branch: `CHRONICLE_DEFAULT_BRANCH` (any CI), then `CI_DEFAULT_BRANCH` (GitLab sets
+it in every job). A named branch that is not fetched is an error, and origin/main is not tried in its place. Refs are
+checked with `git show-ref --verify` and the manifest is read from the resolved commit id: `rev-parse` would let a tag
+that spells `refs/remotes/origin/<branch>` stand in for a branch that is not there. Only when the manifest is absent or has no publishers does it return TrustAll (with
 a warning). With publishers, only chain commits with a good SSH signature from `allowed_signers`
 count. Heads are never signed. `Verifier.GitArgs()` supplies `gpg.ssh.allowedSignersFile` /
 `revocationFile`, and signatures are checked through `git log` with `%G?`.

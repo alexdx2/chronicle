@@ -190,6 +190,8 @@ func TestLoadVerifier_RevokedFileWhenConfigured(t *testing.T) {
 }
 
 func TestDefaultBranchRef(t *testing.T) {
+	t.Setenv(EnvDefaultBranch, "")
+	t.Setenv(EnvCIDefaultBranch, "")
 	repo := initGitRepoT(t)
 	if got, err := DefaultBranchRef(repo); err != nil || got != "HEAD" {
 		t.Fatalf("empty repo without origin: want HEAD, got %s, %v", got, err)
@@ -211,7 +213,124 @@ func TestDefaultBranchRef(t *testing.T) {
 	}
 }
 
+// A CI clone (git init + git fetch) has no origin/HEAD. The engine's only
+// guess was origin/main, so a repository whose default branch is master failed
+// every restore in CI. The CI system names the branch in the environment.
+func TestDefaultBranchRef_EnvironmentNamesTheBranch(t *testing.T) {
+	t.Setenv(EnvDefaultBranch, "")
+	t.Setenv(EnvCIDefaultBranch, "")
+	repo := initGitRepoT(t)
+	writeFileT(t, repo, "f", "1")
+	runGitT(t, repo, "add", "f")
+	runGitT(t, repo, "commit", "-q", "-m", "c")
+	addOriginT(t, repo)
+	head := captureGitT(t, repo, "rev-parse", "HEAD")
+	runGitT(t, repo, "update-ref", "refs/remotes/origin/master", head)
+
+	if got, err := DefaultBranchRef(repo); err == nil {
+		t.Fatalf("origin/master only, nothing names it: must error, got %s", got)
+	} else if !strings.Contains(err.Error(), EnvDefaultBranch) {
+		t.Fatalf("the error must say how to name the branch: %v", err)
+	}
+
+	t.Setenv(EnvCIDefaultBranch, "master")
+	if got, err := DefaultBranchRef(repo); err != nil || got != "refs/remotes/origin/master" {
+		t.Fatalf("CI_DEFAULT_BRANCH=master: got %s, %v", got, err)
+	}
+	if v, err := LoadVerifier(repo); err != nil {
+		t.Fatalf("LoadVerifier must resolve through the named branch: %v", err)
+	} else {
+		v.Close()
+	}
+
+	// A branch called main beside a default called master is not the authority.
+	runGitT(t, repo, "update-ref", "refs/remotes/origin/main", head)
+	if got, err := DefaultBranchRef(repo); err != nil || got != "refs/remotes/origin/master" {
+		t.Fatalf("a stray origin/main must not win over the named branch: got %s, %v", got, err)
+	}
+
+	// The operator's variable is asked before the CI system's.
+	runGitT(t, repo, "update-ref", "refs/remotes/origin/trunk", head)
+	t.Setenv(EnvDefaultBranch, "trunk")
+	if got, err := DefaultBranchRef(repo); err != nil || got != "refs/remotes/origin/trunk" {
+		t.Fatalf("CHRONICLE_DEFAULT_BRANCH first: got %s, %v", got, err)
+	}
+
+	// A named branch that was not fetched is an error, never a fall back to origin/main.
+	t.Setenv(EnvDefaultBranch, "release")
+	if got, err := DefaultBranchRef(repo); err == nil {
+		t.Fatalf("named but not fetched: must error, got %s", got)
+	} else if !strings.Contains(err.Error(), EnvDefaultBranch) || !strings.Contains(err.Error(), "release") {
+		t.Fatalf("the error must name the variable and the branch: %v", err)
+	}
+
+	// The clone's own record still wins over the environment.
+	runGitT(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+	if got, err := DefaultBranchRef(repo); err != nil || got != "refs/remotes/origin/main" {
+		t.Fatalf("origin/HEAD wins: got %s, %v", got, err)
+	}
+}
+
+// Without an origin remote the environment is not asked: there is no
+// origin/<branch> to resolve, and local state stays the fallback.
+func TestDefaultBranchRef_EnvironmentIgnoredWithoutOrigin(t *testing.T) {
+	t.Setenv(EnvDefaultBranch, "")
+	t.Setenv(EnvCIDefaultBranch, "master")
+	repo := initGitRepoT(t)
+	writeFileT(t, repo, "f", "1")
+	runGitT(t, repo, "add", "f")
+	runGitT(t, repo, "commit", "-q", "-m", "c")
+	if got, err := DefaultBranchRef(repo); err != nil || got != "refs/heads/main" {
+		t.Fatalf("no origin: want refs/heads/main, got %s, %v", got, err)
+	}
+}
+
+// git rev-parse guesses: for a name that is not a ref it also tries
+// refs/tags/<name>. A tag that spells "refs/remotes/origin/<branch>" must not
+// stand in for a default branch that was never fetched, or whoever may push a
+// tag could supply the trust list.
+func TestDefaultBranchRef_LookalikeTagIsNotTheBranch(t *testing.T) {
+	t.Setenv(EnvDefaultBranch, "")
+	t.Setenv(EnvCIDefaultBranch, "")
+	repo := initGitRepoT(t)
+	writeFileT(t, repo, "f", "1")
+	runGitT(t, repo, "add", "f")
+	runGitT(t, repo, "commit", "-q", "-m", "c")
+	addOriginT(t, repo)
+	head := captureGitT(t, repo, "rev-parse", "HEAD")
+	for _, branch := range []string{"master", "main", "trunk"} {
+		runGitT(t, repo, "update-ref", "refs/tags/refs/remotes/origin/"+branch, head)
+	}
+	// The premise: git itself would answer for the missing branch.
+	if got := captureGitT(t, repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/master^{commit}"); got != head {
+		t.Fatalf("premise: rev-parse resolves the lookalike tag, got %q", got)
+	}
+
+	// No origin/HEAD, nothing named: origin/main is only the tag.
+	if got, err := DefaultBranchRef(repo); err == nil {
+		t.Fatalf("a tag spelling origin/main must not be the default branch, got %s", got)
+	}
+	// The environment names a branch that is only the tag.
+	t.Setenv(EnvCIDefaultBranch, "master")
+	if got, err := DefaultBranchRef(repo); err == nil {
+		t.Fatalf("a tag spelling origin/master must not be the named branch, got %s", got)
+	}
+	if v, err := LoadVerifier(repo); err == nil {
+		v.Close()
+		t.Fatal("LoadVerifier must not read the trust list from a lookalike tag")
+	}
+	// origin/HEAD points at a branch that is only the tag.
+	t.Setenv(EnvCIDefaultBranch, "")
+	runGitT(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+	if v, err := LoadVerifier(repo); err == nil {
+		v.Close()
+		t.Fatal("LoadVerifier must not follow a dangling origin/HEAD to a lookalike tag")
+	}
+}
+
 func TestLoadVerifier_UnresolvableDefaultErrors(t *testing.T) {
+	t.Setenv(EnvDefaultBranch, "")
+	t.Setenv(EnvCIDefaultBranch, "")
 	repo := initGitRepoT(t)
 	writeFileT(t, repo, "f", "1")
 	runGitT(t, repo, "add", "f")

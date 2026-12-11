@@ -39,28 +39,84 @@ type Verifier struct {
 	revokedPath string
 }
 
+// Environment variables that name the origin default branch for a clone that
+// does not record it. A CI clone is made with git init + git fetch, so it has
+// no refs/remotes/origin/HEAD; the CI system knows the branch and says it here.
+const (
+	// EnvDefaultBranch is set by the operator, for any CI system.
+	EnvDefaultBranch = "CHRONICLE_DEFAULT_BRANCH"
+	// EnvCIDefaultBranch is predefined by GitLab CI in every job.
+	EnvCIDefaultBranch = "CI_DEFAULT_BRANCH"
+)
+
 // DefaultBranchRef is the ref whose manifest is the trust authority: the
-// branch origin/HEAD points to, else refs/remotes/origin/main, else
-// refs/heads/main, else HEAD. The working tree is never the authority.
-// The HEAD fallback is allowed only when the repository has no origin
-// remote; with an origin but no resolvable default it is an error (fail
-// closed), never a silent fall back to local state.
+// branch origin/HEAD points to, else the branch the environment names
+// (CHRONICLE_DEFAULT_BRANCH, then CI_DEFAULT_BRANCH), else
+// refs/remotes/origin/main, else refs/heads/main, else HEAD. The working tree
+// is never the authority. The HEAD fallback is allowed only when the
+// repository has no origin remote; with an origin but no resolvable default it
+// is an error (fail closed), never a silent fall back to local state. A branch
+// the environment names must be fetched: when it is not, that is an error too,
+// and origin/main is not tried in its place (a repository whose default is
+// master may also carry a branch called main, which is not the authority).
 func DefaultBranchRef(repoRoot string) (string, error) {
 	if out, err := runGit(repoRoot, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"); err == nil {
 		if ref := strings.TrimSpace(out); strings.HasPrefix(ref, "refs/remotes/origin/") {
 			return ref, nil
 		}
 	}
-	if _, err := runGit(repoRoot, "rev-parse", "--verify", "-q", "--end-of-options", "refs/remotes/origin/main"); err == nil {
+	_, originErr := runGit(repoRoot, "remote", "get-url", "origin")
+	hasOrigin := originErr == nil
+	if hasOrigin {
+		for _, name := range []string{EnvDefaultBranch, EnvCIDefaultBranch} {
+			branch := strings.TrimSpace(os.Getenv(name))
+			if branch == "" {
+				continue
+			}
+			ref := "refs/remotes/origin/" + branch
+			if !refExists(repoRoot, ref) {
+				return "", fmt.Errorf("snapshot: %s names the default branch %q, but %s is not in %s: fetch it (git fetch origin %s)", name, branch, ref, repoRoot, branch)
+			}
+			return ref, nil
+		}
+	}
+	if refExists(repoRoot, "refs/remotes/origin/main") {
 		return "refs/remotes/origin/main", nil
 	}
-	if _, err := runGit(repoRoot, "remote", "get-url", "origin"); err == nil {
-		return "", fmt.Errorf("snapshot: cannot determine origin default branch for %s: fetch it or run git remote set-head origin -a", repoRoot)
+	if hasOrigin {
+		return "", fmt.Errorf("snapshot: cannot determine origin default branch for %s: run git remote set-head origin -a, or set %s (GitLab CI sets %s by itself)", repoRoot, EnvDefaultBranch, EnvCIDefaultBranch)
 	}
-	if _, err := runGit(repoRoot, "rev-parse", "--verify", "-q", "--end-of-options", "refs/heads/main"); err == nil {
+	if refExists(repoRoot, "refs/heads/main") {
 		return "refs/heads/main", nil
 	}
 	return "HEAD", nil
+}
+
+// refExists says whether exactly this ref is in the repository. rev-parse is
+// not the question to ask: for a name that is not a ref it goes on guessing
+// (refs/tags/<name>, refs/heads/<name>, ...), so a tag that merely spells
+// "refs/remotes/origin/main" would answer for a branch that was never fetched.
+func refExists(repoRoot, ref string) bool {
+	_, err := runGit(repoRoot, "show-ref", "--verify", "--quiet", "--", ref)
+	return err == nil
+}
+
+// trustCommit is the commit the trust authority ref points to, resolved
+// without git's name guessing (see refExists): the manifest is then read from
+// that commit id, never from a name that could mean something else.
+func trustCommit(repoRoot, ref string) (string, error) {
+	if ref != "HEAD" && !refExists(repoRoot, ref) {
+		return "", fmt.Errorf("%s is not a ref in %s", ref, repoRoot)
+	}
+	out, err := runGit(repoRoot, "rev-parse", "--verify", "-q", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	commit := strings.TrimSpace(out)
+	if commit == "" {
+		return "", fmt.Errorf("%s resolves to nothing", ref)
+	}
+	return commit, nil
 }
 
 // LoadVerifier reads publishers from the manifest at DefaultBranchRef.
@@ -71,12 +127,13 @@ func LoadVerifier(repoRoot string) (*Verifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := runGit(repoRoot, "rev-parse", "--verify", "-q", "--end-of-options", ref+"^{commit}"); err != nil {
+	commit, err := trustCommit(repoRoot, ref)
+	if err != nil {
 		return nil, fmt.Errorf("snapshot: LoadVerifier: default branch %s does not resolve: %w", ref, err)
 	}
-	// ref resolves to a commit, so ls-tree succeeding with empty output means
-	// the path is absent; any ls-tree failure is a real git error.
-	listed, err := runGit(repoRoot, "ls-tree", "--name-only", ref, "--", ManifestPath)
+	// The commit exists, so ls-tree succeeding with empty output means the
+	// path is absent; any ls-tree failure is a real git error.
+	listed, err := runGit(repoRoot, "ls-tree", "--name-only", commit, "--", ManifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: LoadVerifier: look up %s at %s: %w", ManifestPath, ref, err)
 	}
@@ -84,7 +141,7 @@ func LoadVerifier(repoRoot string) (*Verifier, error) {
 		return &Verifier{Mode: TrustAll, Warnings: []string{
 			fmt.Sprintf("no %s at %s: trusting every chronicle/graphs/* commit (configure publishers for a team)", ManifestPath, ref)}}, nil
 	}
-	data, err := gitdiff.Show(repoRoot, ref, ManifestPath)
+	data, err := gitdiff.Show(repoRoot, commit, ManifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: LoadVerifier: %w", err)
 	}
