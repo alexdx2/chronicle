@@ -190,17 +190,11 @@ func TestListDomainKeyBesideName(t *testing.T) {
 			t.Errorf("ScanConfigFor(%q) = %v %v", ref, cfg, ok)
 		}
 	}
-	if got := m.DomainAliases("auto"); len(got) != 1 || got[0] != "okeep.auto (autocar)" {
-		t.Errorf("aliases = %v", got)
-	}
 	mm, err := Load([]byte("domains:\n  analytics:\n    name: okeep.analytics\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mm.Domains[0].DomainKey() != "analytics" || mm.DomainForFile("x") != "_unassigned" {
 		t.Errorf("map form = %+v", mm.Domains)
-	}
-	if got := mm.DomainAliases("analytics"); len(got) != 1 || got[0] != "okeep.analytics" {
-		t.Errorf("map aliases = %v", got)
 	}
 }

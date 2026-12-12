@@ -459,19 +459,3 @@ func matchSegs(pathSegs, patSegs []string) bool {
 	}
 	return j == len(patSegs)
 }
-
-// DomainAliases are the display names of the manifest's domains that differ from their keys and are no other
-// domain's key: names an older scan may have stamped nodes with (the graph's domain is the key).
-func (m *Manifest) DomainAliases(domainKey string) []string {
-	keys := map[string]bool{}
-	for _, d := range m.Domains {
-		keys[d.DomainKey()] = true
-	}
-	var out []string
-	for _, d := range m.Domains {
-		if d.DomainKey() == domainKey && d.Name != "" && d.Name != domainKey && !keys[d.Name] {
-			out = append(out, d.Name)
-		}
-	}
-	return out
-}
