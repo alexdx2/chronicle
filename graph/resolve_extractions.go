@@ -2242,12 +2242,13 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		// class-shaped / hyphenated name the file neither imports nor defines
 		// (networkPeer has the whole rule). A function, a member access, a file
 		// name or an imported class is a code reference and mints nothing.
-		if why, ok := g.graphQLOperationName(filePath, toName); ok {
+		peerKn := g.peerKnowledge(domainKey, filePath)
+		if why, ok := g.graphQLOperationName(filePath, toName, peerKn.resolves); ok {
 			return counts, &UnresolvedRef{
 				FromFile: filePath, Kind: "calls_service", Target: toName, Reason: why, Code: CodeCallGQLOperation,
 			}, nil
 		}
-		if ok, why := networkPeer(peerCallsService, toName, g.peerKnowledge(domainKey, filePath)); !ok {
+		if ok, why := networkPeer(peerCallsService, toName, peerKn); !ok {
 			return counts, &UnresolvedRef{
 				FromFile: filePath, Kind: "calls_service", Target: toName, Reason: why,
 			}, nil

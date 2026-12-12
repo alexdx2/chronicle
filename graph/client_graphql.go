@@ -895,22 +895,83 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	return err
 }
 
-// graphQLOperationName says a calls_service target is the name of a GraphQL operation: it is defined in a
-// document of the repository (the index of this resolve), or the file imports or uses a name codegen derives
-// from it (<Name>Document, <Name>Query, use<Name>[Lazy|Suspense]Query). Such a name is a request the file
-// sends, never a service it talks to. The index is the one matchCallSites built for this resolve.
-func (g *Graph) graphQLOperationName(file, name string) (reason string, ok bool) {
+// graphQLOperationName says a calls_service target is the name of a GraphQL operation the call-site file
+// itself deals with, not a service. A name the graph knows as a service, alias or configured host is a
+// service whatever a document says (resolves). Otherwise the operation (the target, or the target without
+// its codegen form: `<Name>Document`, `use<Name>[Lazy|Suspense]<Kind>`) must be defined in a document of the
+// index of this resolve, and either the target is itself a codegen form or the file defines the operation,
+// imports it by name or uses a name derived from it. A name that only some other file's document defines is
+// no evidence about this file.
+func (g *Graph) graphQLOperationName(file, name string, resolves func(string) bool) (reason string, ok bool) {
 	gi := g.gqlIdx
-	if gi == nil || name == "" || !peerPascalRe.MatchString(name) {
+	if gi == nil || name == "" || !peerPascalRe.MatchString(name) && !gqlHookShaped(g.lex().Calls.GraphQLDocuments, name) {
 		return "", false
 	}
-	if len(gi.byName[name]) > 0 {
-		return "the name is a GraphQL operation defined in the repository", true
+	if resolves != nil && resolves(name) {
+		return "", false
 	}
 	cfg := g.lex().Calls.GraphQLDocuments
-	var cands []string
+	base, derived := gqlBaseName(cfg, name)
+	if len(gi.byName[base]) == 0 {
+		return "", false
+	}
+	if derived {
+		return "the target is the code generated for the GraphQL operation " + base, true
+	}
+	for _, d := range gi.byName[base] {
+		if d.file == file {
+			return "the file defines the GraphQL operation " + base, true
+		}
+	}
+	f := g.codeFile(file)
+	if f == nil {
+		return "", false
+	}
+	imported, live := importedNames(f), liveText(f)
+	cands := append([]string{base}, gqlDerivedNames(cfg, base)...)
+	for _, c := range cands {
+		if imported[c] || c != base && containsWord(live, c) {
+			return "the file imports or uses " + c + ", the code generated for the GraphQL operation " + base, true
+		}
+	}
+	return "", false
+}
+
+// gqlHookShaped says a name is a codegen hook (`use<Name>Query`): it starts with a lower-case prefix, so the
+// PascalCase test alone would pass it by.
+func gqlHookShaped(cfg lexicon.GraphQLDocuments, name string) bool {
+	return cfg.HookPrefix != "" && strings.HasPrefix(name, cfg.HookPrefix) && len(name) > len(cfg.HookPrefix)
+}
+
+// gqlBaseName strips the codegen form from a name: `ListWidgetsDocument` and `useListWidgetsLazyQuery` are
+// ListWidgets. derived says something was stripped.
+func gqlBaseName(cfg lexicon.GraphQLDocuments, name string) (string, bool) {
+	if cfg.DocumentSuffix != "" && strings.HasSuffix(name, cfg.DocumentSuffix) && len(name) > len(cfg.DocumentSuffix) {
+		return strings.TrimSuffix(name, cfg.DocumentSuffix), true
+	}
+	if gqlHookShaped(cfg, name) {
+		rest := strings.TrimPrefix(name, cfg.HookPrefix)
+		for k := range cfg.KindSuffixes {
+			if strings.HasSuffix(rest, k) && len(rest) > len(k) {
+				rest = strings.TrimSuffix(rest, k)
+				for _, m := range cfg.HookModifiers {
+					if strings.HasSuffix(rest, m) && len(rest) > len(m) {
+						rest = strings.TrimSuffix(rest, m)
+						break
+					}
+				}
+				return rest, true
+			}
+		}
+	}
+	return name, false
+}
+
+// gqlDerivedNames are the names codegen derives from an operation name.
+func gqlDerivedNames(cfg lexicon.GraphQLDocuments, name string) []string {
+	var out []string
 	if cfg.DocumentSuffix != "" {
-		cands = append(cands, name+cfg.DocumentSuffix)
+		out = append(out, name+cfg.DocumentSuffix)
 	}
 	kinds := make([]string, 0, len(cfg.KindSuffixes))
 	for k := range cfg.KindSuffixes {
@@ -918,24 +979,13 @@ func (g *Graph) graphQLOperationName(file, name string) (reason string, ok bool)
 	}
 	sort.Strings(kinds)
 	for _, k := range kinds {
-		cands = append(cands, name+k)
+		out = append(out, name+k)
 		if cfg.HookPrefix != "" {
-			cands = append(cands, cfg.HookPrefix+name+k)
+			out = append(out, cfg.HookPrefix+name+k)
 			for _, m := range cfg.HookModifiers {
-				cands = append(cands, cfg.HookPrefix+name+m+k)
+				out = append(out, cfg.HookPrefix+name+m+k)
 			}
 		}
 	}
-	f := g.codeFile(file)
-	if f == nil || len(cands) == 0 {
-		return "", false
-	}
-	imported := importedNames(f)
-	live := liveText(f)
-	for _, c := range cands {
-		if imported[c] || containsWord(live, c) {
-			return "the file imports or uses " + c + ", the code generated for a GraphQL operation of this name", true
-		}
-	}
-	return "", false
+	return out
 }

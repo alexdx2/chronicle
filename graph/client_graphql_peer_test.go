@@ -1,25 +1,30 @@
 package graph
 
 import (
+	"encoding/json"
+
+	"github.com/alexdx2/chronicle-core/store"
 	"strings"
 	"testing"
 )
 
 const cgpDoc = "mutation CreateDashboardView($n: String!) { createDashboardView(name: $n) { id } }\n" +
 	"query ListWidgets { listWidgets { id } }\n" +
-	"query LoadMenu { loadMenu { id } }\n"
+	"query LoadMenu { loadMenu { id } }\n" +
+	"query Stripe { stripeInfo { id } }\n" +
+	"mutation SaveWidgetConfig { saveWidgetConfig }\n"
 
-const cgpPage = "import { useListWidgetsQuery, SaveWidgetConfigDocument } from '../generated';\n" +
+// the editor imports CreateDashboardView by name, a hook and a document of ListWidgets and SaveWidgetConfig
+const cgpPage = "import { CreateDashboardView, useListWidgetsQuery, SaveWidgetConfigDocument } from '../generated';\n" +
 	"import { ToastService } from './toast';\n" +
 	"export function P() { useListWidgetsQuery(); return client.mutate({ mutation: SaveWidgetConfigDocument }); }\n"
 
-func cgpResolve(t *testing.T, targets ...string) (*Graph, []string) {
+func cgpResolve(t *testing.T, page string, targets ...string) (*Graph, []string) {
 	t.Helper()
 	files := map[string]string{
 		"crm/src/lib/ops.graphql":  cgpDoc,
-		"crm/src/pages/editor.tsx": cgpPage,
+		"crm/src/pages/editor.tsx": page,
 		"crm/src/pages/other.tsx":  "export const x = 1;\n",
-		"crm/src/pages/stripe.tsx": "export const y = 2;\n",
 	}
 	cfg := w13Cfg(t, files)
 	var facts []Fact
@@ -33,19 +38,74 @@ func cgpResolve(t *testing.T, targets ...string) (*Graph, []string) {
 	return g, externalNames(t, s)
 }
 
-func TestCallsService_GraphQLOperationNameIsNoExternalSystem(t *testing.T) {
-	g, ext := cgpResolve(t, "CreateDashboardView", "LoadMenu", "ListWidgets", "SaveWidgetConfig", "BillingGateway")
-	if len(ext) != 1 || !strings.HasSuffix(ext[0], "billing-gateway") {
+func hasExternal(ext []string, suffix string) bool {
+	for _, e := range ext {
+		if strings.HasSuffix(e, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCallsService_OperationTheFileUsesIsNoExternalSystem(t *testing.T) {
+	g, ext := cgpResolve(t, cgpPage, "CreateDashboardView", "ListWidgets", "SaveWidgetConfig", "BillingGateway")
+	if len(ext) != 1 || !hasExternal(ext, "billing-gateway") {
 		t.Errorf("external systems = %v, want only billing-gateway", ext)
 	}
-	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 4 {
-		t.Errorf("%s rows = %d, want 4 (operation defined, hook imported, document imported); ext %v", CodeCallGQLOperation, got, ext)
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 3 {
+		t.Errorf("%s rows = %d, want 3 (imported by name, hook, document); ext %v", CodeCallGQLOperation, got, ext)
 	}
 }
 
-func TestCallsService_NonOperationPascalNameStillMints(t *testing.T) {
-	_, ext := cgpResolve(t, "BillingGateway")
-	if len(ext) != 1 {
-		t.Errorf("external systems = %v, want BillingGateway", ext)
+// an operation some other file's document defines says nothing about this file
+func TestCallsService_BareIndexHitInAnUnrelatedFileStays(t *testing.T) {
+	_, ext := cgpResolve(t, "export const y = 2;\n", "Stripe", "LoadMenu")
+	if !hasExternal(ext, "stripe") || !hasExternal(ext, "load-menu") {
+		t.Errorf("external systems = %v, want stripe and load-menu to stay", ext)
+	}
+}
+
+// a target that is itself the generated form of an operation is that operation
+func TestCallsService_GeneratedFormTargetIsTheOperation(t *testing.T) {
+	g, ext := cgpResolve(t, "export const y = 2;\n", "ListWidgetsDocument", "useListWidgetsLazyQuery", "useUnknownThingQuery")
+	if hasExternal(ext, "list-widgets-document") || hasExternal(ext, "use-list-widgets-lazy-query") {
+		t.Errorf("a generated form became an external system: %v", ext)
+	}
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 2 {
+		t.Errorf("%s rows = %d, want 2; ext %v", CodeCallGQLOperation, got, ext)
+	}
+}
+
+// a name the graph knows as a service stays a service, whatever a document and the file's imports say
+func TestCallsService_KnownServiceIsNotSuppressed(t *testing.T) {
+	files := map[string]string{
+		"crm/src/lib/ops.graphql":  cgpDoc,
+		"crm/src/pages/editor.tsx": "import { Stripe } from '../generated';\nexport const y = Stripe;\n",
+	}
+	cfg := w13Cfg(t, files)
+	g, s := newTwinGraph(t)
+	g.SetConfigHosts("demo", cfg)
+	revID, _ := s.CreateRevision("demo", "s1", "", "manual", "full", "{}")
+	if _, err := s.UpsertNode(store.NodeRow{NodeKey: "service:service:demo:stripe", Layer: "service", NodeType: "service", DomainKey: "demo", Name: "stripe",
+		Status: "active", FirstSeenRevisionID: revID, LastSeenRevisionID: revID, Confidence: 1, Freshness: 1, TrustScore: 1, Metadata: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	for p, facts := range map[string][]Fact{
+		"crm/src/lib/ops.graphql":  {},
+		"crm/src/pages/editor.tsx": {{Kind: "calls_service", From: "Editor", FromType: "provider", To: "Stripe"}},
+	} {
+		b, _ := json.Marshal(facts)
+		if _, err := g.SaveFileExtraction(revID, "demo", p, "extracted", "", string(b), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.ResolveExtractions("demo", revID); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 0 {
+		t.Errorf("a known service was suppressed as an operation (%d rows)", got)
+	}
+	if edges := activeEdgesOf(t, s, "CALLS_SERVICE"); len(edges) != 1 || !strings.HasSuffix(edges[0], "service:service:demo:stripe") {
+		t.Errorf("CALLS_SERVICE = %v, want the edge to the stripe service", edges)
 	}
 }
