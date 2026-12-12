@@ -138,40 +138,32 @@ func nexusNames(f *lexis.File, cfg lexicon.GraphQLServer) map[string]string {
 	return out
 }
 
-// builderNames are the local names of a file that stand for a schema builder. Only the answer for a file asked
-// directly is kept: what a nested lookup finds can be cut short (the import chain is followed a few files
-// deep, a cycle sees what was found so far), and a cut answer kept would stay the answer of that file.
+// builderNames are the local names of a file that stand for a schema builder. The import chain is followed a
+// few files deep. An answer is kept (for the resolve) only when it is complete: a lookup cut at the depth limit,
+// or one that met a file still being read (a cycle of imports), is partial, and a partial answer left behind
+// would be the answer of that file for whoever imports it directly.
 func (g *Graph) builderNames(file string, cfg lexicon.GraphQLServer, depth int) map[string]bool {
-	if g.gqlIdx != nil {
-		if got, ok := g.gqlIdx.builders[file]; ok {
-			return got
-		}
-	}
-	cut := false
-	names := g.builderNamesIn(file, cfg, 0, map[string]map[string]bool{}, &cut)
-	if g.gqlIdx != nil && !cut {
-		if g.gqlIdx.builders == nil {
-			g.gqlIdx.builders = map[string]map[string]bool{}
-		}
-		g.gqlIdx.builders[file] = names
-	}
+	names, _ := g.builderNamesIn(file, cfg, depth, map[string]bool{})
 	return names
 }
 
-func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int, visiting map[string]map[string]bool, cut *bool) map[string]bool {
-	if got, ok := visiting[file]; ok {
-		return got // a cycle of imports sees the names found so far
+func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int, onStack map[string]bool) (map[string]bool, bool) {
+	if g.gqlIdx != nil {
+		if got, ok := g.gqlIdx.builders[file]; ok {
+			return got, true
+		}
 	}
 	names := map[string]bool{}
 	f := g.codeFile(file)
 	if f == nil {
-		return names
+		return names, true
 	}
-	if depth > 4 {
-		*cut = true
-		return names
+	if depth > 4 || onStack[file] {
+		return names, false
 	}
-	visiting[file] = names
+	onStack[file] = true
+	defer delete(onStack, file)
+	complete := true
 	ctors := map[string]bool{}
 	for _, imp := range f.Imports {
 		if containsStr(cfg.BuilderPackages, imp.Path) {
@@ -193,7 +185,8 @@ func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int
 		if target == "" || target == file {
 			continue
 		}
-		exported := g.builderNamesIn(target, cfg, depth+1, visiting, cut)
+		exported, ok := g.builderNamesIn(target, cfg, depth+1, onStack)
+		complete = complete && ok
 		if len(exported) == 0 {
 			continue
 		}
@@ -224,7 +217,13 @@ func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int
 			break
 		}
 	}
-	return names
+	if complete && g.gqlIdx != nil {
+		if g.gqlIdx.builders == nil {
+			g.gqlIdx.builders = map[string]map[string]bool{}
+		}
+		g.gqlIdx.builders[file] = names
+	}
+	return names, complete
 }
 
 // wrapperKeepsBuilder says a call `wrap(builder, ..)` gives the builder back: the function it names is read
@@ -269,46 +268,54 @@ func declRe(name string) *regexp.Regexp {
 	return regexp.MustCompile(`\b(?:const|let|var)\s+` + regexp.QuoteMeta(name) + `\b\s*(?::[^=]+)?=`)
 }
 
-// returnsFirstParam finds the function `name` in the text and says its result is its first parameter.
+// returnsFirstParam finds the function `name` in the text and says its result is its first parameter: a
+// `return <param>` (or a proxy of it) that belongs to the function itself, an expression body that is the
+// parameter, or a result typed as the parameter is. Functions nested in its body have returns of their own.
 func returnsFirstParam(src, name string) bool {
 	q := regexp.QuoteMeta(name)
-	loc := regexp.MustCompile(`(?:\bfunction\s*\*?\s*` + q + `\b\s*(?:<[^>(]*>)?\s*\(|\b(?:const|let|var)\s+` + q + `\b\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\s*[\w$]*\s*)?(?:<[^>(]*>)?\s*\()`).FindStringIndex(src)
+	// function name(..)   |   const name = [async] [function] (..)   |   const name = [async] param =>
+	loc := regexp.MustCompile(`\bfunction\s*\*?\s*` + q + `\b\s*(?:<[^>(]*>)?\s*\(|\b(?:const|let|var)\s+` + q + `\b\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\s*[\w$]*\s*)?(?:<[^>(]*>)?\s*\(|\b(?:const|let|var)\s+` + q + `\b\s*(?::[^=]+)?=\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>`).FindStringSubmatchIndex(src)
 	if loc == nil {
 		return false
 	}
-	open := loc[1] - 1
-	close := bracketEnd(src, open, '(', ')')
-	if close < 0 {
-		return false
-	}
-	params := splitParams(src[open+1 : close])
-	if len(params) == 0 {
-		return false
-	}
-	pname, ptype := params[0], ""
-	if i := strings.IndexAny(pname, ":="); i >= 0 {
-		if pname[i] == ':' {
-			ptype = strings.TrimSpace(strings.SplitN(pname[i+1:], "=", 2)[0])
+	var pname, ptype, rest, ret string
+	if loc[2] >= 0 { // `param =>`
+		pname = src[loc[2]:loc[3]]
+		rest = src[loc[1]:]
+	} else {
+		open := loc[1] - 1
+		close := bracketEnd(src, open, '(', ')')
+		if close < 0 {
+			return false
 		}
-		pname = pname[:i]
+		params := splitParams(src[open+1 : close])
+		if len(params) == 0 {
+			return false
+		}
+		pname = params[0]
+		if i := strings.IndexAny(pname, ":="); i >= 0 {
+			if pname[i] == ':' {
+				ptype = strings.TrimSpace(strings.SplitN(pname[i+1:], "=", 2)[0])
+			}
+			pname = pname[:i]
+		}
+		rest = src[close+1:]
+		trim := strings.TrimLeft(rest, " \t\r\n")
+		if strings.HasPrefix(trim, ":") {
+			end := strings.IndexAny(trim, "{=")
+			if end < 0 {
+				return false
+			}
+			ret = strings.TrimSpace(trim[1:end])
+			rest = trim[end:]
+			if strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "=>") {
+				return false
+			}
+		}
 	}
 	pname = strings.TrimSuffix(strings.TrimSpace(pname), "?")
 	if pname == "" {
 		return false
-	}
-	rest := src[close+1:]
-	ret := ""
-	trim := strings.TrimLeft(rest, " \t\r\n")
-	if strings.HasPrefix(trim, ":") {
-		end := strings.IndexAny(trim, "{=")
-		if end < 0 {
-			return false
-		}
-		ret = strings.TrimSpace(trim[1:end])
-		rest = trim[end:]
-		if strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "=>") {
-			return false
-		}
 	}
 	if ret != "" && ptype != "" && ret == ptype {
 		return true
@@ -323,12 +330,45 @@ func returnsFirstParam(src, name string) bool {
 		if end < 0 {
 			end = len(rest)
 		}
-		return regexp.MustCompile(`\breturn\s+` + own).MatchString(rest[:end])
+		return regexp.MustCompile(`\breturn\s+` + own).MatchString(blankNestedFunctions(rest[1:end]))
 	}
 	return regexp.MustCompile(`^` + own).MatchString(rest)
 }
 
-// matchClose returns the offset of the bracket closing the one at open, -1 when there is none.
+// blankNestedFunctions blanks the bodies of the functions declared inside a body (declarations, arrows, methods
+// of an object literal), so what is left holds only the returns of the function itself.
+func blankNestedFunctions(body string) string {
+	b := []byte(body)
+	for _, loc := range blankFnRe.FindAllStringSubmatchIndex(body, -1) {
+		if loc[2] >= 0 && controlKeywords[body[loc[2]:loc[3]]] {
+			continue // `if (x) {`, `while (y) {`: control flow, its returns are the function's
+		}
+		rest := strings.TrimLeft(body[loc[1]:], " \t\r\n")
+		start := len(body) - len(rest)
+		end := len(rest)
+		if strings.HasPrefix(rest, "{") {
+			if e := bracketEnd(rest, 0, '{', '}'); e >= 0 {
+				end = e + 1
+			}
+		} else if e := strings.IndexAny(rest, ";\n"); e >= 0 {
+			end = e
+		}
+		for k := start; k < start+end && k < len(b); k++ {
+			if b[k] != '\n' {
+				b[k] = ' '
+			}
+		}
+	}
+	return string(b)
+}
+
+var controlKeywords = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "with": true}
+
+// blankFnRe: a function head whose body follows: `function name(..)`, `(..) =>`, `param =>`, and the method of an
+// object literal (`name(..) {`; group 1 is its name, so control flow can be told from it).
+var blankFnRe = regexp.MustCompile(`\bfunction\s*\*?\s*[\w$]*\s*(?:<[^>(]*>)?\s*\([^()]*\)\s*(?::[^{=;]*)?|\([^()]*\)\s*(?::[^{=;()]*)?=>|(?:^|[^\w$.])[A-Za-z_$][\w$]*\s*=>|\b([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*(?::[^{=;()]*)?\{`)
+
+// bracketEnd returns the offset of the bracket closing the one at open, -1 when there is none.
 func bracketEnd(s string, open int, o, c byte) int {
 	depth := 0
 	for i := open; i < len(s); i++ {
@@ -345,7 +385,7 @@ func bracketEnd(s string, open int, o, c byte) int {
 	return -1
 }
 
-// splitTop splits a parameter list at its top-level commas.
+// splitParams splits a parameter list at its top-level commas.
 func splitParams(s string) []string {
 	var out []string
 	depth, from := 0, 0
@@ -429,6 +469,28 @@ func (g *Graph) importIndexOf() *CodeIndex {
 	return g.importIndex
 }
 
+// rootBodyStart is the offset in the text of an option value (`definition(t) {..}`, `fields: (t) => ({..})`,
+// `definition: function (t) {..}`) where the callback's body begins: after its parameter list and arrow.
+func rootBodyStart(v string) int {
+	p := strings.IndexByte(v, '(')
+	arrow := strings.Index(v, "=>")
+	if p < 0 || arrow >= 0 && arrow < p { // `key: t => ...`
+		if arrow >= 0 {
+			return arrow + 2
+		}
+		return 0
+	}
+	close := bracketEnd(v, p, '(', ')')
+	if close < 0 {
+		return len(v)
+	}
+	at := close + 1
+	if a := strings.Index(v[at:], "=>"); a >= 0 && strings.TrimSpace(v[at:at+a]) == "" {
+		at += a + 2
+	}
+	return at
+}
+
 // nestedFnRe finds a function head: `function name(params) {`, `(params) =>`, `param =>`, with an optional
 // return type; its body starts where the match ends.
 var nestedFnRe = regexp.MustCompile(`\bfunction\s*\*?\s*[\w$]*\s*(?:<[^>(]*>)?\s*\(([^()]*)\)\s*(?::[^{=;]*)?|\(([^()]*)\)\s*(?::[^{=;()]*)?=>|(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=>`)
@@ -453,21 +515,20 @@ func shadowRegions(f *lexis.File, lo, hi int, param string) func(int) bool {
 			}
 		}
 	}
-	// a function declared or bound inside the callback is not a call argument; its parameters shadow too
+	// a function declared or bound inside the callback is not a call argument; its parameters shadow too. The
+	// callback's own head (`definition(t) {`, `fields: (t) =>`) ends where its body starts: only what comes after
+	// is nested, and a nested function's extent comes from its own brackets, wherever it ends.
 	if src := liveText(f); lo >= 0 && hi <= len(src) && lo <= hi {
-		for _, loc := range nestedFnRe.FindAllStringSubmatchIndex(src[lo:hi], -1) {
-			params := ""
-			var bodyFrom int
+		from := rootBodyStart(src[lo:hi])
+		for _, loc := range nestedFnRe.FindAllStringSubmatchIndex(src[lo+from:hi], -1) {
+			params, headEnd := "", lo+from+loc[1]
 			switch {
-			case loc[2] >= 0: // function (params)
-				params = src[lo+loc[2] : lo+loc[3]]
-				bodyFrom = lo + loc[1]
-			case loc[4] >= 0: // (params) =>
-				params = src[lo+loc[4] : lo+loc[5]]
-				bodyFrom = lo + loc[1]
-			default: // param =>
-				params = src[lo+loc[6] : lo+loc[7]]
-				bodyFrom = lo + loc[1]
+			case loc[2] >= 0:
+				params = src[lo+from+loc[2] : lo+from+loc[3]]
+			case loc[4] >= 0:
+				params = src[lo+from+loc[4] : lo+from+loc[5]]
+			default:
+				params = src[lo+from+loc[6] : lo+from+loc[7]]
 			}
 			found := false
 			for _, p := range splitParams(params) {
@@ -482,7 +543,7 @@ func shadowRegions(f *lexis.File, lo, hi int, param string) func(int) bool {
 			if !found {
 				continue
 			}
-			rest := strings.TrimLeft(src[bodyFrom:hi], " \t\r\n")
+			rest := strings.TrimLeft(src[headEnd:hi], " \t\r\n")
 			start := hi - len(rest)
 			end := len(rest)
 			if strings.HasPrefix(rest, "{") {
@@ -491,9 +552,6 @@ func shadowRegions(f *lexis.File, lo, hi int, param string) func(int) bool {
 				}
 			} else if e := strings.IndexAny(rest, ";\n"); e >= 0 {
 				end = e
-			}
-			if start+end >= hi-1 {
-				continue // the callback itself, not a function inside it
 			}
 			spans = append(spans, span{start, start + end})
 		}

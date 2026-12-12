@@ -346,3 +346,66 @@ func TestServerGraphQL_CutImportChainIsNotCached(t *testing.T) {
 		t.Errorf("near fields after a cut lookup = %q, want near", got)
 	}
 }
+
+// a file reached first at the end of a long import chain (cut short there) must not leave its short answer
+// behind for the file that imports it directly, whichever import is read first
+func TestServerGraphQL_BuilderFoundThroughSharedFileInEitherImportOrder(t *testing.T) {
+	for _, chainFirst := range []bool{true, false} {
+		files := map[string]string{
+			"src/g/b0.ts":     sgBuilderFile,
+			"src/g/s1.ts":     "import { builder } from './b0';\nexport { builder };\n",
+			"src/g/shared.ts": "import { builder } from './s1';\nexport { builder };\n",
+			"src/g/c3.ts":     "import { builder } from './shared';\nexport { builder };\n",
+			"src/g/c2.ts":     "import { builder } from './c3';\nexport { builder };\n",
+			"src/g/c1.ts":     "import { builder } from './c2';\nexport { builder };\n",
+		}
+		chain := "import { builder as viaChain } from './c1';\n"
+		direct := "import { builder } from './shared';\n"
+		imports := direct + chain
+		if chainFirst {
+			imports = chain + direct
+		}
+		files["src/g/use.ts"] = imports + "builder.queryField('direct', (t) => x)\n"
+		writeTree(t, files)
+		g, _ := newTwinGraph(t)
+		cfg := lexicon.Default().Calls.GraphQLServer
+		var out []string
+		for _, x := range serverGraphQLFields(g.codeFile("src/g/use.ts"), cfg, g.srvBindings("src/g/use.ts", cfg)) {
+			out = append(out, x.Name)
+		}
+		if got := strings.Join(out, ","); got != "direct" {
+			t.Errorf("chainFirst=%v: fields = %q, want direct", chainFirst, got)
+		}
+	}
+}
+
+// a builder passed to a function whose result is another function's: nested returns are not the wrapper's
+func TestServerGraphQL_NestedReturnIsNotTheWrappersOwn(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/wrap.ts": "export function makeSearchIndex(builder) {\n  function helper() { return builder; }\n  const each = (x) => { return builder; };\n  return { size: helper() };\n}\n" +
+			"export const bare = builder => builder;\nexport const paren = (builder) => builder;\n" +
+			"export const block = (builder) => { register(); return builder; };\n" +
+			"export function noReturn(builder) { builder.x(); }\n",
+		"src/graphql/a.ts": "import { builder } from './builder';\nimport { makeSearchIndex, bare, paren, block, noReturn } from './wrap';\n" +
+			"const i = makeSearchIndex(builder);\nconst b1 = bare(builder);\nconst b2 = paren(builder);\nconst b3 = block(builder);\nconst n = noReturn(builder);\n" +
+			"i.queryField('viaIndex', (t) => x)\nb1.queryField('viaBare', (t) => x)\nb2.queryField('viaParen', (t) => x)\nb3.queryField('viaBlock', (t) => x)\nn.queryField('viaNoReturn', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	var out []string
+	for _, x := range serverGraphQLFields(g.codeFile("src/graphql/a.ts"), cfg, g.srvBindings("src/graphql/a.ts", cfg)) {
+		out = append(out, x.Name)
+	}
+	if got := strings.Join(out, ","); got != "viaBare,viaParen,viaBlock" {
+		t.Errorf("fields = %q, want viaBare,viaParen,viaBlock", got)
+	}
+}
+
+// a helper declared as the last thing in definition(t) has a t of its own
+func TestServerGraphQL_NestedHelperAtTheEndOfTheCallback(t *testing.T) {
+	sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n    t.field('own', {})\n    function helper(t) { t.field('inner', {}) }\n  },\n})\n"+
+		"extendType({ type: 'Mutation', definition: (t) => { t.field('a', {}); const h = (t) => { t.field('b', {}) } } })\n"+
+		"extendType({ type: 'Query', definition(t) { function helper(t) { t.field('inner', {}) }}})\n",
+		"QUERY /own @4", "MUTATION /a @8")
+}
