@@ -883,7 +883,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.srcCache = map[string]string{}
 	g.skippedNoted = false
 	g.cappedNoted = nil
-	g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
+	g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed, g.gqlIdx = nil, false, nil, nil, nil, nil
 	g.resolveRole = opts.ExtractionRole
 	defer func() {
 		g.resolveRole = ""
@@ -895,7 +895,7 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		g.valRes = nil
 		g.stmt, g.stmtFor = nil, nil
 		g.currentDomain = ""
-		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed = nil, false, nil, nil, nil
+		g.siteCache, g.siteDone, g.derived, g.coveredSet, g.baseServed, g.gqlIdx = nil, false, nil, nil, nil, nil
 	}()
 	g.applyMountFacts(allFiles, domainKey)
 	g.precisionEndpoints(allFiles)
@@ -2242,6 +2242,11 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		// class-shaped / hyphenated name the file neither imports nor defines
 		// (networkPeer has the whole rule). A function, a member access, a file
 		// name or an imported class is a code reference and mints nothing.
+		if why, ok := g.graphQLOperationName(filePath, toName); ok {
+			return counts, &UnresolvedRef{
+				FromFile: filePath, Kind: "calls_service", Target: toName, Reason: why, Code: CodeCallGQLOperation,
+			}, nil
+		}
 		if ok, why := networkPeer(peerCallsService, toName, g.peerKnowledge(domainKey, filePath)); !ok {
 			return counts, &UnresolvedRef{
 				FromFile: filePath, Kind: "calls_service", Target: toName, Reason: why,

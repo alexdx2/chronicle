@@ -152,6 +152,7 @@ type Graph struct {
 	siteDone  bool
 	// gqlUsePass: this resolve ran the pass that derives the calls of imported GraphQL operations; gqlExamined are the files it read.
 	gqlUsePass  bool
+	gqlIdx      *gqlIndex // the operation index of the resolve in progress (calls_match.go); nil outside it
 	gqlExamined map[string]bool
 	derived     map[string][]*CallSite
 	resolveRole string          // the extraction role the resolve in progress is scoped to ("" = every row)

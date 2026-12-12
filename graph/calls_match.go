@@ -291,6 +291,7 @@ func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[s
 	var gqlIdx *gqlIndex
 	if !depsOnly {
 		gqlIdx = g.buildGQLIndex(paths)
+		g.gqlIdx = gqlIdx
 	}
 	for _, p := range paths {
 		if isNonCallSiteFile(p) {

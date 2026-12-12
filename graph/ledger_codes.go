@@ -78,6 +78,7 @@ const (
 	CodeParentSelf           = "W7-PARENT-SELF"            // a file declared as its own parent
 	CodeCallNotCallSite      = "W7-CALL-NOT-CALL-SITE"     // a call in a test, fixture, mock or config file
 	CodeCallNotPeer          = "W7-CALL-NOT-PEER"          // the call target names no network peer
+	CodeCallGQLOperation     = "W7-CALL-GQL-OPERATION"     // a calls_service target that names a GraphQL operation of the repository
 	CodeCallTemplateHost     = "W7-CALL-TEMPLATE-HOST"     // a variable with text glued to it stands as the host
 	CodeCallConfigUnresolved = "W7-CALL-CONFIG-UNRESOLVED" // an address that is a config key or symbol with no value
 	CodeCallNotQueueable     = "W7-CALL-NOT-QUEUEABLE"     // a path with no host that cannot name an endpoint (template, instance value)

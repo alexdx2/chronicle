@@ -894,3 +894,48 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	_, _, err = g.store.RetireUnbackedByFiles(domainKey, fs, revisionID)
 	return err
 }
+
+// graphQLOperationName says a calls_service target is the name of a GraphQL operation: it is defined in a
+// document of the repository (the index of this resolve), or the file imports or uses a name codegen derives
+// from it (<Name>Document, <Name>Query, use<Name>[Lazy|Suspense]Query). Such a name is a request the file
+// sends, never a service it talks to. The index is the one matchCallSites built for this resolve.
+func (g *Graph) graphQLOperationName(file, name string) (reason string, ok bool) {
+	gi := g.gqlIdx
+	if gi == nil || name == "" || !peerPascalRe.MatchString(name) {
+		return "", false
+	}
+	if len(gi.byName[name]) > 0 {
+		return "the name is a GraphQL operation defined in the repository", true
+	}
+	cfg := g.lex().Calls.GraphQLDocuments
+	var cands []string
+	if cfg.DocumentSuffix != "" {
+		cands = append(cands, name+cfg.DocumentSuffix)
+	}
+	kinds := make([]string, 0, len(cfg.KindSuffixes))
+	for k := range cfg.KindSuffixes {
+		kinds = append(kinds, k)
+	}
+	sort.Strings(kinds)
+	for _, k := range kinds {
+		cands = append(cands, name+k)
+		if cfg.HookPrefix != "" {
+			cands = append(cands, cfg.HookPrefix+name+k)
+			for _, m := range cfg.HookModifiers {
+				cands = append(cands, cfg.HookPrefix+name+m+k)
+			}
+		}
+	}
+	f := g.codeFile(file)
+	if f == nil || len(cands) == 0 {
+		return "", false
+	}
+	imported := importedNames(f)
+	live := liveText(f)
+	for _, c := range cands {
+		if imported[c] || containsWord(live, c) {
+			return "the file imports or uses " + c + ", the code generated for a GraphQL operation of this name", true
+		}
+	}
+	return "", false
+}
