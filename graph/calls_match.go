@@ -298,6 +298,7 @@ func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[s
 		}
 		if !depsOnly {
 			files = g.clientOperationFacts(p, covered, files, idx, seen, gqlIdx)
+			files = g.sdkCallFacts(p, covered, files, idx, seen)
 		}
 		fs := g.callSites(p)
 		if fs.f == nil {

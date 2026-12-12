@@ -290,6 +290,8 @@ type Calls struct {
 	ClientWords        []string            `yaml:"client_words"`
 	ClientDecl         ClientDecl          `yaml:"client_decl"`
 	GraphQLDocuments   GraphQLDocuments    `yaml:"graphql_documents"`
+	SDKExts            []string            `yaml:"sdk_exts"`
+	SDKHosts           map[string][]string `yaml:"sdk_hosts"`
 }
 
 // GraphQLDocuments is where client GraphQL operations are written: files that are a document, the
