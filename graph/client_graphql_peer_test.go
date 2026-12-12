@@ -124,3 +124,45 @@ func TestCallsService_KnownServiceIsNotSuppressed(t *testing.T) {
 		t.Errorf("CALLS_SERVICE = %v, want the edge to the stripe service", edges)
 	}
 }
+
+// an inline `type` specifier brings no value: a type alias of it is no use of the operation (the name is
+// still an import, which the peer gate reads as a code reference, so the gate under test is the ledger row)
+func TestCallsService_InlineTypeImportIsNoUse(t *testing.T) {
+	page := "import { type ListWidgetsDocument } from './types';\nexport type R = ListWidgetsDocument;\n"
+	g, _ := cgpResolve(t, page, "ListWidgetsDocument")
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 0 {
+		t.Errorf("an inline type import was taken for a use of the operation: %d rows", got)
+	}
+	// imported by value but only named in a type alias: no value reference either
+	page = "import { ListWidgetsDocument } from '../generated';\nexport type R = ListWidgetsDocument;\n"
+	g, _ = cgpResolve(t, page, "ListWidgetsDocument")
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 0 {
+		t.Errorf("a type alias alone was taken for a use of the operation: %d rows", got)
+	}
+	// the value reference makes it one
+	page = "import { ListWidgetsDocument } from '../generated';\nexport const y = [ListWidgetsDocument];\n"
+	g, _ = cgpResolve(t, page, "ListWidgetsDocument")
+	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 1 {
+		t.Errorf("a value use was not taken for a use of the operation: %d rows", got)
+	}
+}
+
+// the name the ledger states for a call does not depend on map order
+func TestCallsService_OperationReasonIsDeterministic(t *testing.T) {
+	page := "import { ListWidgetsDocument, useListWidgetsQuery, useListWidgetsLazyQuery, useListWidgetsSuspenseQuery } from '../generated';\n" +
+		"export const y = [ListWidgetsDocument, useListWidgetsQuery, useListWidgetsLazyQuery, useListWidgetsSuspenseQuery];\n"
+	var first string
+	for i := 0; i < 20; i++ {
+		g, _ := cgpResolve(t, page, "ListWidgets")
+		var all []string
+		for _, r := range ledgerRowsOf(g, CodeCallGQLOperation) {
+			all = append(all, r.Detail)
+		}
+		got := strings.Join(all, "|")
+		if i == 0 {
+			first = got
+		} else if got != first {
+			t.Fatalf("ledger differs between runs:\n%s\n%s", first, got)
+		}
+	}
+}

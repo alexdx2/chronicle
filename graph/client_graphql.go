@@ -701,11 +701,76 @@ func importedNames(f *lexis.File) map[string]bool {
 		if imp.Off >= 0 && imp.Off < len(f.Src) && gqlTypeImportRe.Match(f.Src[imp.Off:minInt(len(f.Src), imp.Off+16)]) {
 			continue
 		}
+		typeOnly := inlineTypeSpecifiers(f, imp)
 		for _, n := range imp.Bound {
-			out[n] = true
+			if !typeOnly[n] {
+				out[n] = true
+			}
 		}
 	}
 	return out
+}
+
+var gqlInlineTypeRe = regexp.MustCompile(`(?:^|[,{\s])type\s+([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?`)
+var gqlImportBracesRe = regexp.MustCompile(`^import\s*(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}`)
+
+// inlineTypeSpecifiers are the local names an import binds as types only (`import { type X, Y as Z }`): they
+// carry no value, so nothing the file does with them is a use of the operation's document or hook.
+func inlineTypeSpecifiers(f *lexis.File, imp lexis.Import) map[string]bool {
+	out := map[string]bool{}
+	if imp.Off < 0 || imp.Off >= len(f.Src) {
+		return out
+	}
+	m := gqlImportBracesRe.FindSubmatch(f.Src[imp.Off:minInt(len(f.Src), imp.Off+4096)])
+	if m == nil {
+		return out
+	}
+	for _, spec := range strings.Split(string(m[1]), ",") {
+		if t := gqlInlineTypeRe.FindStringSubmatch(strings.TrimSpace(spec)); t != nil && t[0] != "" && strings.HasPrefix(strings.TrimSpace(spec), "type ") {
+			name := t[1]
+			if t[2] != "" {
+				name = t[2]
+			}
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// gqlTypeAliasHeadRe: a line that starts a type alias or an interface, so a name after it is in type position.
+var gqlTypeAliasHeadRe = regexp.MustCompile(`^\s*(?:export\s+)?(?:declare\s+)?(?:type\s+[\w$]+[^=]*=|interface\s)\s*`)
+
+// valueReference says the name stands in value position somewhere in the code: not in the head of a type
+// alias or interface, and not after a type-only operator (`as`, `extends`, `<`, `|`, `&`). An object key
+// (`{ mutation: X }`) is a value: a document constant or a hook is never a type.
+func valueReference(body, name string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		for from := 0; ; {
+			i := strings.Index(line[from:], name)
+			if i < 0 {
+				break
+			}
+			i += from
+			end := i + len(name)
+			from = end
+			if i > 0 && isWordByte(line[i-1]) || end < len(line) && isWordByte(line[end]) {
+				continue
+			}
+			prefix := line[:i]
+			if gqlTypeAliasHeadRe.MatchString(prefix) {
+				continue
+			}
+			trim := strings.TrimRight(prefix, " \t")
+			if strings.HasSuffix(trim, ":") {
+				return true
+			}
+			if typePosRe.MatchString(trim) || declBeforeRe.MatchString(prefix) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // uses finds, in the code of one file, the identifiers that stand for an operation of the index:
@@ -733,7 +798,7 @@ func (gi *gqlIndex) uses(f *lexis.File, file string) (found []gqlUse, ambiguous 
 					continue
 				}
 				prefix := strings.TrimRight(line[:m[0]], " \t")
-				if typePosRe.MatchString(prefix) || strings.HasSuffix(prefix, "new") {
+				if typePosRe.MatchString(prefix) || strings.HasSuffix(prefix, "new") || gqlTypeAliasHeadRe.MatchString(prefix) {
 					continue
 				}
 				name, kind := line[m[2]:m[3]], ""
@@ -936,10 +1001,11 @@ func (g *Graph) graphQLOperationName(file, name string, resolves func(string) bo
 		return "", false
 	}
 	imported := importedNames(f)
+	body := bindingStmtRe.ReplaceAllString(liveText(f), "")
 	if derived {
-		// the target is a generated name: the file must bring it in (an import, or a use in code)
-		if imported[name] {
-			return "the file imports " + name + ", the code generated for the GraphQL operation " + base, true
+		// the target is a generated name: the file must import it as a value and use it as one
+		if imported[name] && valueReference(body, name) {
+			return "the file imports and uses " + name + ", the code generated for the GraphQL operation " + base, true
 		}
 	} else if imported[base] {
 		return "the file imports the GraphQL operation " + base, true
@@ -947,9 +1013,13 @@ func (g *Graph) graphQLOperationName(file, name string, resolves func(string) bo
 	// a value use of the generated document or hook (a Document constant or a hook is never a type, so an
 	// object key `{ mutation: XDocument }` counts); a type that merely shares the name (`type R = XQuery`)
 	// is no use
-	body := bindingStmtRe.ReplaceAllString(liveText(f), "")
+	names := make([]string, 0, len(imported))
 	for n := range imported {
-		if b, d := gqlBaseName(cfg, n); d && b == base && (gqlHookShaped(cfg, n) || cfg.DocumentSuffix != "" && strings.HasSuffix(n, cfg.DocumentSuffix)) && containsWord(body, n) {
+		names = append(names, n)
+	}
+	sort.Strings(names) // the name the ledger states is the first, not whichever the map gave
+	for _, n := range names {
+		if b, d := gqlBaseName(cfg, n); d && b == base && (gqlHookShaped(cfg, n) || cfg.DocumentSuffix != "" && strings.HasSuffix(n, cfg.DocumentSuffix)) && valueReference(body, n) {
 			return "the file uses " + n + ", the code generated for the GraphQL operation " + base, true
 		}
 	}
