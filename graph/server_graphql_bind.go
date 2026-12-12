@@ -348,16 +348,60 @@ func returnsFirstParam(src, name string) bool {
 	rest = strings.TrimLeft(rest, " \t\r\n")
 	rest = strings.TrimPrefix(rest, "=>")
 	rest = strings.TrimLeft(rest, " \t\r\n")
-	p := regexp.QuoteMeta(pname)
-	own := `(?:await\s+)?(?:new\s+Proxy\s*\(\s*)?` + p + `(?:[^\w$]|$)`
+	own := regexp.MustCompile(`^(?:await\s+)?(?:new\s+Proxy\s*\(\s*)?` + regexp.QuoteMeta(pname) + `(?:[^\w$]|$)`)
+	isOwn := func(expr string) bool { return own.MatchString(unwrapParens(strings.TrimSpace(expr))) }
 	if strings.HasPrefix(rest, "{") {
 		end := bracketEnd(rest, 0, '{', '}')
 		if end < 0 {
 			end = len(rest)
 		}
-		return regexp.MustCompile(`\breturn\s+` + own).MatchString(blankNestedFunctions(rest[1:end]))
+		// the returns of the body itself: each runs to the end of its own expression
+		body := blankNestedFunctions(rest[1:end])
+		for _, loc := range wrapperReturnRe.FindAllStringIndex(body, -1) {
+			expr := body[loc[1]:]
+			if isOwn(expr[:exprEnd(expr)]) {
+				return true
+			}
+		}
+		return false
 	}
-	return regexp.MustCompile(`^` + own).MatchString(rest)
+	return isOwn(rest[:exprEnd(rest)])
+}
+
+var wrapperReturnRe = regexp.MustCompile(`\breturn\b`)
+
+// exprEnd is the offset where the expression that starts at the beginning of s ends: at a `,` or `;` or a line
+// break outside every bracket, or at the bracket that closes what the expression sits in. s is live text
+// (strings and comments blanked), so a bracket is always code.
+func exprEnd(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		case ',', ';', '\n':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(s)
+}
+
+// unwrapParens removes the parentheses that wrap the whole of an expression: `((builder))` is `builder`.
+func unwrapParens(e string) string {
+	for strings.HasPrefix(e, "(") {
+		if bracketEnd(e, 0, '(', ')') != len(e)-1 {
+			break
+		}
+		e = strings.TrimSpace(e[1 : len(e)-1])
+	}
+	return e
 }
 
 // blankNestedFunctions blanks the bodies of the functions declared inside a body (declarations, arrows, methods
@@ -368,17 +412,21 @@ func blankNestedFunctions(body string) string {
 		if loc[2] >= 0 && controlKeywords[body[loc[2]:loc[3]]] {
 			continue // `if (x) {`, `while (y) {`: control flow, its returns are the function's
 		}
-		rest := strings.TrimLeft(body[loc[1]:], " \t\r\n")
-		start := len(body) - len(rest)
-		end := len(rest)
-		if strings.HasPrefix(rest, "{") {
-			if e := bracketEnd(rest, 0, '{', '}'); e >= 0 {
-				end = e + 1
-			}
-		} else if e := strings.IndexAny(rest, ";\n"); e >= 0 {
-			end = e
+		var start int
+		if loc[2] >= 0 { // the head of a method ends with the brace that opens its body
+			start = loc[1] - 1
+		} else {
+			start = len(body) - len(strings.TrimLeft(body[loc[1]:], " \t\r\n"))
 		}
-		for k := start; k < start+end && k < len(b); k++ {
+		end := len(body)
+		if start < len(body) && body[start] == '{' {
+			if e := bracketEnd(body[start:], 0, '{', '}'); e >= 0 {
+				end = start + e + 1
+			}
+		} else if start < len(body) {
+			end = start + exprEnd(body[start:])
+		}
+		for k := start; k < end && k < len(b); k++ {
 			if b[k] != '\n' {
 				b[k] = ' '
 			}
@@ -387,7 +435,7 @@ func blankNestedFunctions(body string) string {
 	return string(b)
 }
 
-var controlKeywords = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "with": true}
+var controlKeywords = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "with": true, "await": true}
 
 // blankFnRe: a function head whose body follows: `function name(..)`, `(..) =>`, `param =>`, and the method of an
 // object literal (`name(..) {`; group 1 is its name, so control flow can be told from it).
@@ -575,8 +623,8 @@ func shadowRegions(f *lexis.File, lo, hi int, param string) func(int) bool {
 				if e := bracketEnd(rest, 0, '{', '}'); e >= 0 {
 					end = e + 1
 				}
-			} else if e := strings.IndexAny(rest, ";\n"); e >= 0 {
-				end = e
+			} else {
+				end = exprEnd(rest) // an expression body stops at its own argument, not at the end of the line
 			}
 			spans = append(spans, span{start, start + end})
 		}

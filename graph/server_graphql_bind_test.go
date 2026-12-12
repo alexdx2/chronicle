@@ -94,3 +94,12 @@ func TestServerGraphQL_BuilderChainResultDoesNotDependOnLookupOrder(t *testing.T
 		t.Errorf("c0 is a builder cold=%v but after a lookup of c3 %v", cold, warm)
 	}
 }
+
+// an arrow that shadows t ends at its own argument: the next argument's t is the root's again
+func TestServerGraphQL_ShadowingArrowStopsAtItsArgument(t *testing.T) {
+	sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n"+
+		"    register((t) => t.field('inner', {}), t.field('own', {}))\n"+
+		"    list.map(t => t.field('inner2', {}), [t.field('own2', {})])\n"+
+		"  },\n})\n",
+		"QUERY /own @4", "QUERY /own2 @5")
+}
