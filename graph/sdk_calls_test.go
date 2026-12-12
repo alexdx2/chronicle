@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"sort"
 	"strings"
 	"testing"
@@ -90,18 +91,76 @@ func TestSDKCalls_ResolveIsDeterministic(t *testing.T) {
 	}
 }
 
-func TestSDKCalls_Bindings(t *testing.T) {
-	hosts := map[string][]string{"stripe": {"api.stripe.com"}, "@mapbox": {"api.mapbox.com"}}
-	src := "import Stripe, { Foo as Bar, type Baz } from 'stripe';\nimport * as ns from '@mapbox/mapbox-sdk';\n" +
-		"import type T from 'stripe';\nimport other from 'stripe-like';\nconst { a, b: c } = require('stripe/x');\n"
-	var got []string
-	for _, b := range sdkBindings(src, hosts) {
-		got = append(got, b.name)
+func sdkProbe(src string) (binds []string, uses map[string]int) {
+	hosts := map[string][]string{"stripe": {"api.stripe.com"}, "@mapbox/mapbox-sdk": {"api.mapbox.com"}, "openai": {"api.openai.com"}}
+	f := lexis.Scan("a.ts", []byte(src), nil)
+	bs := sdkBindings(f, hosts)
+	for _, b := range bs {
+		binds = append(binds, b.name)
 	}
-	if strings.Join(got, ",") != "Stripe,Bar,ns,a,c" {
+	uses = map[string]int{}
+	for spec, u := range sdkUses(f, bs, []string{"endpoint", "baseURL", "host"}) {
+		if !u.overridden {
+			uses[spec] = u.line
+		}
+	}
+	return
+}
+
+func TestSDKCalls_Bindings(t *testing.T) {
+	src := "import Stripe, { Foo as Bar, type Baz } from 'stripe';\nimport * as ns from '@mapbox/mapbox-sdk';\n" +
+		"import type T from 'stripe';\nimport other from 'stripe-like';\nconst { a, b: c } = require('stripe/x');\n" +
+		"// import Z from 'stripe';\nconst s = \"import Q from 'stripe'\";\n"
+	binds, _ := sdkProbe(src)
+	if got := strings.Join(binds, ","); got != "Stripe,Bar,Baz,ns,a,c" {
 		t.Errorf("bindings = %v", got)
 	}
-	if h := sdkHostsOf(hosts, "@mapbox/geocoding"); len(h) != 1 || h[0] != "api.mapbox.com" {
-		t.Errorf("scope prefix: %v", h)
+	hosts := map[string][]string{"@mapbox/mapbox-sdk": {"api.mapbox.com"}}
+	if h := sdkHostsOf(hosts, "@mapbox/mapbox-sdk/services/geocoding"); len(h) != 1 {
+		t.Errorf("subpath: %v", h)
+	}
+	if h := sdkHostsOf(hosts, "@mapbox/polyline"); h != nil {
+		t.Errorf("an offline package of the scope matched: %v", h)
+	}
+}
+
+// A use is a call: constructed, called, or a member chain ending in a call, on the binding or on an
+// instance built from it. A type, a string and a comment are no call.
+func TestSDKCalls_OnlyCallsAreUses(t *testing.T) {
+	imp := "import Stripe from 'stripe';\n"
+	none := map[string]string{
+		"type alias":        "export type Cust = Stripe.Customer;\n",
+		"record":            "export const m: Record<string, Stripe.Price> = {};\n",
+		"tuple":             "let p: [Stripe.Price, number];\n",
+		"return type":       "function f(): Promise<Stripe.Price> { return null as any }\n",
+		"interface":         "interface X {\n  p: Stripe.Price;\n  q?: Stripe.Customer;\n}\n",
+		"instanceof":        "if (e instanceof Stripe.errors.StripeError) {}\n",
+		"string":            "const m = 'call Stripe.customers later';\nconst n = `new Stripe(k)`;\n",
+		"block comment":     "/*\n new Stripe(k)\n*/\n",
+		"line comment":      "// new Stripe(k)\n",
+		"multiline generic": "type A = Partial<\n  Stripe.Price\n>;\n",
+		"union":             "type T =\n  | Stripe.Price\n  | null;\n",
+		"parameter type":    "export function f(e: Stripe.Event, g: Array<Stripe.Charge>) { return e; }\n",
+		"import alone":      "export const x = 1;\n",
+	}
+	for name, body := range none {
+		if _, uses := sdkProbe(imp + body); len(uses) != 0 {
+			t.Errorf("%s: counted as a use: %v", name, uses)
+		}
+	}
+	yes := map[string]string{
+		"new":            "const s = new Stripe(k, {});\n",
+		"call":           "const s = Stripe(k);\n",
+		"static chain":   "await Stripe.customers.create({});\n",
+		"instance chain": "const s = new Stripe(k);\nconst c = await s.customers.create({});\n",
+		"this instance":  "class A { s = new Stripe(k); f() { return this.s.customers.list(); } }\n",
+	}
+	for name, body := range yes {
+		if _, uses := sdkProbe(imp + body); uses["stripe"] != 2 && uses["stripe"] != 3 && uses["stripe"] != 4 {
+			t.Errorf("%s: no use found: %v", name, uses)
+		}
+	}
+	if _, uses := sdkProbe(imp + "export type T = Stripe.Price;\nconst s = new Stripe(k);\n"); uses["stripe"] != 3 {
+		t.Errorf("the first call, past a type use: %v", uses)
 	}
 }

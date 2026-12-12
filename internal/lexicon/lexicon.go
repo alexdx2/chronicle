@@ -292,6 +292,9 @@ type Calls struct {
 	GraphQLDocuments   GraphQLDocuments    `yaml:"graphql_documents"`
 	SDKExts            []string            `yaml:"sdk_exts"`
 	SDKHosts           map[string][]string `yaml:"sdk_hosts"`
+	// SDKOverrideKeys are the options that move a vendor client to another host: a call that passes one
+	// leaves the client's host unknown, so the file states no call to the vendor's.
+	SDKOverrideKeys []string `yaml:"sdk_override_keys"`
 }
 
 // GraphQLDocuments is where client GraphQL operations are written: files that are a document, the

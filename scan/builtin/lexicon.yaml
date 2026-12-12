@@ -344,6 +344,7 @@ calls:
   # imported binding calls that host. Hosts the vendor's client reads from configuration (a Sentry DSN, a
   # self-hosted Centrifugo) are not here.
   sdk_exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
+  sdk_override_keys: [endpoint, baseURL, baseUrl, api_host, apiHost, host]
   sdk_hosts:
     stripe: [api.stripe.com]
     twilio: [api.twilio.com]
