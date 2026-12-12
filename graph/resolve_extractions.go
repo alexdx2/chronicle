@@ -7839,14 +7839,14 @@ func (g *Graph) injectConfigUses(files []fileFacts, domainKey string) []fileFact
 }
 
 func (g *Graph) injectConfigUsesInner(files []fileFacts, domainKey string) []fileFacts {
-	if g.domainConfig == nil {
-		return files
-	}
 	idx := map[string]int{}
 	for i, f := range files {
 		idx[f.filePath] = i
 	}
 	seen := map[string]bool{}
+	if g.domainConfig == nil {
+		return g.declaredPasses(files, idx, seen, domainKey)
+	}
 	g.registerApplicationNames(domainKey)
 	files = g.injectRoutingConfig(files, idx, seen, domainKey)
 	files = g.routingKeyFacts(files)

@@ -149,3 +149,37 @@ func TestServerGraphQL_ClientDocumentLinksToPothosServer(t *testing.T) {
 		t.Errorf("%s rows = %d, want 1 (the model claim merged)", CodeEpGQLField, len(ledgerRowsOf(g, CodeEpGQLField)))
 	}
 }
+
+// A structural-only scan or a refresh resolves before the config pass has installed its table: the declared
+// passes (server fields, client operations, SDK hosts) still state their endpoints and calls.
+func TestServerGraphQL_DeclaredPassesRunWithoutAConfigTable(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/flows.ts":    sgServer,
+		"src/graphql/ops.graphql": sgClient,
+		"src/graphql/builder.ts":  "export const builder = {};\n",
+		"src/pay.ts":              "import Stripe from 'stripe';\nexport const stripe = new Stripe('k', {});\n",
+	})
+	_, s, _ := resolveFiles(t, nil,
+		srcFacts{"src/graphql/flows.ts", []Fact{}},
+		srcFacts{"src/graphql/ops.graphql", []Fact{}},
+		srcFacts{"src/pay.ts", []Fact{}},
+	)
+	for _, k := range []string{"contract:endpoint:demo:query:/shopflows", "contract:endpoint:demo:mutation:/setshopmodule"} {
+		if n, _ := s.GetNodeByKey(k); n == nil || n.Status != "active" {
+			t.Errorf("server endpoint %s = %+v, want active", k, n)
+		}
+	}
+	calls := cgEdges(t, s)
+	if line := calls["code:provider:demo:src/graphql/ops -> contract:endpoint:demo:query:/shopflows"]; line != 1 {
+		t.Errorf("client call of shopFlows: line %d, edges %v", line, calls)
+	}
+	found := false
+	for _, e := range activeEdgesOf(t, s, "CALLS_SERVICE") {
+		if strings.Contains(e, "src/pay") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the SDK call of src/pay.ts is missing: %v", activeEdgesOf(t, s, "CALLS_SERVICE"))
+	}
+}

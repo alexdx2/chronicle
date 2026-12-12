@@ -259,17 +259,8 @@ func bestSite(sites []*CallSite, fact Fact) (*CallSite, int) {
 	return best, bestScore
 }
 
-func isCallFact(f Fact) bool { return f.Kind == "http_call" || f.Kind == "calls_endpoint" }
-
-// matchCallSites is the claim/site pass over every covered file. It runs after
-// the declarative clients are injected and before route endpoints are.
-func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
-	// the manifest pass reads manifests; the calls of the code belong to the resolves that read
-	// the files. It still learns which client bases the sinks use.
-	depsOnly := g.resolveRole == store.DepsExtractionRole
-	if g.domainConfig == nil || g.resolver().Index == nil {
-		return files
-	}
+// coveredPaths are the files the scan has read (coverage rows and files with facts) and their sorted paths.
+func (g *Graph) coveredPaths(files []fileFacts, domainKey string) (map[string]bool, []string) {
 	covered := map[string]bool{}
 	for p := range g.coveredFiles(domainKey) {
 		covered[p] = true
@@ -282,12 +273,45 @@ func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[s
 	for p := range covered {
 		paths = append(paths, p)
 	}
-	for _, ff := range files {
-		if !covered[ff.filePath] {
-			paths = append(paths, ff.filePath)
-		}
-	}
 	sort.Strings(paths)
+	return covered, paths
+}
+
+// declaredPasses runs the passes that read a file's own text and need no config table: the client GraphQL
+// operations, the code-first GraphQL server fields and the SDK hosts. They run wherever resolution runs, so a
+// structural-only scan or a refresh (which resolve before the config pass has installed its table) states the
+// same endpoints and calls as a full one.
+func (g *Graph) declaredPasses(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
+	if g.resolveRole == store.DepsExtractionRole {
+		return files
+	}
+	covered, paths := g.coveredPaths(files, domainKey)
+	gqlIdx := g.buildGQLIndex(paths)
+	g.gqlIdx = gqlIdx
+	for _, p := range paths {
+		if isNonCallSiteFile(p) {
+			continue
+		}
+		files = g.clientOperationFacts(p, covered, files, idx, seen, gqlIdx)
+		files = g.serverGraphQLFacts(p, covered, files, idx, seen)
+		files = g.sdkCallFacts(p, covered, files, idx, seen)
+	}
+	return files
+}
+
+func isCallFact(f Fact) bool { return f.Kind == "http_call" || f.Kind == "calls_endpoint" }
+
+// matchCallSites is the claim/site pass over every covered file. It runs after
+// the declarative clients are injected and before route endpoints are.
+func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[string]bool, domainKey string) []fileFacts {
+	// the manifest pass reads manifests; the calls of the code belong to the resolves that read
+	// the files. It still learns which client bases the sinks use.
+	depsOnly := g.resolveRole == store.DepsExtractionRole
+	if g.domainConfig == nil || g.resolver().Index == nil {
+		// no config table (a structural-only run, a refresh): the declared passes still read the files
+		return g.declaredPasses(files, idx, seen, domainKey)
+	}
+	covered, paths := g.coveredPaths(files, domainKey)
 	var gqlIdx *gqlIndex
 	if !depsOnly {
 		gqlIdx = g.buildGQLIndex(paths)
