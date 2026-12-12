@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
@@ -468,6 +469,7 @@ func clientOperations(lx *lexicon.Lexicon, file, src string, mask []bool) []Clie
 type gqlDef struct {
 	file, method, sig string
 	fields            []string
+	doc               bool // defined in a .graphql/.gql file, not in a template of code
 }
 
 // gqlIndex is what the repository's operation documents say: the operations of each file, and the
@@ -496,10 +498,47 @@ func (g *Graph) gqlSource(file string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if code, _ := lx.SourceSkip([]byte(src)); code != "" || lx.IsGenerated(file, src[:minInt(len(src), 2048)]) {
+	if code, _ := lx.SourceSkip([]byte(src)); code != "" || lx.IsGenerated(file, src[:minInt(len(src), 2048)]) || gqlCodegenOutput(cfg, file, src) {
 		return "", false
 	}
 	return src, true
+}
+
+var gqlPatternCache sync.Map // pattern -> *regexp.Regexp
+
+// gqlCodegenOutput says a file is GraphQL codegen output: by its path, or by what it defines (a Document
+// constant or a typed hook) beside the client library import the generated code needs.
+func gqlCodegenOutput(cfg lexicon.GraphQLDocuments, file, src string) bool {
+	p := strings.ReplaceAll(file, "\\", "/")
+	for _, m := range cfg.GeneratedPaths {
+		if strings.Contains(p, m) {
+			return true
+		}
+	}
+	imports := false
+	for _, m := range cfg.GeneratedImports {
+		if strings.Contains(src, m) {
+			imports = true
+			break
+		}
+	}
+	if !imports {
+		return false
+	}
+	for _, pat := range cfg.GeneratedPatterns {
+		re, ok := gqlPatternCache.Load(pat)
+		if !ok {
+			c, err := regexp.Compile(pat)
+			if err != nil {
+				continue
+			}
+			re, _ = gqlPatternCache.LoadOrStore(pat, c)
+		}
+		if re.(*regexp.Regexp).MatchString(src) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildGQLIndex reads every operation document of the files (the paths are sorted by the caller).
@@ -568,7 +607,7 @@ func (g *Graph) buildGQLIndex(paths []string) *gqlIndex {
 				fs = append(fs, f)
 			}
 			sort.Strings(fs)
-			gi.byName[gr.name] = append(gi.byName[gr.name], gqlDef{file: p, method: gr.method, fields: fs, sig: gr.method + ":" + strings.Join(fs, ",")})
+			gi.byName[gr.name] = append(gi.byName[gr.name], gqlDef{file: p, method: gr.method, fields: fs, sig: gr.method + ":" + strings.Join(fs, ","), doc: containsStr(cfg.DocExts, strings.ToLower(path.Ext(p)))})
 		}
 	}
 	return gi
@@ -591,6 +630,17 @@ func (gi *gqlIndex) resolve(name, kind string) (def *gqlDef, ambiguous bool) {
 	}
 	if len(defs) == 0 {
 		return nil, false
+	}
+	// a document file is the definition of an operation; a template in code that repeats its name does
+	// not make the name ambiguous
+	var docs []gqlDef
+	for _, d := range defs {
+		if d.doc {
+			docs = append(docs, d)
+		}
+	}
+	if len(docs) > 0 {
+		defs = docs
 	}
 	for _, d := range defs[1:] {
 		if d.sig != defs[0].sig {

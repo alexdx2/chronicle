@@ -339,6 +339,10 @@ calls:
     hook_prefix: use
     hook_modifiers: [Lazy, Suspense]
     kind_suffixes: {Query: QUERY, Mutation: MUTATION, Subscription: SUBSCRIPTION}
+    # GraphQL codegen output repeats every document: it defines nothing of its own.
+    generated_paths: [__generated__/, /gql/graphql.ts, /gql/graphql.tsx, /gql/gql.ts]
+    generated_patterns: ['export const \w+Document\b', 'export function use\w+(?:Lazy|Suspense)?(?:Query|Mutation|Subscription)\(']
+    generated_imports: ["@apollo/client", "@graphql-typed-document-node/core", "urql", "@tanstack/react-query"]
   # SDK clients (graph/sdk_calls.go): a package whose client talks to a fixed vendor API host. A code file of
   # sdk_exts that imports the package (a specifier equal to the key, or under it: `twilio/lib/...`) and uses the
   # imported binding calls that host. Hosts the vendor's client reads from configuration (a Sentry DSN, a

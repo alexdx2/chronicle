@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"strings"
 	"testing"
@@ -151,5 +152,39 @@ func TestClientGraphQL_ImportedOperationsDeterministic(t *testing.T) {
 		if b[k] != v {
 			t.Errorf("%s: %d vs %d", k, v, b[k])
 		}
+	}
+}
+
+func TestClientGraphQL_CodegenOutputIsNoDefinition(t *testing.T) {
+	cfg := lexicon.Default().Calls.GraphQLDocuments
+	apollo := "import * as Apollo from '@apollo/client';\n"
+	for name, c := range map[string]struct {
+		file, src string
+		want      bool
+	}{
+		"__generated__ dir":   {"crm/src/__generated__/ops.ts", "export const A = 1;\n", true},
+		"gql/graphql.ts":      {"web/src/gql/graphql.ts", "export const A = 1;\n", true},
+		"document constant":   {"crm/src/lib/ops.ts", apollo + "export const AllDocument = gql`query All { x }`;\n", true},
+		"typed hook":          {"crm/src/lib/ops.ts", apollo + "export function useAllQuery(o) { return 1; }\n", true},
+		"constant, no client": {"crm/src/lib/ops.ts", "export const AllDocument = 1;\n", false},
+		"plain component":     {"crm/src/Page.tsx", apollo + "export const X = gql`query X { x }`;\n", false},
+	} {
+		if got := gqlCodegenOutput(cfg, c.file, c.src); got != c.want {
+			t.Errorf("%s: codegen output = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestClientGraphQL_DocumentFileWinsOverATemplateOfTheSameName(t *testing.T) {
+	gi := &gqlIndex{byName: map[string][]gqlDef{
+		"X": {{file: "ops/x.graphql", method: "QUERY", sig: "QUERY:a", fields: []string{"a"}, doc: true},
+			{file: "src/Page.tsx", method: "QUERY", sig: "QUERY:b", fields: []string{"b"}}},
+		"Y": {{file: "src/A.tsx", method: "QUERY", sig: "QUERY:a"}, {file: "src/B.tsx", method: "QUERY", sig: "QUERY:b"}},
+	}}
+	if d, amb := gi.resolve("X", ""); amb || d == nil || d.fields[0] != "a" {
+		t.Errorf("X: %+v ambiguous=%v, want the document file's definition", d, amb)
+	}
+	if _, amb := gi.resolve("Y", ""); !amb {
+		t.Errorf("two templates in code with different root fields stay ambiguous")
 	}
 }

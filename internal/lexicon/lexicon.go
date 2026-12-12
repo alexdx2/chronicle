@@ -312,6 +312,12 @@ type GraphQLDocuments struct {
 	HookPrefix     string            `yaml:"hook_prefix"`
 	HookModifiers  []string          `yaml:"hook_modifiers"`
 	KindSuffixes   map[string]string `yaml:"kind_suffixes"`
+	// Codegen output holds a copy of every document: a file whose path holds one of GeneratedPaths, or
+	// whose text matches one of GeneratedPatterns (regular expressions) and imports one of GeneratedImports,
+	// is read for no operation and no use.
+	GeneratedPaths    []string `yaml:"generated_paths"`
+	GeneratedPatterns []string `yaml:"generated_patterns"`
+	GeneratedImports  []string `yaml:"generated_imports"`
 }
 
 // ImportRule says how the import specifiers of the files with these
