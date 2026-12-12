@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
 // Client GraphQL operations: a document a client sends (a `.graphql` file, or a `gql` template in code)
@@ -332,7 +333,7 @@ type gqlTemplate struct {
 
 // graphQLTemplates finds the documents written in the code of one file: tagged templates (gql`...`) and the
 // call form (gql(`...`)), for the tags the lexicon names.
-func graphQLTemplates(src string, tags []string) []gqlTemplate {
+func graphQLTemplates(src string, tags []string, mask []bool) []gqlTemplate {
 	if len(tags) == 0 || !strings.Contains(src, "`") {
 		return nil
 	}
@@ -353,6 +354,10 @@ func graphQLTemplates(src string, tags []string) []gqlTemplate {
 			break
 		}
 		tag, end := from+m[2], from+m[1] // the tag's first byte; just past the backtick
+		if tag < len(mask) && mask[tag] {
+			pos = end // a comment holds the tag
+			continue
+		}
 		ls := strings.LastIndexByte(src[:tag], '\n') + 1
 		if lead := strings.TrimSpace(src[ls:tag]); strings.HasPrefix(lead, "//") || strings.HasPrefix(lead, "*") || strings.HasPrefix(lead, "/*") {
 			pos = end
@@ -437,7 +442,7 @@ func skipInterpolation(s string, i int) int {
 
 // clientOperations lists the operations of one file, by its extension: a document file is one document,
 // a code file holds documents in templates.
-func clientOperations(lx *lexicon.Lexicon, file, src string) []ClientOp {
+func clientOperations(lx *lexicon.Lexicon, file, src string, mask []bool) []ClientOp {
 	cfg := lx.Calls.GraphQLDocuments
 	if len(cfg.Operations) == 0 {
 		return nil
@@ -448,7 +453,7 @@ func clientOperations(lx *lexicon.Lexicon, file, src string) []ClientOp {
 		return ParseClientOperations(src, 1, cfg.Operations, cfg.SkipFields)
 	case containsStr(cfg.CodeExts, ext):
 		var out []ClientOp
-		for ti, t := range graphQLTemplates(src, cfg.Tags) {
+		for ti, t := range graphQLTemplates(src, cfg.Tags, mask) {
 			for _, op := range ParseClientOperations(t.body, t.line, cfg.Operations, cfg.SkipFields) {
 				op.Op += (ti + 1) << 20
 				out = append(out, op)
@@ -476,7 +481,6 @@ type gqlIndex struct {
 }
 
 var (
-	importStmtRe = regexp.MustCompile(`(?s)\b(?:import|export)\b[^;'"` + "`" + `]*?\bfrom\s*['"][^'"\n]*['"]`)
 	declBeforeRe = regexp.MustCompile(`\b(?:const|let|var|function|class|type|interface|enum)\s+$`)
 )
 
@@ -530,7 +534,11 @@ func (g *Graph) buildGQLIndex(paths []string) *gqlIndex {
 		if !ok {
 			continue
 		}
-		ops := clientOperations(lx, p, src)
+		var mask []bool
+		if f := g.codeFile(p); f != nil && containsStr(cfg.CodeExts, strings.ToLower(path.Ext(p))) {
+			mask = f.Mask
+		}
+		ops := clientOperations(lx, p, src, mask)
 		if len(ops) == 0 {
 			continue
 		}
@@ -599,39 +607,88 @@ type gqlUse struct {
 	def  *gqlDef
 }
 
-// uses finds, in the code of one file, the identifiers that stand for an operation of the index:
-// `<Name>Document` and the hooks `use<Name>[Lazy|Suspense]<Kind>`. An import, a declaration and a comment
-// are no use. The ambiguous ones are returned apart.
-func (gi *gqlIndex) uses(file, src string) (found []gqlUse, ambiguous []gqlUse) {
-	if len(gi.byName) == 0 || gi.docRe == nil && gi.hookRe == nil {
-		return nil, nil
-	}
-	blanked := importStmtRe.ReplaceAllStringFunc(src, func(m string) string {
-		return strings.Map(func(r rune) rune {
-			if r == '\n' {
-				return r
+// liveText is the source of a file with every comment and every string literal blanked (line breaks kept):
+// what is left is code the program runs.
+func liveText(f *lexis.File) string {
+	b := append([]byte(nil), f.Src...)
+	blank := func(a, z int) {
+		for k := a; k < z && k < len(b); k++ {
+			if b[k] != '\n' {
+				b[k] = ' '
 			}
-			return ' '
-		}, m)
-	})
-	seen := map[string]bool{}
-	for li, line := range strings.Split(blanked, "\n") {
-		if t := strings.TrimSpace(line); strings.HasPrefix(t, "//") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "/*") {
+		}
+	}
+	for k := range b {
+		if k < len(f.Mask) && f.Mask[k] && b[k] != '\n' {
+			b[k] = ' '
+		}
+	}
+	// an import binds names, it uses none
+	for _, m := range bindingStmtRe.FindAllIndex(f.Src, -1) {
+		blank(m[0], m[1])
+	}
+	for _, st := range f.Strs {
+		blank(st.Off, st.End)
+	}
+	return string(b)
+}
+
+// typePosRe: what stands before a name in a type position (`x: T`, `Model<T`, `A | T`, `as T`).
+var typePosRe = regexp.MustCompile(`(?:[:<|&]|\b(?:as|extends|implements|satisfies|keyof))\s*$`)
+
+var bindingStmtRe = regexp.MustCompile(`(?s)\b(?:import|export)\b[^;'"]*?\bfrom\s*['"][^'"\n]*['"]|\b(?:const|let|var)\s+\{[^}]*\}\s*=\s*(?:await\s+)?require\(`)
+
+var gqlTypeImportRe = regexp.MustCompile(`^import\s+type\s`)
+
+// importedNames are the local names a file imports (not by `import type`).
+func importedNames(f *lexis.File) map[string]bool {
+	out := map[string]bool{}
+	for _, imp := range f.Imports {
+		if imp.Off >= 0 && imp.Off < len(f.Src) && gqlTypeImportRe.Match(f.Src[imp.Off:minInt(len(f.Src), imp.Off+16)]) {
 			continue
 		}
-		try := func(re *regexp.Regexp, kindGroup bool) {
+		for _, n := range imp.Bound {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// uses finds, in the code of one file, the identifiers that stand for an operation of the index:
+// `<Name>Document` and the hooks `use<Name>[Lazy|Suspense]<Kind>`. The identifier must be imported by name,
+// stand in code (not a comment or a string) and in a value position: a type (`Model<ProductDocument>`), a
+// declaration, an import and a construction (`new CreateDocument()`) are no use. The ambiguous ones are
+// returned apart.
+func (gi *gqlIndex) uses(f *lexis.File, file string) (found []gqlUse, ambiguous []gqlUse) {
+	if len(gi.byName) == 0 || gi.docRe == nil && gi.hookRe == nil || f == nil {
+		return nil, nil
+	}
+	imported := importedNames(f)
+	if len(imported) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	for li, line := range strings.Split(liveText(f), "\n") {
+		try := func(re *regexp.Regexp, isHook bool) {
 			if re == nil {
 				return
 			}
 			for _, m := range re.FindAllStringSubmatchIndex(line, -1) {
-				if declBeforeRe.MatchString(line[:m[0]]) {
+				ident := line[m[0]:m[1]]
+				if !imported[ident] || declBeforeRe.MatchString(line[:m[0]]) {
+					continue
+				}
+				prefix := strings.TrimRight(line[:m[0]], " \t")
+				if typePosRe.MatchString(prefix) || strings.HasSuffix(prefix, "new") {
 					continue
 				}
 				name, kind := line[m[2]:m[3]], ""
-				if kindGroup {
+				if isHook {
 					kind = gi.kinds[line[m[4]:m[5]]]
+				} else if strings.HasPrefix(strings.TrimLeft(line[m[1]:], " \t"), "(") {
+					continue // a document constant is passed, never called
 				}
-				key := name + "\x00" + kind + "\x00" + strconv.Itoa(li)
+				key := ident + "\x00" + strconv.Itoa(li)
 				if seen[key] {
 					continue
 				}
@@ -710,7 +767,7 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 	if !ok || (!strings.Contains(src, lx.Calls.GraphQLDocuments.DocumentSuffix) && !strings.Contains(src, lx.Calls.GraphQLDocuments.HookPrefix)) {
 		return files
 	}
-	found, ambiguous := gi.uses(file, src)
+	found, ambiguous := gi.uses(g.codeFile(file), file)
 	lines = strings.Split(src, "\n")
 	for _, u := range found {
 		for _, f := range u.def.fields {

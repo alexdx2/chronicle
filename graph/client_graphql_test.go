@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"strings"
 	"testing"
 
@@ -119,7 +120,7 @@ func TestClientOps_FragmentThenOperation(t *testing.T) {
 func templateOps(t *testing.T, file, src string) []string {
 	t.Helper()
 	var out []string
-	for _, op := range clientOperations(lexicon.Default(), file, src) {
+	for _, op := range clientOperations(lexicon.Default(), file, src, nil) {
 		out = append(out, fmt.Sprintf("%s %s@%d", op.Method, op.Field, op.Line))
 	}
 	return out
@@ -183,4 +184,17 @@ func TestClientOps_TagAtColumnZeroAfterANewline(t *testing.T) {
 	}
 	wantOps(t, templateOps(t, "x.ts", "x;\n\ngql`query Q { a }`"), "QUERY a@3")
 	wantOps(t, templateOps(t, "x.ts", "gql`query A { a }`\ngql`query B { b }`"), "QUERY a@1", "QUERY b@2")
+}
+
+func TestClientOps_TagInABlockCommentIsNoDocument(t *testing.T) {
+	src := "/*\ngql`query Gone { gone }`\n*/\nconst a = gql`query Real { real }`;\n"
+	lx := lexicon.Default()
+	f := lexis.Scan("a.ts", []byte(src), nil)
+	var got []string
+	for _, op := range clientOperations(lx, "a.ts", src, f.Mask) {
+		got = append(got, op.Field)
+	}
+	if strings.Join(got, ",") != "real" {
+		t.Errorf("operations = %v", got)
+	}
 }

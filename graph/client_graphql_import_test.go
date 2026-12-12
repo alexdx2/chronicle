@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ const cgiOps = "query AllMerchantsAdmin { allMerchantsAdmin { id } }\n" +
 const cgiOps2 = "query Dup { dupB }\n"
 
 const cgiCaller = "import { useQuery, useMutation } from '@apollo/client';\n" + // 1
-	"import {\n  AllMerchantsAdminDocument,\n  useUpdateThingMutation,\n} from '../gen';\n" + // 2-5
+	"import {\n  AllMerchantsAdminDocument,\n  useUpdateThingMutation, useDupQuery, useMissingQuery, useUpdateThingQuery,\n} from '../gen';\n" + // 2-5
 	"// useDupQuery() in a comment\n" + // 6
 	"export function Page() {\n" + // 7
 	"  const a = useQuery(AllMerchantsAdminDocument);\n" + // 8
@@ -91,26 +92,52 @@ func TestClientGraphQL_ImportedOperationsFromDocumentsAndHooks(t *testing.T) {
 
 func TestClientGraphQL_IndexUsesAndAmbiguity(t *testing.T) {
 	g, _ := newTwinGraph(t)
+	built := g.buildGQLIndex(nil)
 	gi := &gqlIndex{byName: map[string][]gqlDef{
-		"A":   {{file: "x.graphql", method: "QUERY", sig: "QUERY:a", fields: []string{"a"}}},
-		"Dup": {{file: "x.graphql", method: "QUERY", sig: "QUERY:a"}, {file: "y.graphql", method: "QUERY", sig: "QUERY:b"}},
+		"A":       {{file: "x.graphql", method: "QUERY", sig: "QUERY:a", fields: []string{"a"}}},
+		"Product": {{file: "x.graphql", method: "QUERY", sig: "QUERY:p", fields: []string{"p"}}},
+		"Create":  {{file: "x.graphql", method: "MUTATION", sig: "MUTATION:c", fields: []string{"c"}}},
+		"Dup":     {{file: "x.graphql", method: "QUERY", sig: "QUERY:a"}, {file: "y.graphql", method: "QUERY", sig: "QUERY:b"}},
 		"Same": {{file: "x.graphql", method: "QUERY", sig: "QUERY:s", fields: []string{"s"}},
 			{file: "y.graphql", method: "QUERY", sig: "QUERY:s", fields: []string{"s"}}},
-	}, kinds: g.lex().Calls.GraphQLDocuments.KindSuffixes}
-	gi2 := &gqlIndex{byName: gi.byName, kinds: gi.kinds}
-	// build the patterns through the real builder on an empty file list, then reuse them
-	built := g.buildGQLIndex(nil)
-	gi2.docRe, gi2.hookRe = built.docRe, built.hookRe
-	found, amb := gi2.uses("c.tsx", "const a = useAQuery(); const b = ADocument; const d = useDupLazyQuery(); const s = SameDocument;\nconst ADocument2 = 1;")
-	names := []string{}
-	for _, u := range found {
-		names = append(names, u.name)
+	}, kinds: g.lex().Calls.GraphQLDocuments.KindSuffixes, docRe: built.docRe, hookRe: built.hookRe}
+	probe := func(src string) ([]string, []string) {
+		var f, a []string
+		found, amb := gi.uses(lexis.Scan("c.tsx", []byte(src), nil), "c.tsx")
+		for _, u := range found {
+			f = append(f, u.name)
+		}
+		for _, u := range amb {
+			a = append(a, u.name)
+		}
+		return f, a
 	}
-	if strings.Join(names, ",") != "A,Same,A" {
-		t.Errorf("uses = %v", names)
+	imp := "import { ADocument, useAQuery, SameDocument, useDupLazyQuery, ProductDocument, CreateDocument } from './gen';\n"
+	found, amb := probe(imp + "const a = useAQuery(); const b = ADocument; const d = useDupLazyQuery(); const s = SameDocument;\nconst ADocument2 = 1;")
+	if strings.Join(found, ",") != "A,Same,A" || len(amb) != 1 || amb[0] != "Dup" {
+		t.Errorf("uses = %v, ambiguous = %v", found, amb)
 	}
-	if len(amb) != 1 || amb[0].name != "Dup" {
-		t.Errorf("ambiguous = %+v", amb)
+	for name, body := range map[string]string{
+		"mongoose type":   "export class S { constructor(@InjectModel('p') private m: Model<ProductDocument>) {} }\nlet x: ProductDocument;\n",
+		"construction":    "const d = new CreateDocument();\n",
+		"not imported":    "const q = useQuery(OtherDocument); const h = useAQuery2();\n",
+		"string":          "const m = 'run ADocument now'; const n = `${1} useAQuery()`;\n",
+		"block comment":   "/*\n useQuery(ADocument)\n useAQuery()\n*/\n",
+		"line comment":    "// useAQuery()\n",
+		"declaration":     "const ADocument = 1;\n",
+		"called constant": "ADocument();\n",
+	} {
+		if found, _ := probe(imp + body); len(found) != 0 {
+			t.Errorf("%s: counted as a use: %v", name, found)
+		}
+	}
+	// the same name used without an import in the file is no use
+	if found, _ := probe("const b = ADocument;\n"); len(found) != 0 {
+		t.Errorf("an identifier the file does not import: %v", found)
+	}
+	// ... and a Mongoose document type used as a value is still not an operation unless imported and indexed
+	if found, _ := probe(imp + "const m = model(ProductDocument);\n"); len(found) != 1 {
+		t.Errorf("an indexed, imported constant in value position is a use: %v", found)
 	}
 }
 
