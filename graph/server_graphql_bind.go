@@ -60,62 +60,28 @@ var firstArgRe = regexp.MustCompile(`^(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(\s*([A
 // import (relative specifiers by the file system, the rest by the code index) a few files deep.
 func (g *Graph) srvBindings(file string, cfg lexicon.GraphQLServer) srvBindings {
 	f := g.codeFile(file)
-	b := srvBindings{cfg: cfg, builders: g.builderNames(file, cfg, 0), nexus: nexusNames(f, cfg)}
-	b.unknown = g.receiverFromUnknownImport(file, f, cfg, b)
+	res := g.builderNamesIn(file, cfg, 0, map[string]bool{})
+	b := srvBindings{cfg: cfg, builders: res.names, nexus: nexusNames(f, cfg)}
+	b.unknown = receiverIsUnknown(f, cfg, b, res.unk)
 	return b
 }
 
-// receiverFromUnknownImport says a receiver of a declaring call (`x.queryField(..)`) that is no builder is, or
-// is made from, a name an import binds whose specifier no index could answer. An answer of "no file" from an
-// index that is there (a package, a deleted file) is an answer; the lack of an index is not.
-func (g *Graph) receiverFromUnknownImport(file string, f *lexis.File, cfg lexicon.GraphQLServer, b srvBindings) bool {
-	if f == nil {
+// receiverIsUnknown says a receiver of a declaring call (`x.queryField(..)`) that is no builder is, or is made
+// from, a name nothing could say a builder of: an import no index could answer, a file the index names but
+// that cannot be read, or a wrapper behind one of them (res.unk). An answer of "no file" from an index that is
+// there (a package, a deleted file) is an answer; the lack of an index is not.
+func receiverIsUnknown(f *lexis.File, cfg lexicon.GraphQLServer, b srvBindings, unk map[string]bool) bool {
+	if f == nil || len(unk) == 0 {
 		return false
 	}
 	isDecl := func(n string) bool {
 		return cfg.Field[n] != "" || cfg.Fields[n] != "" || cfg.Type[n] != "" || cfg.Extend[n] != ""
 	}
-	unknownImport := map[string]bool{}
-	for _, imp := range f.Imports {
-		if containsStr(cfg.BuilderPackages, imp.Path) || containsStr(cfg.NexusPackages, imp.Path) {
-			continue
-		}
-		if _, unknown := g.resolveImportedFile(file, imp.Path); unknown {
-			for _, l := range imp.Bound {
-				unknownImport[l] = true
-			}
-		}
-	}
-	if len(unknownImport) == 0 {
-		return false
-	}
-	exprs := map[string]string{}
-	for _, a := range f.Assigns {
-		if a.Kind == "decl" && a.Recv == "" {
-			exprs[a.Name] = strings.TrimSpace(a.Expr)
-		}
-	}
-	var from func(name string, depth int) bool
-	from = func(name string, depth int) bool {
-		if unknownImport[name] {
-			return true
-		}
-		e, ok := exprs[name]
-		if !ok || depth > 4 {
-			return false
-		}
-		if m := firstArgRe.FindStringSubmatch(e); m != nil && from(m[2], depth+1) {
-			return true
-		}
-		root, _, _ := strings.Cut(e, ".")
-		root = strings.TrimSpace(root)
-		return srvFieldNameRe.MatchString(root) && root != name && from(root, depth+1)
-	}
 	for _, c := range f.Calls {
 		if c.Decl || c.Chained || len(c.Callee) != 2 || !isDecl(c.Name()) || b.builders[c.Callee[0]] {
 			continue
 		}
-		if from(c.Callee[0], 0) {
+		if unk[c.Callee[0]] {
 			return true
 		}
 	}
@@ -138,32 +104,48 @@ func nexusNames(f *lexis.File, cfg lexicon.GraphQLServer) map[string]string {
 	return out
 }
 
+// builderAnswer is what is known of the builder names of one file: the names that are builders, the names
+// nothing could say either way (unk), whether the lookup was cut short or met a file still being read
+// (complete is false: such an answer is never kept), and height, the number of further files the chain below
+// it was followed through. A kept answer is valid only where the chain below it fits the depth limit again.
+type builderAnswer struct {
+	names    map[string]bool
+	unk      map[string]bool
+	complete bool
+	height   int
+}
+
+// maxBuilderDepth is how many files deep a builder import chain is followed.
+const maxBuilderDepth = 4
+
 // builderNames are the local names of a file that stand for a schema builder. The import chain is followed a
 // few files deep. An answer is kept (for the resolve) only when it is complete: a lookup cut at the depth limit,
 // or one that met a file still being read (a cycle of imports), is partial, and a partial answer left behind
 // would be the answer of that file for whoever imports it directly.
 func (g *Graph) builderNames(file string, cfg lexicon.GraphQLServer, depth int) map[string]bool {
-	names, _ := g.builderNamesIn(file, cfg, depth, map[string]bool{})
-	return names
+	return g.builderNamesIn(file, cfg, depth, map[string]bool{}).names
 }
 
-func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int, onStack map[string]bool) (map[string]bool, bool) {
+func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int, onStack map[string]bool) builderAnswer {
 	if g.gqlIdx != nil {
-		if got, ok := g.gqlIdx.builders[file]; ok {
-			return got, true
+		// a kept answer holds only where its chain fits below this depth: the answer must not depend on
+		// which lookup came first
+		if got, ok := g.gqlIdx.builders[file]; ok && depth+got.height <= maxBuilderDepth {
+			return got
 		}
 	}
-	names := map[string]bool{}
+	res := builderAnswer{names: map[string]bool{}, unk: map[string]bool{}, complete: true}
 	f := g.codeFile(file)
 	if f == nil {
-		return names, true
+		return res
 	}
-	if depth > 4 || onStack[file] {
-		return names, false
+	if depth > maxBuilderDepth || onStack[file] {
+		res.complete = false
+		return res
 	}
 	onStack[file] = true
 	defer delete(onStack, file)
-	complete := true
+	names, unk := res.names, res.unk
 	ctors := map[string]bool{}
 	for _, imp := range f.Imports {
 		if containsStr(cfg.BuilderPackages, imp.Path) {
@@ -181,18 +163,37 @@ func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int
 		}
 	}
 	for _, imp := range f.Imports {
-		target := g.importedFile(file, imp.Path)
+		if containsStr(cfg.BuilderPackages, imp.Path) || containsStr(cfg.NexusPackages, imp.Path) {
+			continue
+		}
+		target, unknown := g.resolveImportedFile(file, imp.Path)
+		if unknown {
+			for _, l := range imp.Bound {
+				unk[l] = true
+			}
+			continue
+		}
 		if target == "" || target == file {
 			continue
 		}
-		exported, ok := g.builderNamesIn(target, cfg, depth+1, onStack)
-		complete = complete && ok
-		if len(exported) == 0 {
+		if g.codeFile(target) == nil {
+			// the index names the file and it cannot be read: nothing is known of what it exports
+			for _, l := range imp.Bound {
+				unk[l] = true
+			}
 			continue
 		}
+		sub := g.builderNamesIn(target, cfg, depth+1, onStack)
+		res.complete = res.complete && sub.complete
+		if sub.height+1 > res.height {
+			res.height = sub.height + 1
+		}
 		for i, l := range imp.Bound {
-			if exported[exportedName(imp, i, l)] {
+			exp := exportedName(imp, i, l)
+			if sub.names[exp] {
 				names[l] = true
+			} else if sub.unk[exp] {
+				unk[l] = true
 			}
 		}
 	}
@@ -203,27 +204,33 @@ func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int
 				continue
 			}
 			e := strings.TrimSpace(a.Expr)
-			derived := false
-			if m := firstArgRe.FindStringSubmatch(e); m != nil && names[m[2]] {
-				derived = g.wrapperKeepsBuilder(file, f, m[1])
-			} else if root, _, _ := strings.Cut(e, "."); names[strings.TrimSpace(root)] && srvFieldNameRe.MatchString(strings.TrimSpace(root)) {
-				derived = true // const b = builder  /  builder.withScope(..)
+			derived, maybe := false, false
+			if m := firstArgRe.FindStringSubmatch(e); m != nil && (names[m[2]] || unk[m[2]]) {
+				keeps, unknown := g.wrapperKeepsBuilder(file, f, m[1])
+				derived = keeps && names[m[2]]
+				maybe = unk[m[2]] || unknown && names[m[2]]
+			} else if root, _, _ := strings.Cut(e, "."); srvFieldNameRe.MatchString(strings.TrimSpace(root)) {
+				root = strings.TrimSpace(root)
+				derived, maybe = names[root], unk[root]
 			}
-			if derived {
+			switch {
+			case derived:
 				names[a.Name], grew = true, true
+			case maybe && !unk[a.Name]:
+				unk[a.Name], grew = true, true
 			}
 		}
 		if !grew {
 			break
 		}
 	}
-	if complete && g.gqlIdx != nil {
+	if res.complete && g.gqlIdx != nil {
 		if g.gqlIdx.builders == nil {
-			g.gqlIdx.builders = map[string]map[string]bool{}
+			g.gqlIdx.builders = map[string]builderAnswer{}
 		}
-		g.gqlIdx.builders[file] = names
+		g.gqlIdx.builders[file] = res
 	}
-	return names, complete
+	return res
 }
 
 // wrapperKeepsBuilder says a call `wrap(builder, ..)` gives the builder back: the function it names is read
@@ -231,7 +238,9 @@ func (g *Graph) builderNamesIn(file string, cfg lexicon.GraphQLServer, depth int
 // proxy of it, or a value of the parameter's own type. A function that only receives the builder
 // (`makeSearchIndex(builder)`) returns something else and binds nothing. A function that is declared outside
 // the repository (a package the scan does not read) cannot be read: the call stays a wrapper, as it reads.
-func (g *Graph) wrapperKeepsBuilder(file string, f *lexis.File, callee string) bool {
+// unknown: the function comes from an import nothing could name (no index for a repository alias), or from a
+// file the index names and that cannot be read; a repository alias that names no file is a file that is gone.
+func (g *Graph) wrapperKeepsBuilder(file string, f *lexis.File, callee string) (keeps, unknown bool) {
 	src, name := liveText(f), callee
 	if !strings.Contains(src, "function "+callee) && !declRe(callee).MatchString(src) {
 		var imp *lexis.Import
@@ -244,24 +253,40 @@ func (g *Graph) wrapperKeepsBuilder(file string, f *lexis.File, callee string) b
 			}
 		}
 		if imp == nil {
-			return false
+			return false, false
 		}
-		target := g.importedFile(file, imp.Path)
+		target, unk := g.resolveImportedFile(file, imp.Path)
 		if target == "" {
-			return !strings.HasPrefix(imp.Path, ".") && g.packageSpecifierIsExternal(file, imp.Path)
+			switch {
+			case strings.HasPrefix(imp.Path, "."):
+				return false, false // a relative path no file bears: the wrapper is gone
+			case g.isRepoAlias(file, imp.Path):
+				return false, unk // a repository alias: without an index it is not known, with one the file is gone
+			}
+			return true, false // a package of an ecosystem, which the scan does not read
 		}
 		tf := g.codeFile(target)
 		if tf == nil {
-			return false
+			return false, true
 		}
 		src, name = liveText(tf), exportedName(*imp, idx, callee)
 	}
-	return returnsFirstParam(src, name)
+	return returnsFirstParam(src, name), false
 }
 
-// packageSpecifierIsExternal says a non-relative specifier names no file of the repository.
-func (g *Graph) packageSpecifierIsExternal(from, spec string) bool {
-	return g.importedFile(from, spec) == ""
+// isRepoAlias says a specifier starts with an alias prefix of the lexicon's import rules for the importing
+// file: it names a file of the repository by an alias, never a package.
+func (g *Graph) isRepoAlias(from, spec string) bool {
+	rule, _, ok := lexicon.Default().ImportRuleOf(from)
+	if !ok {
+		return false
+	}
+	for _, p := range rule.AliasPrefixes {
+		if strings.HasPrefix(spec, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func declRe(name string) *regexp.Regexp {

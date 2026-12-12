@@ -1,0 +1,96 @@
+package graph
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
+)
+
+func sbFields(g *Graph, file string) (fields string, unknown bool) {
+	cfg := lexicon.Default().Calls.GraphQLServer
+	b := g.srvBindings(file, cfg)
+	var out []string
+	for _, x := range serverGraphQLFields(g.codeFile(file), cfg, b) {
+		out = append(out, x.Name)
+	}
+	return strings.Join(out, ","), b.unknown
+}
+
+const sbFieldsFile = "import { builder } from './forward';\nbuilder.queryField('shopFlows', (t) => t.field({}));\n"
+
+// fields.ts -> ./forward -> @/graphql/builder: with no import index the builder cannot be named, and that is
+// "unknown" for fields.ts too, not "no builder".
+func TestServerGraphQL_UnnamedBuilderBehindAForwardingFileIsUnknown(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/forward.ts": "import { builder } from '@/graphql/builder';\nexport { builder };\n",
+		"src/graphql/fields.ts":  strings.ReplaceAll(sbFieldsFile, "./forward", "./forward"),
+	})
+	g, _ := newTwinGraph(t)
+	if _, unknown := sbFields(g, "src/graphql/fields.ts"); !unknown {
+		t.Errorf("a builder behind an alias nothing could name was taken for no builder")
+	}
+	// with the index the chain is named
+	g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/forward.ts", "src/graphql/fields.ts"}}
+	if got, unknown := sbFields(g, "src/graphql/fields.ts"); unknown || got != "shopFlows" {
+		t.Errorf("with the index: fields %q unknown %v, want shopFlows", got, unknown)
+	}
+}
+
+// the index names the builder but reading it fails: unknown as well
+func TestServerGraphQL_UnreadableIndexedBuilderIsUnknown(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/forward.ts": "import { builder } from '@/graphql/builder';\nexport { builder };\n",
+		"src/graphql/fields.ts":  sbFieldsFile,
+	})
+	g, _ := newTwinGraph(t)
+	g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/forward.ts", "src/graphql/fields.ts"}}
+	if got, unknown := sbFields(g, "src/graphql/fields.ts"); !unknown || got != "" {
+		t.Errorf("fields %q unknown %v, want none and unknown", got, unknown)
+	}
+}
+
+// a wrapper imported through a repository alias that names no file is a deleted file, not an external package
+func TestServerGraphQL_WrapperFromADeletedAliasFileIsNoBuilder(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/a.ts": "import { builder } from './builder';\nimport { wrap } from '@/graphql/wrapper';\n" +
+			"const b = wrap(builder);\nb.queryField('wrapped', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/a.ts"}}
+	if got, unknown := sbFields(g, "src/graphql/a.ts"); got != "" || unknown {
+		t.Errorf("fields %q unknown %v, want none (the wrapper file is gone)", got, unknown)
+	}
+	// no index: the alias cannot be named, so what stood stands
+	g2, _ := newTwinGraph(t)
+	if got, unknown := sbFields(g2, "src/graphql/a.ts"); got != "" || !unknown {
+		t.Errorf("no index: fields %q unknown %v, want none and unknown", got, unknown)
+	}
+}
+
+// a six-hop chain fails cold; it must fail after a shorter lookup cached a dependency it shares, too
+func TestServerGraphQL_BuilderChainResultDoesNotDependOnLookupOrder(t *testing.T) {
+	files := map[string]string{"src/g/c6.ts": sgBuilderFile}
+	for i := 5; i >= 0; i-- {
+		files[fmt.Sprintf("src/g/c%d.ts", i)] = fmt.Sprintf("import { builder } from './c%d';\nexport { builder };\n", i+1)
+	}
+	writeTree(t, files)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	look := func(order ...string) bool {
+		g, _ := newTwinGraph(t)
+		g.gqlIdx = &gqlIndex{}
+		var got bool
+		for _, f := range order {
+			got = g.builderNames(f, cfg, 0)["builder"]
+		}
+		return got
+	}
+	cold := look("src/g/c0.ts")
+	warm := look("src/g/c3.ts", "src/g/c0.ts")
+	if cold != warm {
+		t.Errorf("c0 is a builder cold=%v but after a lookup of c3 %v", cold, warm)
+	}
+}
