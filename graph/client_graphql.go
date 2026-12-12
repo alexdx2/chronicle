@@ -482,6 +482,8 @@ type gqlIndex struct {
 	docRe  *regexp.Regexp
 	hookRe *regexp.Regexp
 	kinds  map[string]string
+	// builders: per file, the names that stand for a code-first GraphQL schema builder (server_graphql.go)
+	builders map[string]map[string]bool
 }
 
 var (

@@ -7,13 +7,20 @@ import (
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
-	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
-func sgFields(src string) []string {
-	f := lexis.Scan("schema.ts", []byte(src), nil)
+// sgHeader binds `b` and `builder` to a Pothos builder and imports the Nexus declarations; it shares line 1
+// with the source, so the lines the tests count stay as written.
+const sgHeader = "import SchemaBuilder from '@pothos/core'; import { extendType, queryField } from 'nexus'; const b = new SchemaBuilder({}); const builder = b; "
+
+func sgFields(t *testing.T, src string) []string {
+	t.Helper()
+	writeTree(t, map[string]string{"schema.ts": sgHeader + src})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	f := g.codeFile("schema.ts")
 	var out []string
-	for _, x := range serverGraphQLFields(f, lexicon.Default().Calls.GraphQLServer) {
+	for _, x := range serverGraphQLFields(f, cfg, g.srvBindings("schema.ts", cfg)) {
 		out = append(out, fmt.Sprintf("%s /%s @%d", x.Method, x.Name, x.Line))
 	}
 	return out
@@ -21,7 +28,7 @@ func sgFields(src string) []string {
 
 func sgWant(t *testing.T, src string, want ...string) {
 	t.Helper()
-	got := sgFields(src)
+	got := sgFields(t, src)
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("fields = %v, want %v", got, want)
 	}
@@ -73,11 +80,13 @@ func TestServerGraphQL_CommentsAndStringsAreNoDeclaration(t *testing.T) {
 
 func TestServerGraphQL_Deterministic(t *testing.T) {
 	src := "b.queryFields((t) => ({ b: t.field({}), a: t.field({}) }))\nb.queryField('c', (t) => x)\n"
-	a, b := sgFields(src), sgFields(src)
+	a, b := sgFields(t, src), sgFields(t, src)
 	if strings.Join(a, "|") != strings.Join(b, "|") || len(a) != 3 {
 		t.Errorf("runs differ or wrong: %v / %v", a, b)
 	}
 }
+
+const sgBuilderFile = "import SchemaBuilder from '@pothos/core';\nexport const builder = new SchemaBuilder({});\n"
 
 const sgServer = "import { builder } from './builder';\n" +
 	"\n" +
@@ -96,7 +105,7 @@ func TestServerGraphQL_ClientDocumentLinksToPothosServer(t *testing.T) {
 	files := map[string]string{
 		"src/graphql/flows.ts":    sgServer,
 		"src/graphql/ops.graphql": sgClient,
-		"src/graphql/builder.ts":  "export const builder = {};\n",
+		"src/graphql/builder.ts":  sgBuilderFile,
 	}
 	cfg := w13Cfg(t, files)
 	// the model claims one of the same endpoints too: it must merge, not double
@@ -156,7 +165,7 @@ func TestServerGraphQL_DeclaredPassesRunWithoutAConfigTable(t *testing.T) {
 	writeTree(t, map[string]string{
 		"src/graphql/flows.ts":    sgServer,
 		"src/graphql/ops.graphql": sgClient,
-		"src/graphql/builder.ts":  "export const builder = {};\n",
+		"src/graphql/builder.ts":  sgBuilderFile,
 		"src/pay.ts":              "import Stripe from 'stripe';\nexport const stripe = new Stripe('k', {});\n",
 	})
 	_, s, _ := resolveFiles(t, nil,
@@ -181,5 +190,42 @@ func TestServerGraphQL_DeclaredPassesRunWithoutAConfigTable(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("the SDK call of src/pay.ts is missing: %v", activeEdgesOf(t, s, "CALLS_SERVICE"))
+	}
+}
+
+func TestServerGraphQL_UnrelatedReceiverDeclaresNothing(t *testing.T) {
+	sgWant(t, "search.queryField('sku', (t) => x)\n"+
+		"index.mutationFields((t) => ({ nope: t.field({}) }))\n"+
+		"b.queryField('real', (t) => x)\n",
+		"QUERY /real @3")
+}
+
+func TestServerGraphQL_NestedShadowedParameterIsNotTheRoots(t *testing.T) {
+	sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n    t.field('own', {})\n"+
+		"    rows.forEach((t) => {\n      t.field('inner', {})\n    })\n    t.field('after', {})\n  },\n})\n",
+		"QUERY /own @4", "QUERY /after @8")
+}
+
+func TestServerGraphQL_BuilderComesFromAnImportAndAWrapper(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/wrap.ts":    "export const wrap = (b, n) => b;\n",
+		"src/graphql/a.ts":       "import { builder as base } from './builder';\nimport { wrap } from './wrap';\nconst b = wrap(base, 'a');\nb.queryField('viaWrapper', (t) => x)\nbase.queryField('viaAlias', (t) => x)\nother.queryField('nope', (t) => x)\n",
+		"src/graphql/c.ts":       "import { builder } from './elsewhere';\nbuilder.queryField('unbound', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	got := func(file string) string {
+		var out []string
+		for _, x := range serverGraphQLFields(g.codeFile(file), cfg, g.srvBindings(file, cfg)) {
+			out = append(out, x.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	if a := got("src/graphql/a.ts"); a != "viaWrapper,viaAlias" {
+		t.Errorf("a.ts fields = %q", a)
+	}
+	if c := got("src/graphql/c.ts"); c != "" {
+		t.Errorf("c.ts imports a builder from a file that is not there: fields = %q", c)
 	}
 }

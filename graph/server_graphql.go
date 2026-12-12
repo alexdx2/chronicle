@@ -30,7 +30,7 @@ type srvField struct {
 var srvFieldNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // serverGraphQLFields lists the root fields one lexed file declares, in source order.
-func serverGraphQLFields(f *lexis.File, cfg lexicon.GraphQLServer) []srvField {
+func serverGraphQLFields(f *lexis.File, cfg lexicon.GraphQLServer, bind srvBindings) []srvField {
 	if f == nil || len(f.Calls) == 0 {
 		return nil
 	}
@@ -52,6 +52,11 @@ func serverGraphQLFields(f *lexis.File, cfg lexicon.GraphQLServer) []srvField {
 			continue
 		}
 		name := c.Name()
+		fn, ok := bind.declares(c)
+		if !ok {
+			continue
+		}
+		name = fn
 		switch {
 		case cfg.Field[name] != "":
 			if len(c.Args) >= 2 && c.Args[0].Str >= 0 {
@@ -99,8 +104,9 @@ func serverGraphQLFields(f *lexis.File, cfg lexicon.GraphQLServer) []srvField {
 			if param == "" {
 				continue
 			}
+			shadowed := shadowRegions(f, lo, hi, param)
 			for _, fc := range f.Calls {
-				if fc.Off < lo || fc.Off >= hi || fc.Decl || len(fc.Callee) < 2 || fc.Callee[0] != param || !containsStr(cfg.FieldMethods, fc.Name()) {
+				if fc.Off < lo || fc.Off >= hi || fc.Decl || len(fc.Callee) < 2 || fc.Callee[0] != param || !containsStr(cfg.FieldMethods, fc.Name()) || shadowed(fc.Off) {
 					continue
 				}
 				if len(fc.Args) >= 1 && fc.Args[0].Str >= 0 {
@@ -322,7 +328,7 @@ func (g *Graph) serverGraphQLFacts(file string, covered map[string]bool, files [
 	if !ok || !serverGraphQLHint(cfg, src) {
 		return files
 	}
-	fields := serverGraphQLFields(g.codeFile(file), cfg)
+	fields := serverGraphQLFields(g.codeFile(file), cfg, g.srvBindings(file, cfg))
 	if len(fields) == 0 {
 		return files
 	}

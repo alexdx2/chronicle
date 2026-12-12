@@ -315,6 +315,12 @@ type GraphQLServer struct {
 	RootTypes      map[string]string `yaml:"root_types"`
 	DefinitionKeys []string          `yaml:"definition_keys"`
 	FieldMethods   []string          `yaml:"field_methods"`
+	// BuilderPackages: a class imported from one of them and constructed (`new SchemaBuilder(..)`) is a schema
+	// builder, and so is a variable made from a builder (`agentSurfaceBuilder(builder, ..)`) or imported from a
+	// repository file that holds one. NexusPackages: the names a file imports from them declare Nexus fields.
+	// A call on any other receiver (`search.queryField(..)`) declares nothing.
+	BuilderPackages []string `yaml:"builder_packages"`
+	NexusPackages   []string `yaml:"nexus_packages"`
 }
 
 // GraphQLDocuments is where client GraphQL operations are written: files that are a document, the

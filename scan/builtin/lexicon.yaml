@@ -359,6 +359,10 @@ calls:
     root_types: {Query: QUERY, Mutation: MUTATION, Subscription: SUBSCRIPTION}
     definition_keys: [definition]
     field_methods: [field]
+    # builder_packages: a class imported from one and constructed is a schema builder; nexus_packages: names
+    # imported from them declare Nexus fields. Any other receiver (`search.queryField(..)`) declares nothing.
+    builder_packages: ["@pothos/core"]
+    nexus_packages: [nexus]
   # SDK clients (graph/sdk_calls.go): a package whose client talks to a fixed vendor API host. A code file of
   # sdk_exts that imports the package (a specifier equal to the key, or under it: `twilio/lib/...`) and uses the
   # imported binding calls that host. Hosts the vendor's client reads from configuration (a Sentry DSN, a
