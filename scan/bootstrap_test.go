@@ -181,7 +181,7 @@ func TestBootstrapManifest_ExistingMultiDomainIsStable(t *testing.T) {
 			t.Fatalf("run %d: %+v", i, res)
 		}
 	}
-	// A domain keyed like the project wins, and DomainName resolves in ScanConfigFor.
+	// A domain keyed like the project wins; its key and its DomainName both resolve in ScanConfigFor.
 	m, err := manifest.LoadFile(manifestPathOf(root))
 	if err != nil {
 		t.Fatal(err)
@@ -197,8 +197,8 @@ func TestBootstrapManifest_ExistingMultiDomainIsStable(t *testing.T) {
 		if _, ok := m.ScanConfigFor(res.DomainName); !ok {
 			t.Fatalf("ScanConfigFor(%q) not found", res.DomainName)
 		}
-		if _, ok := m.ScanConfigFor(res.Domain); ok {
-			t.Fatal("key unexpectedly resolves; the test no longer shows why DomainName exists")
+		if _, ok := m.ScanConfigFor(res.Domain); !ok {
+			t.Fatal("the key must resolve in ScanConfigFor: the graph domain is the key")
 		}
 	}
 }
