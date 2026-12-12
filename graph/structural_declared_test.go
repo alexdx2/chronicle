@@ -202,3 +202,34 @@ func TestStructuralRefresh_EmptiedDocumentIsEmptyNotUnreadable(t *testing.T) {
 		}
 	}
 }
+
+// The field owner itself changes in a run that has no import index: the builder it hangs on cannot be named,
+// so what an earlier resolve derived for it stands through the structural replacement too.
+func TestStructuralRefresh_UnnamedBuilderKeepsFieldEvidenceThroughReplacement(t *testing.T) {
+	g, s, f := srSetup(t)
+	f.content = map[string]string{
+		"src/graphql/builder.ts": sdBuilder,
+		"src/graphql/fields.ts":  sdAliasFieldsSrc("current"),
+	}
+	first := srInput(f, "head-1", "src/graphql/builder.ts", "src/graphql/fields.ts")
+	first.ListFiles = sdFiles(f)
+	srRun(t, g, first)
+	if !sdEndpointActive(s, "current") {
+		t.Fatalf("/current is not active after the first run")
+	}
+	f.content["src/graphql/fields.ts"] = "// edited\n" + sdAliasFieldsSrc("current")
+	srRun(t, g, srInput(f, "head-2", "src/graphql/fields.ts")) // no ListFiles
+	if !sdEndpointActive(s, "current") {
+		t.Errorf("/current was withdrawn although its builder could not be named")
+	}
+	edges, _ := s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	live := 0
+	for _, e := range edges {
+		if e.Active && e.ToNodeKey == "contract:endpoint:"+srDomain+":query:/current" {
+			live++
+		}
+	}
+	if live == 0 {
+		t.Errorf("the EXPOSES_ENDPOINT edge of /current is gone: %+v", edges)
+	}
+}

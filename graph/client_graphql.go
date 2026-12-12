@@ -945,7 +945,12 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	touched := map[string]bool{}
 	for _, r := range rows {
 		if !examined[r.FilePath] || keep[r.FilePath] {
-			continue // a file whose fields hang on an import this resolve could not name keeps its rows
+			// a file whose fields hang on an import this resolve could not name keeps its rows, also through
+			// the replacement a structural run makes of what the file asserts
+			if keep[r.FilePath] && g.det != nil {
+				g.det.evidenceByFile[r.FilePath] = append(g.det.evidenceByFile[r.FilePath], r.EvidenceID)
+			}
+			continue
 		}
 		var a struct {
 			Derived string `json:"derived"`
