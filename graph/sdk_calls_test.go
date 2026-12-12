@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"sort"
 	"strings"
@@ -162,5 +163,39 @@ func TestSDKCalls_OnlyCallsAreUses(t *testing.T) {
 	}
 	if _, uses := sdkProbe(imp + "export type T = Stripe.Price;\nconst s = new Stripe(k);\n"); uses["stripe"] != 3 {
 		t.Errorf("the first call, past a type use: %v", uses)
+	}
+}
+
+func TestSDKCalls_LexiconRows(t *testing.T) {
+	hosts := lexicon.Default().Calls.SDKHosts
+	for spec, want := range map[string]string{
+		"@mapbox/mapbox-sdk": "api.mapbox.com", "@mapbox/mapbox-sdk/services/geocoding": "api.mapbox.com",
+		"firebase-admin/messaging": "fcm.googleapis.com", "stripe": "api.stripe.com", "twilio/lib/rest": "api.twilio.com",
+	} {
+		if h := sdkHostsOf(hosts, spec); len(h) == 0 || h[0] != want {
+			t.Errorf("%s -> %v, want %s", spec, h, want)
+		}
+	}
+	for _, spec := range []string{"@mapbox/polyline", "@mapbox/mapbox-gl-draw", "firebase-admin", "firebase-admin/auth", "stripe-like"} {
+		if h := sdkHostsOf(hosts, spec); h != nil {
+			t.Errorf("%s matched %v", spec, h)
+		}
+	}
+}
+
+func TestSDKCalls_OverriddenHostIsNoCall(t *testing.T) {
+	imp := "import Stripe from 'stripe';\n"
+	for name, body := range map[string]string{
+		"host":      "const s = new Stripe(k, { host: 'localhost' });\n",
+		"endpoint":  "const s = new Stripe(k, { endpoint: url });\n",
+		"baseURL":   "const s = new Stripe(k, { baseURL: u });\n",
+		"shorthand": "const s = new Stripe(k, { host });\n",
+	} {
+		if _, uses := sdkProbe(imp + body); len(uses) != 0 {
+			t.Errorf("%s: a client with an overridden host is a call: %v", name, uses)
+		}
+	}
+	if _, uses := sdkProbe(imp + "const s = new Stripe(k, { apiVersion: 'x' });\n"); uses["stripe"] != 2 {
+		t.Errorf("a harmless option removed the call: %v", uses)
 	}
 }
