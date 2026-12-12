@@ -3,6 +3,8 @@ package graph
 import (
 	"path"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
@@ -19,18 +21,22 @@ type ClientOp struct {
 	Method string // QUERY | MUTATION | SUBSCRIPTION
 	Field  string // the field as the server names it (an alias is not the field)
 	Line   int    // the line of the field in the text that was read
+	Name   string // the operation's name ("" for an anonymous one)
+	Op     int    // which operation of the document (and, in code, of the file) the field belongs to
 }
 
 // hole stands, in a template body, for a `${...}` interpolation.
 const gqlHole = '\x01'
 
 type gqlParser struct {
-	s    string
-	i    int
-	line int
-	ops  map[string]string
-	skip map[string]bool
-	out  []ClientOp
+	s      string
+	i      int
+	line   int
+	ops    map[string]string
+	skip   map[string]bool
+	out    []ClientOp
+	opName string // the name of the operation being read
+	seq    int
 }
 
 // ParseClientOperations reads the executable operations of a GraphQL document: one ClientOp per root
@@ -165,10 +171,12 @@ func (p *gqlParser) document() {
 		}
 		switch c := p.s[p.i]; {
 		case c == '{':
+			p.opName, p.seq = "", p.seq+1
 			p.selection("QUERY")
 		case isGQLNameStart(c):
 			w := p.name()
 			if m, ok := p.ops[w]; ok {
+				p.opName, p.seq = "", p.seq+1
 				p.operation(m)
 			} else {
 				p.definition()
@@ -198,7 +206,9 @@ func (p *gqlParser) operation(method string) {
 		case c == '@':
 			p.directive()
 		case isGQLNameStart(c):
-			p.name()
+			if n := p.name(); p.opName == "" && !strings.ContainsRune(n, gqlHole) {
+				p.opName = n
+			}
 		default:
 			return
 		}
@@ -291,7 +301,7 @@ func (p *gqlParser) selection(method string) {
 				field = p.name()
 			}
 			if field != "" && !strings.ContainsRune(field, gqlHole) && !p.skip[field] {
-				p.out = append(p.out, ClientOp{Method: method, Field: field, Line: line})
+				p.out = append(p.out, ClientOp{Method: method, Field: field, Line: line, Name: p.opName, Op: p.seq})
 			}
 			for {
 				p.skipIgnored()
@@ -434,61 +444,279 @@ func clientOperations(lx *lexicon.Lexicon, file, src string) []ClientOp {
 		return ParseClientOperations(src, 1, cfg.Operations, cfg.SkipFields)
 	case containsStr(cfg.CodeExts, ext):
 		var out []ClientOp
-		for _, t := range graphQLTemplates(src, cfg.Tags) {
-			out = append(out, ParseClientOperations(t.body, t.line, cfg.Operations, cfg.SkipFields)...)
+		for ti, t := range graphQLTemplates(src, cfg.Tags) {
+			for _, op := range ParseClientOperations(t.body, t.line, cfg.Operations, cfg.SkipFields) {
+				op.Op += (ti + 1) << 20
+				out = append(out, op)
+			}
 		}
 		return out
 	}
 	return nil
 }
 
-// clientOperationFacts adds, to a file that holds client GraphQL operations, one calls_endpoint fact for
-// each root field: QUERY /field, the endpoint a resolver of that name produces. The fact is a call of the
-// file, resolved like any other call (linked to the endpoint something serves; an endpoint nothing serves
-// is what every unmatched call is).
-func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files []fileFacts, idx map[string]int, seen map[string]bool) []fileFacts {
+// gqlDef is one operation of a document: its method and root fields.
+type gqlDef struct {
+	file, method, sig string
+	fields            []string
+}
+
+// gqlIndex is what the repository's operation documents say: the operations of each file, and the
+// root fields of every operation by its name.
+type gqlIndex struct {
+	byName map[string][]gqlDef
+	ops    map[string][]ClientOp
+	docRe  *regexp.Regexp
+	hookRe *regexp.Regexp
+	kinds  map[string]string
+}
+
+var (
+	importStmtRe = regexp.MustCompile(`(?s)\b(?:import|export)\b[^;'"` + "`" + `]*?\bfrom\s*['"][^'"\n]*['"]`)
+	declBeforeRe = regexp.MustCompile(`\b(?:const|let|var|function|class|type|interface|enum)\s+$`)
+)
+
+// gqlSource reads a file that may hold operations: not a test, a fixture or generated code.
+func (g *Graph) gqlSource(file string) (string, bool) {
 	lx := g.lex()
 	cfg := lx.Calls.GraphQLDocuments
 	ext := strings.ToLower(path.Ext(file))
-	if !containsStr(cfg.DocExts, ext) && !containsStr(cfg.CodeExts, ext) {
-		return files
+	if !containsStr(cfg.DocExts, ext) && !containsStr(cfg.CodeExts, ext) || isNonCallSiteFile(file) {
+		return "", false
 	}
 	src, ok := g.readSourceForConfig(file)
 	if !ok {
-		return files
+		return "", false
 	}
 	if code, _ := lx.SourceSkip([]byte(src)); code != "" || lx.IsGenerated(file, src[:minInt(len(src), 2048)]) {
-		return files
+		return "", false
 	}
-	ops := clientOperations(lx, file, src)
-	if len(ops) == 0 {
-		return files
+	return src, true
+}
+
+// buildGQLIndex reads every operation document of the files (the paths are sorted by the caller).
+func (g *Graph) buildGQLIndex(paths []string) *gqlIndex {
+	lx := g.lex()
+	cfg := lx.Calls.GraphQLDocuments
+	gi := &gqlIndex{byName: map[string][]gqlDef{}, ops: map[string][]ClientOp{}, kinds: cfg.KindSuffixes}
+	if len(cfg.Operations) == 0 {
+		return gi
 	}
-	lines := strings.Split(src, "\n")
-	for _, op := range ops {
-		key := file + "\x00gql\x00" + itoa(op.Line) + "\x00" + op.Method + "\x00" + op.Field
-		if seen[key] {
+	if cfg.DocumentSuffix != "" {
+		gi.docRe = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*?)` + regexp.QuoteMeta(cfg.DocumentSuffix) + `\b`)
+	}
+	if cfg.HookPrefix != "" && len(cfg.KindSuffixes) > 0 {
+		var kinds []string
+		for k := range cfg.KindSuffixes {
+			kinds = append(kinds, regexp.QuoteMeta(k))
+		}
+		sort.Strings(kinds)
+		var mods []string
+		for _, m := range cfg.HookModifiers {
+			mods = append(mods, regexp.QuoteMeta(m))
+		}
+		mod := ""
+		if len(mods) > 0 {
+			mod = "(?:" + strings.Join(mods, "|") + ")?"
+		}
+		gi.hookRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(cfg.HookPrefix) + `([A-Za-z][A-Za-z0-9_]*?)` + mod + `(` + strings.Join(kinds, "|") + `)\b`)
+	}
+	for _, p := range paths {
+		src, ok := g.gqlSource(p)
+		if !ok {
 			continue
+		}
+		ops := clientOperations(lx, p, src)
+		if len(ops) == 0 {
+			continue
+		}
+		gi.ops[p] = ops
+		type grp struct {
+			name, method string
+			fields       map[string]bool
+		}
+		var order []int
+		groups := map[int]*grp{}
+		for _, op := range ops {
+			gr := groups[op.Op]
+			if gr == nil {
+				gr = &grp{name: op.Name, method: op.Method, fields: map[string]bool{}}
+				groups[op.Op] = gr
+				order = append(order, op.Op)
+			}
+			gr.fields[op.Field] = true
+		}
+		for _, k := range order {
+			gr := groups[k]
+			if gr.name == "" {
+				continue
+			}
+			var fs []string
+			for f := range gr.fields {
+				fs = append(fs, f)
+			}
+			sort.Strings(fs)
+			gi.byName[gr.name] = append(gi.byName[gr.name], gqlDef{file: p, method: gr.method, fields: fs, sig: gr.method + ":" + strings.Join(fs, ",")})
+		}
+	}
+	return gi
+}
+
+// resolve names the root fields an operation name stands for: nothing when no document defines it,
+// and nothing (ambiguous) when documents define it with different root fields. kind "" matches any kind.
+func (gi *gqlIndex) resolve(name, kind string) (def *gqlDef, ambiguous bool) {
+	var defs []gqlDef
+	names := []string{name}
+	if lower := strings.ToLower(name[:1]) + name[1:]; lower != name {
+		names = append(names, lower)
+	}
+	for _, n := range names {
+		for _, d := range gi.byName[n] {
+			if kind == "" || d.method == kind {
+				defs = append(defs, d)
+			}
+		}
+	}
+	if len(defs) == 0 {
+		return nil, false
+	}
+	for _, d := range defs[1:] {
+		if d.sig != defs[0].sig {
+			return nil, true
+		}
+	}
+	return &defs[0], false
+}
+
+// gqlUse is a use, in a caller file, of an operation defined in a document.
+type gqlUse struct {
+	line int
+	name string
+	def  *gqlDef
+}
+
+// uses finds, in the code of one file, the identifiers that stand for an operation of the index:
+// `<Name>Document` and the hooks `use<Name>[Lazy|Suspense]<Kind>`. An import, a declaration and a comment
+// are no use. The ambiguous ones are returned apart.
+func (gi *gqlIndex) uses(file, src string) (found []gqlUse, ambiguous []gqlUse) {
+	if len(gi.byName) == 0 || gi.docRe == nil && gi.hookRe == nil {
+		return nil, nil
+	}
+	blanked := importStmtRe.ReplaceAllStringFunc(src, func(m string) string {
+		return strings.Map(func(r rune) rune {
+			if r == '\n' {
+				return r
+			}
+			return ' '
+		}, m)
+	})
+	seen := map[string]bool{}
+	for li, line := range strings.Split(blanked, "\n") {
+		if t := strings.TrimSpace(line); strings.HasPrefix(t, "//") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "/*") {
+			continue
+		}
+		try := func(re *regexp.Regexp, kindGroup bool) {
+			if re == nil {
+				return
+			}
+			for _, m := range re.FindAllStringSubmatchIndex(line, -1) {
+				if declBeforeRe.MatchString(line[:m[0]]) {
+					continue
+				}
+				name, kind := line[m[2]:m[3]], ""
+				if kindGroup {
+					kind = gi.kinds[line[m[4]:m[5]]]
+				}
+				key := name + "\x00" + kind + "\x00" + strconv.Itoa(li)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				def, amb := gi.resolve(name, kind)
+				switch {
+				case amb:
+					ambiguous = append(ambiguous, gqlUse{line: li + 1, name: name})
+				case def != nil && !(def.file == file && allDefsIn(gi, name, file)):
+					found = append(found, gqlUse{line: li + 1, name: name, def: def})
+				}
+			}
+		}
+		try(gi.docRe, false)
+		try(gi.hookRe, true)
+	}
+	return found, ambiguous
+}
+
+// allDefsIn says every document that defines the name is the file itself (its own calls are stated there).
+func allDefsIn(gi *gqlIndex, name, file string) bool {
+	for _, d := range gi.byName[name] {
+		if d.file != file {
+			return false
+		}
+	}
+	return true
+}
+
+// clientOperationFacts adds, to a file that holds client GraphQL operations, one calls_endpoint fact for
+// each root field: QUERY /field, the endpoint a resolver of that name produces. The fact is a call of the
+// file, resolved like any other call (linked to the endpoint something serves; an endpoint nothing serves
+// is what every unmatched call is). A caller file that uses an operation defined elsewhere (its Document
+// constant, its codegen hook) gets the calls of that operation, at the line of the use.
+func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files []fileFacts, idx map[string]int, seen map[string]bool, gi *gqlIndex) []fileFacts {
+	lx := g.lex()
+	ext := strings.ToLower(path.Ext(file))
+	if gi == nil || len(lx.Calls.GraphQLDocuments.Operations) == 0 {
+		return files
+	}
+	var lines []string
+	add := func(key, method, field string, line int, note string) {
+		if seen[key] {
+			return
 		}
 		seen[key] = true
 		i, hasFacts := idx[file]
 		if !hasFacts {
 			if !covered[file] {
-				continue
+				return
 			}
 			files = append(files, fileFacts{filePath: file})
 			i = len(files) - 1
 			idx[file] = i
 		}
 		text := ""
-		if op.Line >= 1 && op.Line <= len(lines) {
-			text = clipText(strings.TrimSpace(lines[op.Line-1]))
+		if line >= 1 && line <= len(lines) {
+			text = clipText(strings.TrimSpace(lines[line-1]))
 		}
 		files[i].facts = append(files[i].facts, Fact{
-			Kind: "calls_endpoint", FromType: "provider", Method: op.Method, Target: "/" + op.Field,
-			Origin: callSiteOrigin, Line: op.Line, EvidenceText: text, Confidence: 1.0,
-			Note: "client GraphQL operation",
+			Kind: "calls_endpoint", FromType: "provider", Method: method, Target: "/" + field,
+			Origin: callSiteOrigin, Line: line, EvidenceText: text, Confidence: 1.0, Note: note,
 		})
+	}
+	if ops := gi.ops[file]; len(ops) > 0 {
+		src, _ := g.readSourceForConfig(file)
+		lines = strings.Split(src, "\n")
+		for _, op := range ops {
+			add(file+"\x00gql\x00"+itoa(op.Line)+"\x00"+op.Method+"\x00"+op.Field, op.Method, op.Field, op.Line, "client GraphQL operation")
+		}
+	}
+	if !containsStr(lx.Calls.GraphQLDocuments.CodeExts, ext) {
+		return files
+	}
+	src, ok := g.gqlSource(file)
+	if !ok || (!strings.Contains(src, lx.Calls.GraphQLDocuments.DocumentSuffix) && !strings.Contains(src, lx.Calls.GraphQLDocuments.HookPrefix)) {
+		return files
+	}
+	found, ambiguous := gi.uses(file, src)
+	lines = strings.Split(src, "\n")
+	for _, u := range found {
+		for _, f := range u.def.fields {
+			add(file+"\x00gqluse\x00"+itoa(u.line)+"\x00"+u.def.method+"\x00"+f, u.def.method, f, u.line, "client GraphQL operation "+u.name+" (defined in "+u.def.file+")")
+		}
+	}
+	for _, u := range ambiguous {
+		g.note(Disposition{File: file, Line: u.line, Kind: "calls_endpoint", Origin: OriginConfig, Stage: StageInject,
+			Outcome: OutcomeDropped, Code: CodeAddGQLAmbiguous,
+			Detail: "the operation " + u.name + " is defined by several documents with different root fields"})
 	}
 	return files
 }

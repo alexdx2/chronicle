@@ -332,6 +332,13 @@ calls:
     code_exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
     operations: {query: QUERY, mutation: MUTATION, subscription: SUBSCRIPTION}
     skip_fields: [__typename, __schema, __type]
+    # An operation written in one file and used in another (codegen): `<Name>Document` is its document,
+    # `use<Name>Query` / `use<Name>LazyQuery` / `use<Name>SuspenseQuery` / `use<Name>Mutation` /
+    # `use<Name>Subscription` its hook. kind_suffixes: the kind the hook's suffix says.
+    document_suffix: Document
+    hook_prefix: use
+    hook_modifiers: [Lazy, Suspense]
+    kind_suffixes: {Query: QUERY, Mutation: MUTATION, Subscription: SUBSCRIPTION}
   url_keys: [url, uri, path, endpoint, href, target]
   method_keys: [method, verb, httpMethod, http_method]
   # A verb call with no address of its own, followed in the same statement by one of these

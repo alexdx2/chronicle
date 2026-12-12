@@ -55,6 +55,7 @@ const (
 	CodeAddChannel        = "W7-ADD-CHANNEL"          // a channel fact added from a binding
 	CodeAddOther          = "W7-ADD-OTHER"            // another config-origin fact added
 	CodeAddFileNotScanned = "W7-ADD-FILE-NOT-SCANNED" // a deterministic fact not added: the model has no reading of its file
+	CodeAddGQLAmbiguous   = "W7-ADD-GQL-AMBIGUOUS"    // a use of a GraphQL operation name that several documents define with different root fields: no call added
 
 	// Resolve stage (resolveOneFact).
 	CodeEvidenceRejected     = "W7-EVIDENCE-REJECTED"      // the fact's assertion is not in its file: the edge is written inactive

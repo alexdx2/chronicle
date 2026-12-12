@@ -288,12 +288,16 @@ func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[s
 		}
 	}
 	sort.Strings(paths)
+	var gqlIdx *gqlIndex
+	if !depsOnly {
+		gqlIdx = g.buildGQLIndex(paths)
+	}
 	for _, p := range paths {
 		if isNonCallSiteFile(p) {
 			continue
 		}
 		if !depsOnly {
-			files = g.clientOperationFacts(p, covered, files, idx, seen)
+			files = g.clientOperationFacts(p, covered, files, idx, seen, gqlIdx)
 		}
 		fs := g.callSites(p)
 		if fs.f == nil {

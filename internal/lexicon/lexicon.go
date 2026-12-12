@@ -301,6 +301,12 @@ type GraphQLDocuments struct {
 	CodeExts   []string          `yaml:"code_exts"`
 	Operations map[string]string `yaml:"operations"`
 	SkipFields []string          `yaml:"skip_fields"`
+	// DocumentSuffix, HookPrefix, HookModifiers and KindSuffixes are the names codegen gives what an
+	// operation named N becomes: NDocument, use<N><Modifier>Query.
+	DocumentSuffix string            `yaml:"document_suffix"`
+	HookPrefix     string            `yaml:"hook_prefix"`
+	HookModifiers  []string          `yaml:"hook_modifiers"`
+	KindSuffixes   map[string]string `yaml:"kind_suffixes"`
 }
 
 // ImportRule says how the import specifiers of the files with these
