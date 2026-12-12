@@ -692,16 +692,14 @@ var typePosRe = regexp.MustCompile(`(?:[:<|&]|\b(?:as|extends|implements|satisfi
 
 var bindingStmtRe = regexp.MustCompile(`(?s)\b(?:import|export)\b[^;'"]*?\bfrom\s*['"][^'"\n]*['"]|\b(?:const|let|var)\s+\{[^}]*\}\s*=\s*(?:await\s+)?require\(`)
 
-var gqlTypeImportRe = regexp.MustCompile(`^import\s+type\s`)
-
-// importedNames are the local names a file imports (not by `import type`).
+// importedNames are the local names a file imports as values (not by `import type`, not as `{ type X }`).
 func importedNames(f *lexis.File) map[string]bool {
 	out := map[string]bool{}
 	for _, imp := range f.Imports {
-		if imp.Off >= 0 && imp.Off < len(f.Src) && gqlTypeImportRe.Match(f.Src[imp.Off:minInt(len(f.Src), imp.Off+16)]) {
+		whole, typeOnly := importTypeOnly(f, imp)
+		if whole {
 			continue
 		}
-		typeOnly := inlineTypeSpecifiers(f, imp)
 		for _, n := range imp.Bound {
 			if !typeOnly[n] {
 				out[n] = true
@@ -711,30 +709,86 @@ func importedNames(f *lexis.File) map[string]bool {
 	return out
 }
 
-var gqlInlineTypeRe = regexp.MustCompile(`(?:^|[,{\s])type\s+([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?`)
-var gqlImportBracesRe = regexp.MustCompile(`^import\s*(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}`)
-
-// inlineTypeSpecifiers are the local names an import binds as types only (`import { type X, Y as Z }`): they
-// carry no value, so nothing the file does with them is a use of the operation's document or hook.
-func inlineTypeSpecifiers(f *lexis.File, imp lexis.Import) map[string]bool {
-	out := map[string]bool{}
+// importTypeOnly reads the import statement from the file's tokens (comments are no tokens, any whitespace
+// separates them): whole says `import type ..`, typeOnly the local names a specifier binds as types only
+// (`import { type X, Y as Z }`). Neither carries a value, so nothing the file does with them is a use of the
+// operation's document or hook.
+func importTypeOnly(f *lexis.File, imp lexis.Import) (whole bool, typeOnly map[string]bool) {
+	typeOnly = map[string]bool{}
 	if imp.Off < 0 || imp.Off >= len(f.Src) {
-		return out
+		return false, typeOnly
 	}
-	m := gqlImportBracesRe.FindSubmatch(f.Src[imp.Off:minInt(len(f.Src), imp.Off+4096)])
-	if m == nil {
-		return out
+	a, _ := tokenRange(f, imp.Off, imp.Off+1)
+	toks := f.Toks
+	if a >= len(toks) || toks[a].Kind != lexis.Ident || toks[a].Text != "import" {
+		return false, typeOnly
 	}
-	for _, spec := range strings.Split(string(m[1]), ",") {
-		if t := gqlInlineTypeRe.FindStringSubmatch(strings.TrimSpace(spec)); t != nil && t[0] != "" && strings.HasPrefix(strings.TrimSpace(spec), "type ") {
-			name := t[1]
-			if t[2] != "" {
-				name = t[2]
-			}
-			out[name] = true
+	i := a + 1
+	if i+1 < len(toks) && toks[i].Kind == lexis.Ident && toks[i].Text == "type" {
+		next := toks[i+1]
+		switch {
+		case isPunct(next, "{"), isPunct(next, "*"):
+			return true, typeOnly
+		case next.Kind == lexis.Ident && next.Text != "from":
+			return true, typeOnly
+		case next.Kind == lexis.Ident && i+2 < len(toks) && toks[i+2].Kind == lexis.Ident && toks[i+2].Text == "from":
+			return true, typeOnly // `import type from from 'x'`: a type named from
 		}
 	}
-	return out
+	for ; i < len(toks) && !isPunct(toks[i], "{"); i++ {
+		if toks[i].Kind == lexis.Str || isPunct(toks[i], ";") {
+			return false, typeOnly // no braces: a default or namespace import
+		}
+	}
+	if i >= len(toks) {
+		return false, typeOnly
+	}
+	end := matching(toks, i)
+	var spec []lexis.Tok
+	flush := func() {
+		if name, ok := typeSpecifier(spec); ok {
+			typeOnly[name] = true
+		}
+		spec = spec[:0]
+	}
+	for k := i + 1; k < end && k < len(toks); k++ {
+		if isPunct(toks[k], ",") {
+			flush()
+			continue
+		}
+		spec = append(spec, toks[k])
+	}
+	flush()
+	return false, typeOnly
+}
+
+// typeSpecifier reads one specifier of an import's braces: `type X`, `type X as Y` (a type, bound as the last
+// name), against `X`, `X as Y`, a value named `type` (`type`, `type as Y`) and `type as as Y`.
+func typeSpecifier(spec []lexis.Tok) (name string, ok bool) {
+	if len(spec) < 2 || spec[0].Kind != lexis.Ident || spec[0].Text != "type" {
+		return "", false
+	}
+	word := func(k int) string {
+		if k < len(spec) && spec[k].Kind == lexis.Ident {
+			return spec[k].Text
+		}
+		return ""
+	}
+	if word(1) == "as" {
+		switch {
+		case len(spec) == 2:
+			return "as", true // `type as`: a type named as
+		case len(spec) == 3:
+			return "", false // `type as Y`: the value `type`, bound as Y
+		case word(2) == "as":
+			return word(3), word(3) != "" // `type as as Y`
+		}
+		return "", false
+	}
+	if len(spec) >= 4 && word(2) == "as" {
+		return word(3), word(3) != ""
+	}
+	return word(1), word(1) != ""
 }
 
 // gqlTypeAliasHeadRe: a line that starts a type alias or an interface, so a name after it is in type position.
