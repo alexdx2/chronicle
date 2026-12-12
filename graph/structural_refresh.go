@@ -189,6 +189,11 @@ func (g *Graph) StructuralRefresh(in StructuralInput) (*StructuralResult, error)
 			continue
 		}
 
+		if content == nil {
+			// a read that succeeded and found nothing is an empty file (a commit that empties a document), not
+			// bytes that never arrived
+			content = []byte{}
+		}
 		sum := sha256.Sum256(content)
 		hash := hex.EncodeToString(sum[:])
 		prevHash, prevPack, known, err := g.store.GetStructuralHash(in.DomainKey, file)

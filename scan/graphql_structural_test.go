@@ -78,3 +78,38 @@ func TestRefresh_AliasedBuilderStaysAfterAnUnrelatedChange(t *testing.T) {
 		t.Errorf("after the refresh %s = %+v, want active", key, n)
 	}
 }
+
+// A commit that empties a .gql document: git returns no bytes and no error. The file is empty, not
+// unreadable, and the calls it held are withdrawn. Phase 1 treats .gql like .graphql.
+func TestRefresh_EmptiedGqlDocumentWithdrawsItsCalls(t *testing.T) {
+	if got := FilterRefreshable([]string{"a/ops.gql", "a/ops.graphql", "a/x.txt"}); len(got) != 2 {
+		t.Fatalf("FilterRefreshable = %v, want both documents", got)
+	}
+	e := newScanRepoT(t, map[string]string{
+		"src/graphql/builder.ts": gsBuilder,
+		"src/graphql/flows.ts":   gsServer,
+		"src/graphql/ops.gql":    gsOps,
+	}, true)
+	o := fullOpts(e, &countingBackend{})
+	o.NoExtract = true
+	if _, err := FullScan(context.Background(), e.g, o); err != nil {
+		t.Fatal(err)
+	}
+	const call = "code:provider:d:src/graphql/ops-gql -> contract:endpoint:d:query:/shopflows"
+	if !gsCalls(t, e.s)[call] {
+		t.Fatalf("the document's call is missing after the full scan: %v", gsCalls(t, e.s))
+	}
+	writeT(t, e.root, "src/graphql/ops.gql", "")
+	commitAllT(t, e.root, "empty the document")
+	env := Env{RepoDir: e.root, ManifestPath: filepath.Join(e.root, ".depbot", "chronicle.domain.yaml")}
+	out, _, _, serr, err := env.Refresh(e.g, RefreshOptions{})
+	if err != nil || serr != nil {
+		t.Fatalf("refresh: %v / %v", err, serr)
+	}
+	if out.Structural != nil && len(out.Structural.Unread) > 0 {
+		t.Errorf("the emptied document is recorded as unreadable: %v", out.Structural.Unread)
+	}
+	if gsCalls(t, e.s)[call] {
+		t.Errorf("the emptied document's call stays: %v", gsCalls(t, e.s))
+	}
+}

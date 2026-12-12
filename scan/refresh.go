@@ -152,7 +152,11 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		// a half-staged file, an editor buffer — attributed to the commit
 		// that does not contain it, and record its bytes as already seen.
 		ReadFile: func(rel string) ([]byte, error) {
-			return gitdiff.Show(gitDir, head, rel)
+			b, err := gitdiff.Show(gitDir, head, rel)
+			if err == nil && b == nil {
+				b = []byte{} // an empty file read without an error is empty, not unreadable
+			}
+			return b, err
 		},
 		// the files of the commit: the import index a full scan has, so an aliased import names the same file
 		ListFiles: func() ([]string, error) { return filesAtCommit(gitDir, head) },
@@ -568,6 +572,10 @@ func (e Env) DiffFiles(base, head string) (touched, deleted []string, err error)
 func FilterRefreshable(files []string) []string {
 	var out []string
 	for _, f := range files {
+		if structural.IsGraphQLDocument(f) { // the one extension list both refresh phases share
+			out = append(out, f)
+			continue
+		}
 		if IsConfigFile(f) { // a config file's evidence (an address in .env, application.yml) goes stale when it changes
 			out = append(out, f)
 			continue

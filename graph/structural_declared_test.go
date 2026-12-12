@@ -178,3 +178,27 @@ func TestStructuralRefresh_AliasedBuilderDeletedIsWithdrawnWithTheIndex(t *testi
 		t.Errorf("/current stays active although its aliased builder is deleted")
 	}
 }
+
+// A reader that succeeds with no bytes (a commit that empties the document) reports an empty file, not an
+// unreadable one: the calls the document held are withdrawn.
+func TestStructuralRefresh_EmptiedDocumentIsEmptyNotUnreadable(t *testing.T) {
+	g, s, f := srSetup(t)
+	f.content = map[string]string{
+		"src/graphql/builder.ts":  sdBuilder,
+		"src/graphql/fields.ts":   sdFieldsSrc("current"),
+		"src/graphql/ops.graphql": "query Current { current { id } }\n",
+	}
+	srRun(t, g, srInput(f, "head-1", "src/graphql/builder.ts", "src/graphql/fields.ts", "src/graphql/ops.graphql"))
+	in := srInput(f, "head-2", "src/graphql/ops.graphql")
+	in.ReadFile = func(string) ([]byte, error) { return nil, nil }
+	res := srRun(t, g, in)
+	if len(res.Unread) > 0 {
+		t.Errorf("the emptied document is unread: %v", res.Unread)
+	}
+	edges, _ := s.ListEdges(store.EdgeFilter{EdgeType: "CALLS_ENDPOINT"})
+	for _, e := range edges {
+		if e.Active && e.FromNodeKey == "code:provider:"+srDomain+":src/graphql/ops" {
+			t.Errorf("the emptied document still calls: %+v", e)
+		}
+	}
+}

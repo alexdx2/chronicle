@@ -6,8 +6,9 @@ package scan
 import "github.com/alexdx2/chronicle-core/graph"
 
 // RefreshExtensions are the file types whose evidence the deterministic refresh
-// can re-verify. Anything outside this set is left to a full scan.
-var RefreshExtensions = []string{".ts", ".tsx", ".js", ".jsx", ".cs", ".prisma", ".graphql", ".proto", ".go", ".py"}
+// can re-verify (a standalone GraphQL document is one too: structural.IsGraphQLDocument, the lexicon's
+// extension list, the same one the structural phase uses). Anything outside this set is left to a full scan.
+var RefreshExtensions = []string{".ts", ".tsx", ".js", ".jsx", ".cs", ".prisma", ".proto", ".go", ".py"}
 
 // Env is where a refresh runs: which working copy git is measured in, and where
 // the domain manifest lives.
