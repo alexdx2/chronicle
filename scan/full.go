@@ -381,9 +381,11 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 // does not depend on map iteration in the manifest package.
 func selectDomains(m *manifest.Manifest, boot BootstrapResult, want string) ([]manifest.DomainEntry, error) {
 	if want != "" {
-		for _, d := range m.Domains {
-			if d.Key == want || d.Name == want {
-				return []manifest.DomainEntry{d}, nil
+		for _, byKey := range []bool{true, false} { // the key first: a display name may equal another domain's key
+			for _, d := range m.Domains {
+				if byKey && d.DomainKey() == want || !byKey && d.Name == want {
+					return []manifest.DomainEntry{d}, nil
+				}
 			}
 		}
 		return nil, fmt.Errorf("scan: manifest has no domain %q", want)
@@ -498,7 +500,7 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	scanCfg, _ := r.m.ScanConfigFor(d.DomainKey()) // matches by name, not key (P11)
+	scanCfg, _ := r.m.ScanConfigFor(d.DomainKey())
 	list, err := r.inScopeFiles(d, scanCfg, multi)
 	if err != nil {
 		return err

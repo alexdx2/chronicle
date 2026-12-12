@@ -131,11 +131,8 @@ func (e Env) domainScanConfig(domainKey string) *manifest.ScanConfig {
 	if err != nil {
 		return nil
 	}
-	for _, d := range m.Domains {
-		if d.Key == domainKey || d.Name == domainKey {
-			cfg := d.Scan
-			return &cfg
-		}
+	if cfg, ok := m.ScanConfigFor(domainKey); ok {
+		return cfg
 	}
 	return nil
 }
@@ -423,29 +420,27 @@ func (e Env) domainScopeFilter(domainKey string) func(string) bool {
 	if err != nil {
 		return all
 	}
-	for _, d := range m.Domains {
-		if d.Key != domainKey && d.Name != domainKey {
-			continue
-		}
-		if len(d.Scan.Include) == 0 {
-			return all
-		}
-		include, exclude := d.Scan.Include, d.Scan.Exclude
-		return func(path string) bool {
-			for _, p := range exclude {
-				if manifest.MatchGlob(path, p) {
-					return false
-				}
-			}
-			for _, p := range include {
-				if manifest.MatchGlob(path, p) {
-					return true
-				}
-			}
-			return false
-		}
+	cfg, ok := m.ScanConfigFor(domainKey)
+	if !ok {
+		return all
 	}
-	return all
+	if len(cfg.Include) == 0 {
+		return all
+	}
+	include, exclude := cfg.Include, cfg.Exclude
+	return func(path string) bool {
+		for _, p := range exclude {
+			if manifest.MatchGlob(path, p) {
+				return false
+			}
+		}
+		for _, p := range include {
+			if manifest.MatchGlob(path, p) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // manifestTech is the rule packs the structural extractor applies. A missing or
