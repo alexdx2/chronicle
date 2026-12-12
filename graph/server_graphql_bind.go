@@ -17,6 +17,9 @@ type srvBindings struct {
 	cfg      lexicon.GraphQLServer
 	builders map[string]bool   // local names that are schema builders
 	nexus    map[string]string // local name imported from a nexus package -> the name it exports
+	// unknown: a receiver of a declaring call comes from an import this resolve could not name (no import
+	// index); whether it is a builder is not known, so what was derived for the file earlier stands.
+	unknown bool
 }
 
 // declares answers, for one call, the declaring function it is (queryField, extendType, ...), when the call's
@@ -57,7 +60,66 @@ var firstArgRe = regexp.MustCompile(`^(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(\s*([A
 // import (relative specifiers by the file system, the rest by the code index) a few files deep.
 func (g *Graph) srvBindings(file string, cfg lexicon.GraphQLServer) srvBindings {
 	f := g.codeFile(file)
-	return srvBindings{cfg: cfg, builders: g.builderNames(file, cfg, 0), nexus: nexusNames(f, cfg)}
+	b := srvBindings{cfg: cfg, builders: g.builderNames(file, cfg, 0), nexus: nexusNames(f, cfg)}
+	b.unknown = g.receiverFromUnknownImport(file, f, cfg, b)
+	return b
+}
+
+// receiverFromUnknownImport says a receiver of a declaring call (`x.queryField(..)`) that is no builder is, or
+// is made from, a name an import binds whose specifier no index could answer. An answer of "no file" from an
+// index that is there (a package, a deleted file) is an answer; the lack of an index is not.
+func (g *Graph) receiverFromUnknownImport(file string, f *lexis.File, cfg lexicon.GraphQLServer, b srvBindings) bool {
+	if f == nil {
+		return false
+	}
+	isDecl := func(n string) bool {
+		return cfg.Field[n] != "" || cfg.Fields[n] != "" || cfg.Type[n] != "" || cfg.Extend[n] != ""
+	}
+	unknownImport := map[string]bool{}
+	for _, imp := range f.Imports {
+		if containsStr(cfg.BuilderPackages, imp.Path) || containsStr(cfg.NexusPackages, imp.Path) {
+			continue
+		}
+		if _, unknown := g.resolveImportedFile(file, imp.Path); unknown {
+			for _, l := range imp.Bound {
+				unknownImport[l] = true
+			}
+		}
+	}
+	if len(unknownImport) == 0 {
+		return false
+	}
+	exprs := map[string]string{}
+	for _, a := range f.Assigns {
+		if a.Kind == "decl" && a.Recv == "" {
+			exprs[a.Name] = strings.TrimSpace(a.Expr)
+		}
+	}
+	var from func(name string, depth int) bool
+	from = func(name string, depth int) bool {
+		if unknownImport[name] {
+			return true
+		}
+		e, ok := exprs[name]
+		if !ok || depth > 4 {
+			return false
+		}
+		if m := firstArgRe.FindStringSubmatch(e); m != nil && from(m[2], depth+1) {
+			return true
+		}
+		root, _, _ := strings.Cut(e, ".")
+		root = strings.TrimSpace(root)
+		return srvFieldNameRe.MatchString(root) && root != name && from(root, depth+1)
+	}
+	for _, c := range f.Calls {
+		if c.Decl || c.Chained || len(c.Callee) != 2 || !isDecl(c.Name()) || b.builders[c.Callee[0]] {
+			continue
+		}
+		if from(c.Callee[0], 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func nexusNames(f *lexis.File, cfg lexicon.GraphQLServer) map[string]string {
@@ -322,27 +384,49 @@ func exportedName(imp lexis.Import, i int, local string) string {
 }
 
 // importedFile is the repository file a specifier names: a relative one by the file system, any other by the
-// code index of the resolve; "" when it names no file of the repository.
+// import index of the resolve; "" when it names no file of the repository.
 func (g *Graph) importedFile(from, spec string) string {
+	f, _ := g.resolveImportedFile(from, spec)
+	return f
+}
+
+// resolveImportedFile is importedFile that also says whether the answer is unknown: a specifier that is no
+// relative path, with no import index to ask (or one that names several files). "No file" from an index that
+// is there is an answer, and so is a relative path no file of the tree bears.
+func (g *Graph) resolveImportedFile(from, spec string) (file string, unknown bool) {
 	if spec == "" {
-		return ""
+		return "", false
 	}
 	if strings.HasPrefix(spec, ".") {
 		base := path.Join(path.Dir(from), spec)
 		for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", "/index.ts", "/index.tsx", "/index.js"} {
 			cand := base + ext
 			if src, ok := g.readSourceForConfig(cand); ok && src != "" && path.Ext(cand) != "" {
-				return cand
+				return cand, false
 			}
 		}
-		return ""
+		return "", false
 	}
+	idx := g.importIndexOf()
+	if idx == nil {
+		return "", true
+	}
+	switch r := idx.ResolveImport(from, spec); len(r) {
+	case 0:
+		return "", false
+	case 1:
+		return r[0], false
+	}
+	return "", true
+}
+
+// importIndexOf is the index imports are resolved by: the config table's, else the one the structural phase
+// built from the commit's file list.
+func (g *Graph) importIndexOf() *CodeIndex {
 	if g.domainConfig != nil && g.domainConfig.Code != nil {
-		if r := g.domainConfig.Code.ResolveImport(from, spec); len(r) == 1 {
-			return r[0]
-		}
+		return g.domainConfig.Code
 	}
-	return ""
+	return g.importIndex
 }
 
 // nestedFnRe finds a function head: `function name(params) {`, `(params) =>`, `param =>`, with an optional

@@ -62,6 +62,11 @@ type StructuralInput struct {
 	// tested without a checkout; the CLI passes a reader rooted at
 	// paths.GitDir(). Nil means os.ReadFile.
 	ReadFile func(path string) ([]byte, error)
+	// ListFiles lists every file of the commit being scanned (repo-relative, slash separated). It gives the
+	// resolve the import index a full scan has, so an import written through an alias (`@/graphql/builder`)
+	// names the same file here as there. Nil: no index, and what depends on an import that only an index could
+	// name is left as it stands.
+	ListFiles func() ([]string, error)
 	// BacklogBatch caps the files parsed in one run (default
 	// DefaultBacklogBatch; negative means no bound).
 	BacklogBatch int
@@ -266,11 +271,19 @@ func (g *Graph) StructuralRefresh(in StructuralInput) (*StructuralResult, error)
 		}
 	}
 
-	if len(extracted) > 0 {
+	// A file the commit deletes is a change too: whatever other files derive from it (the fields of a builder
+	// that is gone) is judged against the commit, so the resolve runs for a deletion-only run as well.
+	if len(extracted) > 0 || len(in.Deleted) > 0 {
 		// The commit being read is the source of record: a channel's file is
 		// classified from that commit's bytes, not from the working tree.
 		g.channelSourceReader = readFile
 		defer func() { g.channelSourceReader = nil }()
+		if in.ListFiles != nil {
+			if files, lerr := in.ListFiles(); lerr == nil {
+				g.importIndex = &CodeIndex{Files: files}
+				defer func() { g.importIndex = nil }()
+			}
+		}
 		rr, err := structuralResolveFn(g, in.DomainKey, revID, ResolveOptions{
 			Deterministic:    true,
 			ExtractorID:      structural.ExtractorID,

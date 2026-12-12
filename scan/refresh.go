@@ -154,6 +154,8 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		ReadFile: func(rel string) ([]byte, error) {
 			return gitdiff.Show(gitDir, head, rel)
 		},
+		// the files of the commit: the import index a full scan has, so an aliased import names the same file
+		ListFiles: func() ([]string, error) { return filesAtCommit(gitDir, head) },
 	}
 
 	base, sweep, forgetAfter := e.StructuralBase(g.Store(), domainKey)
@@ -578,4 +580,19 @@ func FilterRefreshable(files []string) []string {
 		}
 	}
 	return out
+}
+
+// filesAtCommit lists every file the commit holds (repo-relative, slash separated).
+func filesAtCommit(gitDir, rev string) ([]string, error) {
+	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", rev)
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree %s: %w", rev, err)
+	}
+	var files []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			files = append(files, p)
+		}
+	}
+	return files, nil
 }

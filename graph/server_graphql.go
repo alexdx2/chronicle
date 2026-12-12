@@ -335,7 +335,14 @@ func (g *Graph) serverGraphQLFacts(file string, covered map[string]bool, files [
 		g.gqlExamined = map[string]bool{}
 	}
 	g.gqlExamined[file] = true
-	fields := serverGraphQLFields(g.codeFile(file), cfg, g.srvBindings(file, cfg))
+	bind := g.srvBindings(file, cfg)
+	if bind.unknown {
+		if g.gqlKeep == nil {
+			g.gqlKeep = map[string]bool{}
+		}
+		g.gqlKeep[file] = true
+	}
+	fields := serverGraphQLFields(g.codeFile(file), cfg, bind)
 	if len(fields) == 0 {
 		return files
 	}

@@ -854,8 +854,8 @@ const gqlFieldReason = "gql-field:"
 // (which is not read again for it) still holds the old row. Only files this resolve examined are judged,
 // and only when the pass ran at all.
 func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, files []fileFacts) error {
-	ran, examined := g.gqlUsePass, g.gqlExamined
-	g.gqlUsePass, g.gqlExamined = false, nil
+	ran, examined, keep := g.gqlUsePass, g.gqlExamined, g.gqlKeep
+	g.gqlUsePass, g.gqlExamined, g.gqlKeep = false, nil, nil
 	if !ran || len(examined) == 0 || g.resolveRole == store.DepsExtractionRole {
 		return nil
 	}
@@ -879,8 +879,8 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	var stale []int64
 	touched := map[string]bool{}
 	for _, r := range rows {
-		if !examined[r.FilePath] {
-			continue
+		if !examined[r.FilePath] || keep[r.FilePath] {
+			continue // a file whose fields hang on an import this resolve could not name keeps its rows
 		}
 		var a struct {
 			Derived string `json:"derived"`

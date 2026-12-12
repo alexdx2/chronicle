@@ -57,6 +57,9 @@ type Graph struct {
 	// channelSourceReader, when set (the structural phase), reads a file's
 	// source from the commit being scanned for channel classification.
 	channelSourceReader func(path string) ([]byte, error)
+	// importIndex is the import index of a resolve that has no config table (the structural phase): the files of
+	// the commit it scans, so an aliased import names a file there as it does in a full scan.
+	importIndex *CodeIndex
 	// ensuredNodeIDs are the nodes the facts of this resolve named through the
 	// ensure-node path; the end-of-resolve pass looks at them for rejected-only
 	// support.
@@ -154,6 +157,9 @@ type Graph struct {
 	gqlUsePass  bool
 	gqlIdx      *gqlIndex // the operation index of the resolve in progress (calls_match.go); nil outside it
 	gqlExamined map[string]bool
+	// gqlKeep are the examined files whose fields hang on an import this resolve could not name (no import
+	// index): what an earlier resolve derived for them stands.
+	gqlKeep     map[string]bool
 	derived     map[string][]*CallSite
 	resolveRole string          // the extraction role the resolve in progress is scoped to ("" = every row)
 	baseServed  map[string]bool // file:line of a client base that some request sink uses

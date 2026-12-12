@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/store"
@@ -48,5 +49,32 @@ func TestFullScan_NoExtractReadsStandaloneGraphQLDocuments(t *testing.T) {
 	}
 	if b.total() != 0 {
 		t.Errorf("model calls = %d, want 0", b.total())
+	}
+}
+
+// A full scan resolves `@/graphql/builder` through its import index. A later refresh, which opens the graph
+// without that index, must name the file the same way: an unrelated change keeps the field.
+func TestRefresh_AliasedBuilderStaysAfterAnUnrelatedChange(t *testing.T) {
+	e := newScanRepoT(t, map[string]string{
+		"src/graphql/builder.ts": gsBuilder,
+		"src/graphql/flows.ts":   "import { builder } from '@/graphql/builder';\nbuilder.queryField('shopFlows', (t) => t.field({}));\n",
+	}, true)
+	o := fullOpts(e, &countingBackend{})
+	o.NoExtract = true
+	if _, err := FullScan(context.Background(), e.g, o); err != nil {
+		t.Fatal(err)
+	}
+	const key = "contract:endpoint:d:query:/shopflows"
+	if n, _ := e.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Fatalf("after the full scan %s = %+v, want active", key, n)
+	}
+	writeT(t, e.root, "src/unrelated.ts", "export const x = 1;\n")
+	commitAllT(t, e.root, "unrelated")
+	env := Env{RepoDir: e.root, ManifestPath: filepath.Join(e.root, ".depbot", "chronicle.domain.yaml")}
+	if _, _, _, serr, err := env.Refresh(e.g, RefreshOptions{}); err != nil || serr != nil {
+		t.Fatalf("refresh: %v / %v", err, serr)
+	}
+	if n, _ := e.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Errorf("after the refresh %s = %+v, want active", key, n)
 	}
 }

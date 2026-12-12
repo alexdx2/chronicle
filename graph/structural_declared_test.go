@@ -92,3 +92,89 @@ func TestStructuralRefresh_OnlyTheDocumentChanged(t *testing.T) {
 		t.Errorf("the document's call of /current is missing: %+v", edges)
 	}
 }
+
+func sdAliasFieldsSrc(name string) string {
+	return "import { builder } from '@/graphql/builder';\nbuilder.queryField('" + name + "', (t) => t.field({}));\n"
+}
+
+func sdEndpointActive(s *store.Store, name string) bool {
+	n, _ := s.GetNodeByKey("contract:endpoint:" + srDomain + ":query:/" + name)
+	return n != nil && n.Status == "active"
+}
+
+func sdFiles(f *srFiles) func() ([]string, error) {
+	return func() ([]string, error) {
+		var out []string
+		for p := range f.content {
+			out = append(out, p)
+		}
+		return out, nil
+	}
+}
+
+// A commit that only deletes the builder: nothing is extracted, yet the fields that hung on it are gone.
+func TestStructuralRefresh_DeletionOnlyRunWithdrawsWhatHungOnTheFile(t *testing.T) {
+	g, s, f := srSetup(t)
+	f.content = map[string]string{
+		"src/graphql/builder.ts": sdBuilder,
+		"src/graphql/fields.ts":  sdFieldsSrc("current"),
+	}
+	srRun(t, g, srInput(f, "head-1", "src/graphql/builder.ts", "src/graphql/fields.ts"))
+	if !sdEndpointActive(s, "current") {
+		t.Fatalf("/current is not active after the first run")
+	}
+	delete(f.content, "src/graphql/builder.ts")
+	in := srInput(f, "head-2")
+	in.Deleted = []string{"src/graphql/builder.ts"}
+	srRun(t, g, in)
+	if sdEndpointActive(s, "current") {
+		t.Errorf("/current stays active although the builder it hangs on is deleted")
+	}
+}
+
+// A full scan names `@/graphql/builder` through its import index; a later refresh must name it the same way,
+// and where it cannot (no index) it must keep what the scan derived.
+func TestStructuralRefresh_AliasedBuilderSurvivesAnUnrelatedChange(t *testing.T) {
+	for _, withIndex := range []bool{true, false} {
+		g, s, f := srSetup(t)
+		f.content = map[string]string{
+			"src/graphql/builder.ts": sdBuilder,
+			"src/graphql/fields.ts":  sdAliasFieldsSrc("current"),
+		}
+		first := srInput(f, "head-1", "src/graphql/builder.ts", "src/graphql/fields.ts")
+		first.ListFiles = sdFiles(f)
+		srRun(t, g, first)
+		if !sdEndpointActive(s, "current") {
+			t.Fatalf("index=%v: /current is not active after the first run", withIndex)
+		}
+		f.content["src/other.ts"] = "export const x = 1;\n"
+		in := srInput(f, "head-2", "src/other.ts")
+		if withIndex {
+			in.ListFiles = sdFiles(f)
+		}
+		srRun(t, g, in)
+		if !sdEndpointActive(s, "current") {
+			t.Errorf("index=%v: /current was withdrawn by an unrelated change", withIndex)
+		}
+	}
+}
+
+// With the index, a builder that is gone is gone: the fields lose their endpoint.
+func TestStructuralRefresh_AliasedBuilderDeletedIsWithdrawnWithTheIndex(t *testing.T) {
+	g, s, f := srSetup(t)
+	f.content = map[string]string{
+		"src/graphql/builder.ts": sdBuilder,
+		"src/graphql/fields.ts":  sdAliasFieldsSrc("current"),
+	}
+	first := srInput(f, "head-1", "src/graphql/builder.ts", "src/graphql/fields.ts")
+	first.ListFiles = sdFiles(f)
+	srRun(t, g, first)
+	delete(f.content, "src/graphql/builder.ts")
+	in := srInput(f, "head-2")
+	in.Deleted = []string{"src/graphql/builder.ts"}
+	in.ListFiles = sdFiles(f)
+	srRun(t, g, in)
+	if sdEndpointActive(s, "current") {
+		t.Errorf("/current stays active although its aliased builder is deleted")
+	}
+}
