@@ -159,7 +159,21 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 			return b, err
 		},
 		// the files of the commit: the import index a full scan has, so an aliased import names the same file
-		ListFiles: func() ([]string, error) { return filesAtCommit(gitDir, head) },
+		// Only the files a scan's code index holds: a vendored twin of `graphql/builder.ts` is no candidate there,
+		// so it must not make the alias ambiguous here.
+		ListFiles: func() ([]string, error) {
+			all, err := filesAtCommit(gitDir, head)
+			if err != nil {
+				return nil, err
+			}
+			files := all[:0]
+			for _, p := range all {
+				if isCodeIndexed(p) {
+					files = append(files, p)
+				}
+			}
+			return files, nil
+		},
 	}
 
 	base, sweep, forgetAfter := e.StructuralBase(g.Store(), domainKey)

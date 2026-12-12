@@ -113,3 +113,41 @@ func TestRefresh_EmptiedGqlDocumentWithdrawsItsCalls(t *testing.T) {
 		t.Errorf("the emptied document's call stays: %v", gsCalls(t, e.s))
 	}
 }
+
+// A tracked file under a skipped directory (vendor/) is not in a scan's code index, so it cannot make
+// `@/graphql/builder` ambiguous for a sweep either: the endpoint stays after an unrelated edit.
+func TestRefresh_SweepIgnoresVendoredTwinOfAliasedBuilder(t *testing.T) {
+	e := newScanRepoT(t, map[string]string{
+		"vendor/snapshot/graphql/builder.ts": gsBuilder,
+		"src/graphql/builder.ts":             gsBuilder,
+		"src/graphql/flows.ts":               "import { builder } from '@/graphql/builder';\nbuilder.queryField('shopFlows', (t) => t.field({}));\n",
+	}, true)
+	o := fullOpts(e, &countingBackend{})
+	o.NoExtract = true
+	if _, err := FullScan(context.Background(), e.g, o); err != nil {
+		t.Fatal(err)
+	}
+	const key = "contract:endpoint:d:query:/shopflows"
+	if n, _ := e.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Fatalf("after the full scan %s = %+v, want active", key, n)
+	}
+	writeT(t, e.root, "src/graphql/flows.ts", "import { builder } from '@/graphql/builder';\n// touched\nbuilder.queryField('shopFlows', (t) => t.field({}));\n")
+	commitAllT(t, e.root, "edit the owner")
+	env := Env{RepoDir: e.root, ManifestPath: filepath.Join(e.root, ".depbot", "chronicle.domain.yaml")}
+	if _, _, _, serr, err := env.Refresh(e.g, RefreshOptions{Sweep: true, StructuralBatch: -1}); err != nil || serr != nil {
+		t.Fatalf("refresh: %v / %v", err, serr)
+	}
+	if n, _ := e.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Errorf("after the sweep %s = %+v, want active", key, n)
+	}
+	edges, _ := e.s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	live := 0
+	for _, ed := range edges {
+		if ed.Active && ed.ToNodeKey == key {
+			live++
+		}
+	}
+	if live == 0 {
+		t.Errorf("the field's EXPOSES_ENDPOINT edge is gone")
+	}
+}
