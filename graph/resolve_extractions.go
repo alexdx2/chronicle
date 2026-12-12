@@ -7451,25 +7451,36 @@ func (g *Graph) readSourceForConfig(filePath string) (string, bool) {
 	if src, ok := g.srcCache[filePath]; ok {
 		return src, true
 	}
-	full := filePath
-	if !filepath.IsAbs(full) {
-		root := ""
-		if g.domainConfig != nil {
-			root = g.domainConfig.Root
+	var b []byte
+	if g.channelSourceReader != nil && !filepath.IsAbs(filePath) {
+		// the structural phase reads the commit it scans: what the passes read is that commit's text, not
+		// whatever the working tree holds now (a local edit is no fact of the commit)
+		rb, err := g.channelSourceReader(filePath)
+		if err != nil {
+			return "", false
 		}
-		if root == "" {
-			root = ProjectRoot()
+		b = rb
+	} else {
+		full := filePath
+		if !filepath.IsAbs(full) {
+			root := ""
+			if g.domainConfig != nil {
+				root = g.domainConfig.Root
+			}
+			if root == "" {
+				root = ProjectRoot()
+			}
+			full = filepath.Join(root, filepath.FromSlash(filePath))
 		}
-		full = filepath.Join(root, filepath.FromSlash(filePath))
-	}
-	f, err := os.Open(full)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxConfigSourceRead+1))
-	if err != nil {
-		return "", false
+		f, err := os.Open(full)
+		if err != nil {
+			return "", false
+		}
+		defer f.Close()
+		b, err = io.ReadAll(io.LimitReader(f, maxConfigSourceRead+1))
+		if err != nil {
+			return "", false
+		}
 	}
 	if len(b) > maxConfigSourceRead {
 		b = b[:maxConfigSourceRead]
