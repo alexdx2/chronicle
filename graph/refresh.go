@@ -70,6 +70,18 @@ func (g *Graph) RecordRefreshNoop(domainKey, headSHA string) (int64, error) {
 // remains the scan's job. It keeps existing evidence honest and makes semantic
 // staleness enumerable instead of silent.
 func (g *Graph) RefreshFromDiff(domainKey, headSHA string, changedFiles, deletedFiles []string) (*RefreshResult, error) {
+	return g.RefreshFromDiffAt(domainKey, headSHA, changedFiles, deletedFiles, nil)
+}
+
+// RefreshFromDiffAt is RefreshFromDiff with the commit's bytes: read (when set) gives a file as headSHA holds
+// it, and the verification judges the evidence against that, not against a working tree that may carry a
+// local edit (an import HEAD removed, put back by hand, is not an import of the commit).
+func (g *Graph) RefreshFromDiffAt(domainKey, headSHA string, changedFiles, deletedFiles []string, read func(path string) ([]byte, error)) (*RefreshResult, error) {
+	if read != nil {
+		prev := g.verifyReader
+		g.verifyReader = read
+		defer func() { g.verifyReader = prev }()
+	}
 	res := &RefreshResult{
 		HeadSHA:      headSHA,
 		ChangedFiles: len(changedFiles),

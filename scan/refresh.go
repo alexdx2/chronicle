@@ -76,7 +76,14 @@ func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep boo
 		return res, "", "Graph is current — no refreshable changes since last scan.", nil
 	}
 
-	res, err = g.RefreshFromDiff(domainKey, head, changed, deleted)
+	gitDir := e.RepoDir
+	res, err = g.RefreshFromDiffAt(domainKey, head, changed, deleted, func(rel string) ([]byte, error) {
+		b, err := gitdiff.Show(gitDir, head, rel)
+		if err == nil && b == nil {
+			b = []byte{}
+		}
+		return b, err
+	})
 	if err != nil {
 		return nil, "", "", err
 	}

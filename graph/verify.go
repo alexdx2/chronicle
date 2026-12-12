@@ -58,7 +58,15 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 
 	// Read file content. Evidence paths are repository-relative: the project
 	// root says which tree they are in, not the process's working directory.
-	content, err := os.ReadFile(signalPath(ProjectRoot(), filePath))
+	var content []byte
+	if g.verifyReader != nil {
+		content, err = g.verifyReader(filePath)
+		if err == nil && content == nil {
+			content = []byte{} // an empty file of the commit is empty, not gone
+		}
+	} else {
+		content, err = os.ReadFile(signalPath(ProjectRoot(), filePath))
+	}
 	if err != nil {
 		// File doesn't exist — all evidence is missing
 		result := &VerifyFileResult{

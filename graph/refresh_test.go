@@ -114,3 +114,49 @@ func TestRefreshFromDiffNoChanges(t *testing.T) {
 		t.Errorf("expected no-op, got %+v", res)
 	}
 }
+
+// A refresh pinned to a commit verifies against that commit's bytes: an import the commit removed and a
+// local edit put back does not confirm the evidence.
+func TestRefreshFromDiffAt_VerifiesAgainstTheCommitNotTheWorkingTree(t *testing.T) {
+	tmp := t.TempDir()
+	s, err := store.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	reg, _ := registry.LoadDefaults()
+	g := New(s, reg)
+	liveFile := filepath.Join(tmp, "order.ts")
+	// the working tree carries the import; the commit does not
+	os.WriteFile(liveFile, []byte("import { PricingEngine } from \"./pricing\";\nexport class OrderService {}\n"), 0644)
+	rev0, _ := s.CreateRevision("test", "", "sha0", "manual", "full", "{}")
+	nodeID, err := s.UpsertNode(store.NodeRow{
+		NodeKey: "service:service:test:order-api", Name: "order-api",
+		Layer: "service", NodeType: "service", DomainKey: "test",
+		Status: "active", Confidence: 1.0, TrustScore: 1.0, Metadata: "{}",
+		FirstSeenRevisionID: rev0, LastSeenRevisionID: rev0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evID, err := s.AddEvidence(store.EvidenceRow{
+		TargetKind: "node", NodeID: nodeID,
+		SourceKind: "file", FilePath: liveFile, LineStart: 1,
+		ExtractorID: "chronicle-ast", AssertionKind: "import_specifier",
+		Assertion: `{"module":"./pricing","symbols":["PricingEngine"]}`, Confidence: 0.85,
+		EvidenceStatus: "valid", EvidencePolarity: "positive",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := func(string) ([]byte, error) { return []byte("export class OrderService {}\n"), nil }
+	if _, err := g.RefreshFromDiffAt("test", "sha1", []string{liveFile}, nil, commit); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := s.ListEvidenceByNode(nodeID)
+	for _, r := range rows {
+		if r.EvidenceID == evID && r.VerificationStatus == "verified" {
+			t.Errorf("the evidence is verified by the working tree's import: %+v", r)
+		}
+	}
+}
