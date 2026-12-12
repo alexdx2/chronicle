@@ -1,8 +1,11 @@
 package graph
 
 import (
-	"github.com/alexdx2/chronicle-core/store"
 	"testing"
+
+	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/paths"
+	"github.com/alexdx2/chronicle-core/store"
 )
 
 const (
@@ -31,6 +34,39 @@ func TestStructuralRefresh_DeclaredPassesReadTheCommitNotTheWorkingTree(t *testi
 	}
 	if n, _ := s.GetNodeByKey("contract:endpoint:" + srDomain + ":query:/draft"); n != nil && n.Status == "active" {
 		t.Errorf("the working tree's /draft became an active endpoint: %+v", n)
+	}
+	// the edge and its evidence are the commit's: verified against the commit's bytes, hashed from them
+	edges, _ := s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	wantBlob, _ := gitutil.BlobSHA(paths.GitDir(), []byte(sdFieldsSrc("current")))
+	seen := 0
+	for _, e := range edges {
+		if e.ToNodeKey != "contract:endpoint:"+srDomain+":query:/current" {
+			continue
+		}
+		seen++
+		if !e.Active {
+			t.Errorf("the committed edge is inactive: %+v", e)
+		}
+		rows, _ := s.ListEvidenceByEdge(e.EdgeID)
+		live := 0
+		for _, r := range rows {
+			if r.ValidToRevisionID != 0 || r.InvalidatedByRevisionID != 0 {
+				continue
+			}
+			live++
+			if r.VerificationStatus == "rejected" {
+				t.Errorf("evidence of the committed edge is rejected (%s): %+v", r.VerificationReason, r)
+			}
+			if r.FilePath == "src/graphql/fields.ts" && r.BlobSHA != wantBlob {
+				t.Errorf("evidence blob = %q, want the commit's %q", r.BlobSHA, wantBlob)
+			}
+		}
+		if live == 0 {
+			t.Errorf("the committed edge has no live evidence: %+v", rows)
+		}
+	}
+	if seen == 0 {
+		t.Errorf("no EXPOSES_ENDPOINT edge to /current: %+v", edges)
 	}
 }
 

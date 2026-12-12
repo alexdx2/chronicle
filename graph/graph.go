@@ -426,7 +426,7 @@ func (g *Graph) addNodeEvidence(nodeKey string, input validate.EvidenceInput) (i
 	verificationStatus := "unverified"
 	verificationReason := ""
 	if input.AssertionKind != "" && input.Assertion != "" && input.FilePath != "" {
-		vResult := verifyAssertionAtCreation(input.FilePath, input.AssertionKind, input.Assertion)
+		vResult := g.verifyAssertionAtCreation(input.FilePath, input.AssertionKind, input.Assertion)
 		verificationStatus = vResult.status
 		verificationReason = vResult.reason
 		if vResult.status == "verified" && vResult.locator != nil {
@@ -508,7 +508,7 @@ func (g *Graph) addEdgeEvidence(edgeKey string, input validate.EvidenceInput) (i
 	verificationStatus := "unverified"
 	verificationReason := ""
 	if input.AssertionKind != "" && input.Assertion != "" && input.FilePath != "" {
-		vResult := verifyAssertionAtCreation(input.FilePath, input.AssertionKind, input.Assertion)
+		vResult := g.verifyAssertionAtCreation(input.FilePath, input.AssertionKind, input.Assertion)
 		verificationStatus = vResult.status
 		verificationReason = vResult.reason
 		if vResult.status == "verified" && vResult.locator != nil {
@@ -572,17 +572,25 @@ type creationVerifyResult struct {
 
 // verifyAssertionAtCreation checks an assertion against the actual file content
 // at the time evidence is being created. This catches Claude hallucinations early.
-func verifyAssertionAtCreation(filePath, assertionKind, assertion string) creationVerifyResult {
+func (g *Graph) verifyAssertionAtCreation(filePath, assertionKind, assertion string) creationVerifyResult {
 	if assertionKind == "" || assertion == "" || assertion == "{}" {
 		return creationVerifyResult{status: "unverified", reason: "no assertion to verify"}
 	}
 
 	// Evidence paths are repository-relative; the project root, not the
 	// process cwd, says which tree they are in (a fleet build reads a worktree).
-	if !filepath.IsAbs(filePath) {
-		filePath = filepath.Join(ProjectRoot(), filePath)
+	var content []byte
+	var err error
+	if g.channelSourceReader != nil && !filepath.IsAbs(filePath) {
+		// the structural phase reads the commit it scans: the evidence of a fact of that commit is verified
+		// against that commit's bytes, not against a working tree that may hold a local edit
+		content, err = g.channelSourceReader(filePath)
+	} else {
+		if !filepath.IsAbs(filePath) {
+			filePath = filepath.Join(ProjectRoot(), filePath)
+		}
+		content, err = os.ReadFile(filePath)
 	}
-	content, err := os.ReadFile(filePath)
 	if err != nil {
 		// File not readable — can't verify, but don't reject
 		if verify.IsEndpointPathAssertion(assertionKind, json.RawMessage(assertion)) ||

@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/store"
 )
 
@@ -592,7 +591,7 @@ func (g *Graph) edgeSourceReadings(domainKey string, displaced []displacedNode, 
 				}
 				continue
 			}
-			blob, err := gitutil.FileBlobSHA(ProjectRoot(), from.FilePath)
+			blob, err := g.currentBlob(from.FilePath)
 			if err != nil || blob == "" {
 				continue
 			}
@@ -628,9 +627,8 @@ func (g *Graph) storedReadingOf(domainKey, path string) (string, string) {
 		return r.file, r.typ
 	}
 	var out storedReading
-	root := ProjectRoot()
 	for _, file := range pathCandidates(path) {
-		blob, err := gitutil.FileBlobSHA(root, file)
+		blob, err := g.currentBlob(file)
 		if err != nil || blob == "" {
 			continue
 		}

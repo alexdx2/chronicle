@@ -4110,7 +4110,7 @@ func (g *Graph) blobForEvidenceFile(filePath string) string {
 			return b
 		}
 	}
-	blob, _ := gitutil.FileBlobSHA(ProjectRoot(), filePath)
+	blob, _ := g.currentBlob(filePath)
 	if g.det != nil {
 		if g.det.blobCache == nil {
 			g.det.blobCache = map[string]string{}
@@ -8659,4 +8659,17 @@ func (g *Graph) addressSentBySink(domainKey, host, ctor string) (sent bool, by, 
 		return true, "the type has a sink at " + anySink, CodeCallCtorSink
 	}
 	return false, "", ""
+}
+
+// currentBlob is the git blob of a file in the tree the resolve reads: the commit the structural phase scans
+// (its reader), else the working tree. A local edit is no content of the commit the evidence belongs to.
+func (g *Graph) currentBlob(filePath string) (string, error) {
+	if g.channelSourceReader != nil && !filepath.IsAbs(filePath) {
+		b, err := g.channelSourceReader(filePath)
+		if err != nil {
+			return "", err
+		}
+		return gitutil.BlobSHA(paths.GitDir(), b)
+	}
+	return gitutil.FileBlobSHA(ProjectRoot(), filePath)
 }
