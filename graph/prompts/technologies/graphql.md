@@ -32,8 +32,7 @@ A file that sends GraphQL operations is a caller, never `no_runtime_architecture
 selection field (not nested fields; an alias `me: currentUser` is the field `currentUser`):
 `query IsAdmin { isPlatformAdmin }` => `{"kind":"calls_endpoint","method":"Query","target":"isPlatformAdmin"}`
 `mutation SetPlan($id: ID!) { setMerchantPlan(id: $id) { id } }` => `{"kind":"calls_endpoint","method":"Mutation","target":"setMerchantPlan"}`
-A document imported from another file (`useQuery(AllMerchantsAdminDocument)`): the root field is not visible here, so
-the target is the operation's name with the `Document`, `Query` or `Mutation` suffix removed and the first letter
-lower-cased (`AllMerchantsAdminDocument` => `allMerchantsAdmin`). Use it only when the root field is not visible.
+A document imported from another file (`useQuery(AllMerchantsAdminDocument)`): when the root field is not visible,
+emit nothing for that call; the deterministic pass resolves it from the operation's own document.
 
 Do NOT emit model facts for GraphQL object types unless they map directly to persistence models.
