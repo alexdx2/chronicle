@@ -845,6 +845,10 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 // a codegen hook); the rest of the reason says which call.
 const gqlUseReason = "gql-use:"
 
+// gqlFieldReason marks the endpoint rows of a code-first server field: the field is declared by this file
+// but only a builder the file imports makes it one, so the row is judged again whenever the pass runs.
+const gqlFieldReason = "gql-field:"
+
 // withdrawStaleClientOpUses withdraws what an earlier resolve derived from the use of an operation and this
 // one no longer does: the document changed its root field, became ambiguous or is gone, and the caller file
 // (which is not read again for it) still holds the old row. Only files this resolve examined are judged,
@@ -858,14 +862,19 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	current := map[string]bool{}
 	for _, ff := range files {
 		for _, f := range ff.facts {
-			if f.Kind == "calls_endpoint" && f.Origin == callSiteOrigin && strings.HasPrefix(f.Reason, gqlUseReason) {
+			if f.Kind == "calls_endpoint" && f.Origin == callSiteOrigin && strings.HasPrefix(f.Reason, gqlUseReason) ||
+				f.Kind == "endpoint" && f.Origin == configUseOrigin && strings.HasPrefix(f.Reason, gqlFieldReason) {
 				current[ff.filePath+"\x00"+itoa(f.Line)+"\x00"+f.Reason] = true
 			}
 		}
 	}
-	rows, err := g.store.ListLiveEdgeEvidenceMarked(`"derived":"`+gqlUseReason, ":"+domainKey+":")
-	if err != nil {
-		return err
+	var rows []store.EvidenceRow
+	for _, marker := range []string{gqlUseReason, gqlFieldReason} {
+		got, err := g.store.ListLiveEdgeEvidenceMarked(`"derived":"`+marker, ":"+domainKey+":")
+		if err != nil {
+			return err
+		}
+		rows = append(rows, got...)
 	}
 	var stale []int64
 	touched := map[string]bool{}
@@ -885,7 +894,7 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	if len(stale) == 0 {
 		return nil
 	}
-	if _, err := g.store.SupersedeEvidenceByIDs(stale, revisionID, "the operation this call was derived from changed"); err != nil {
+	if _, err := g.store.SupersedeEvidenceByIDs(stale, revisionID, "what this row was derived from changed"); err != nil {
 		return err
 	}
 	var fs []string
@@ -893,7 +902,7 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 		fs = append(fs, f)
 	}
 	sort.Strings(fs)
-	_, _, err = g.store.RetireUnbackedByFiles(domainKey, fs, revisionID)
+	_, _, err := g.store.RetireUnbackedByFiles(domainKey, fs, revisionID)
 	return err
 }
 

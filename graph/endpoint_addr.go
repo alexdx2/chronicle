@@ -129,3 +129,18 @@ func addrAt(list []EndpointAddr, i int) *EndpointAddr {
 	a := list[i]
 	return &a
 }
+
+// withDerived records on an assertion what the row was derived from, so a later resolve can withdraw it when
+// that changes (a code-first GraphQL field whose builder is imported from another file).
+func withDerived(assertion json.RawMessage, reason string) json.RawMessage {
+	var m map[string]any
+	if err := json.Unmarshal(assertion, &m); err != nil || m == nil {
+		return assertion
+	}
+	m["derived"] = reason
+	out, err := json.Marshal(m)
+	if err != nil {
+		return assertion
+	}
+	return out
+}

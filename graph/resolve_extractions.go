@@ -2806,6 +2806,9 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			addr = &a
 		}
 		assertion = withAddr(assertion, addr.record(fact.Method))
+		if strings.HasPrefix(fact.Reason, gqlFieldReason) {
+			assertion = withDerived(assertion, fact.Reason)
+		}
 
 		// Endpoint — contract node + evidence
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)

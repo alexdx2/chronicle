@@ -229,3 +229,32 @@ func TestServerGraphQL_BuilderComesFromAnImportAndAWrapper(t *testing.T) {
 		t.Errorf("c.ts imports a builder from a file that is not there: fields = %q", c)
 	}
 }
+
+// Only builder.ts changes, and it stops being a builder: the unchanged fields.ts, which is not read again,
+// no longer declares /sku.
+func TestServerGraphQL_BuilderStopsBeingOneWithoutRereadingTheFields(t *testing.T) {
+	r := cgiStart(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/fields.ts":  "import { builder } from './builder';\nbuilder.queryField('sku', (t) => t.field({}));\n",
+	})
+	const key = "contract:endpoint:demo:query:/sku"
+	if n, _ := r.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Fatalf("/sku = %+v, want active", n)
+	}
+	plain := "export const builder = {};\n"
+	r.next(map[string]*string{"src/graphql/builder.ts": &plain})
+	if n, _ := r.s.GetNodeByKey(key); n != nil && n.Status == "active" {
+		t.Errorf("/sku stays active although its builder is no builder: %+v", n)
+	}
+	eps := activeEdgesOf(t, r.s, "EXPOSES_ENDPOINT")
+	for _, e := range eps {
+		if strings.HasSuffix(e, key) {
+			t.Errorf("EXPOSES_ENDPOINT to /sku stays active: %v", eps)
+		}
+	}
+	// and it comes back with the builder
+	r.next(map[string]*string{"src/graphql/builder.ts": func() *string { s := sgBuilderFile; return &s }()})
+	if n, _ := r.s.GetNodeByKey(key); n == nil || n.Status != "active" {
+		t.Errorf("/sku after the builder returned = %+v, want active", n)
+	}
+}

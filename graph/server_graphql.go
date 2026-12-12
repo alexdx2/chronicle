@@ -328,6 +328,13 @@ func (g *Graph) serverGraphQLFacts(file string, covered map[string]bool, files [
 	if !ok || !serverGraphQLHint(cfg, src) {
 		return files
 	}
+	// the fields of this file depend on files it does not hold (the builder it imports): whatever an earlier
+	// resolve derived for it is judged again here, whether or not the file itself was read again
+	g.gqlUsePass = true
+	if g.gqlExamined == nil {
+		g.gqlExamined = map[string]bool{}
+	}
+	g.gqlExamined[file] = true
 	fields := serverGraphQLFields(g.codeFile(file), cfg, g.srvBindings(file, cfg))
 	if len(fields) == 0 {
 		return files
@@ -368,6 +375,7 @@ func (g *Graph) serverGraphQLFacts(file string, covered map[string]bool, files [
 		files[i].facts = append(files[i].facts, Fact{
 			Kind: "endpoint", Method: fld.Method, Target: "/" + fld.Name, FromType: "controller", Origin: configUseOrigin,
 			Line: fld.Line, Text: text, EvidenceText: text, Confidence: 1.0,
+			Reason: gqlFieldReason + fld.Method + " /" + fld.Name,
 		})
 	}
 	return files
