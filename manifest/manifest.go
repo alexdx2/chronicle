@@ -46,6 +46,15 @@ type DomainEntry struct {
 	Product string `yaml:"product,omitempty"`
 }
 
+// DomainKey is the graph domain key of the entry: its key, else its name. Every place that stamps or looks up
+// a domain in the graph uses this, never Name (a display name such as "okeep.auto (autocar)" is no key).
+func (d DomainEntry) DomainKey() string {
+	if d.Key != "" {
+		return d.Key
+	}
+	return d.Name
+}
+
 // ActorEntry declares a human or system actor that uses the product.
 type ActorEntry struct {
 	Key         string `yaml:"key"`
@@ -195,13 +204,21 @@ func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 	switch raw.Domains.Kind {
 	case yaml.SequenceNode:
 		// List format: [{name: x, ...}]
-		if err := raw.Domains.Decode(&m.Domains); err != nil {
+		// an entry may state its key beside its display name: `- key: auto, name: okeep.auto (autocar)`
+		var listed []struct {
+			DomainEntry `yaml:",inline"`
+			ListKey     string `yaml:"key"`
+		}
+		if err := raw.Domains.Decode(&listed); err != nil {
 			return err
 		}
-		for i := range m.Domains {
-			if m.Domains[i].Key == "" {
-				m.Domains[i].Key = m.Domains[i].Name
+		for _, l := range listed {
+			e := l.DomainEntry
+			if l.ListKey != "" {
+				e.Key = l.ListKey
 			}
+			e.Key = e.DomainKey()
+			m.Domains = append(m.Domains, e)
 		}
 		return nil
 
@@ -322,10 +339,7 @@ func Load(data []byte) (*Manifest, error) {
 func (m *Manifest) DomainForFile(filePath string) string {
 	for _, d := range m.Domains {
 		if domainMatchesFile(d, filePath) {
-			if d.Key != "" {
-				return d.Key
-			}
-			return d.Name
+			return d.DomainKey()
 		}
 	}
 	return "_unassigned"
@@ -372,10 +386,12 @@ func (m *Manifest) ReplaceDomainsWithClone(baseKey, newKey string) bool {
 // 2026-07-18 otopoint scan pulled 820 files instead of ~350 because discover
 // used the merged view for a single-domain request).
 func (m *Manifest) ScanConfigFor(domainKey string) (*ScanConfig, bool) {
-	for i := range m.Domains {
-		if m.Domains[i].Name == domainKey {
-			cfg := m.Domains[i].Scan
-			return &cfg, true
+	for _, byKey := range []bool{true, false} {
+		for i := range m.Domains {
+			if byKey && m.Domains[i].DomainKey() == domainKey || !byKey && m.Domains[i].Name == domainKey {
+				cfg := m.Domains[i].Scan
+				return &cfg, true
+			}
 		}
 	}
 	return nil, false
@@ -442,4 +458,20 @@ func matchSegs(pathSegs, patSegs []string) bool {
 		j++
 	}
 	return j == len(patSegs)
+}
+
+// DomainAliases are the display names of the manifest's domains that differ from their keys and are no other
+// domain's key: names an older scan may have stamped nodes with (the graph's domain is the key).
+func (m *Manifest) DomainAliases(domainKey string) []string {
+	keys := map[string]bool{}
+	for _, d := range m.Domains {
+		keys[d.DomainKey()] = true
+	}
+	var out []string
+	for _, d := range m.Domains {
+		if d.DomainKey() == domainKey && d.Name != "" && d.Name != domainKey && !keys[d.Name] {
+			out = append(out, d.Name)
+		}
+	}
+	return out
 }

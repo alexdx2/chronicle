@@ -279,10 +279,7 @@ func (s *Server) domainFromManifest() string {
 	if err != nil || len(m.Domains) == 0 {
 		return ""
 	}
-	if key := m.Domains[0].Key; key != "" {
-		return key
-	}
-	return m.Domains[0].Name
+	return m.Domains[0].DomainKey()
 }
 
 func (s *Server) getDomain(r *http.Request) string {
@@ -959,20 +956,20 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, d := range m.Domains {
-			if graphDomainKeys[d.Name] {
-				manifestToGraphDK[d.Name] = d.Name
+			if graphDomainKeys[d.DomainKey()] {
+				manifestToGraphDK[d.DomainKey()] = d.DomainKey()
 			} else if len(graphDomainKeys) == 1 {
 				// Single domain in graph — map manifest domain to it
 				for dk := range graphDomainKeys {
-					manifestToGraphDK[d.Name] = dk
+					manifestToGraphDK[d.DomainKey()] = dk
 				}
 			}
 		}
 
 		for _, d := range m.Domains {
-			graphDK := manifestToGraphDK[d.Name]
+			graphDK := manifestToGraphDK[d.DomainKey()]
 			if graphDK == "" {
-				graphDK = d.Name
+				graphDK = d.DomainKey()
 			}
 			st := domainStats[graphDK]
 			desc := d.Description

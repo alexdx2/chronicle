@@ -498,7 +498,7 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	scanCfg, _ := r.m.ScanConfigFor(d.Name) // matches by name, not key (P11)
+	scanCfg, _ := r.m.ScanConfigFor(d.DomainKey()) // matches by name, not key (P11)
 	list, err := r.inScopeFiles(d, scanCfg, multi)
 	if err != nil {
 		return err
@@ -711,7 +711,7 @@ func (r *fullRun) writeDeps(d manifest.DomainEntry, multi bool) error {
 		return fmt.Errorf("scan: claim revision for dependencies: %w", err)
 	}
 	var includeDev bool
-	if cfg, ok := r.m.ScanConfigFor(d.Name); ok && cfg != nil {
+	if cfg, ok := r.m.ScanConfigFor(d.DomainKey()); ok && cfg != nil {
 		includeDev = cfg.IncludeDevDeps
 	}
 	if _, err := r.g.WriteDepsExtractionsOpts(d.Key, rev, own, graph.DepsOptions{IncludeDevDeps: includeDev}); err != nil {
@@ -933,7 +933,7 @@ func (r *fullRun) configNote(domain string) func(string) string {
 
 // isTest is the domain's test-glob predicate (nil without test globs).
 func (r *fullRun) isTest(d manifest.DomainEntry) func(string) bool {
-	cfg, ok := r.m.ScanConfigFor(d.Name)
+	cfg, ok := r.m.ScanConfigFor(d.DomainKey())
 	if !ok || cfg == nil || len(cfg.Tests) == 0 {
 		return nil
 	}

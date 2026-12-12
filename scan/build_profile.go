@@ -404,7 +404,7 @@ func (st *profileStage) effectiveProfile(manPath string, pf *ProfileFile) {
 	if m, err := manifest.LoadFile(manPath); err == nil {
 		tech = m.Tech
 		if (pf.ScopeSource == "repo" || st.scopeFromBase) && len(m.Domains) > 0 {
-			if cfg, ok := m.ScanConfigFor(m.Domains[0].Name); ok {
+			if cfg, ok := m.ScanConfigFor(m.Domains[0].DomainKey()); ok {
 				pf.Profile.Scope = scopeOf(cfg)
 			}
 		}

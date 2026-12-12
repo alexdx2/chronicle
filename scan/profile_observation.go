@@ -68,7 +68,7 @@ func (out *ProfileObservation) measureScope(m *manifest.Manifest, files []string
 	out.FilesInScope = len(scopedFiles(m, files))
 	scopes := make(map[string]*manifest.ScanConfig, len(m.Domains))
 	for _, d := range m.Domains {
-		cfg, _ := m.ScanConfigFor(d.Name)
+		cfg, _ := m.ScanConfigFor(d.DomainKey())
 		if cfg == nil {
 			cfg = &manifest.ScanConfig{}
 		}
@@ -81,7 +81,7 @@ func (out *ProfileObservation) measureScope(m *manifest.Manifest, files []string
 func scopedFiles(m *manifest.Manifest, files []string) []string {
 	scopes := make(map[string]*manifest.ScanConfig, len(m.Domains))
 	for _, d := range m.Domains {
-		cfg, _ := m.ScanConfigFor(d.Name)
+		cfg, _ := m.ScanConfigFor(d.DomainKey())
 		if cfg == nil {
 			cfg = &manifest.ScanConfig{}
 		}

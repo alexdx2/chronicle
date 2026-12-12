@@ -37,8 +37,8 @@ type BootstrapResult struct {
 	// otherwise the smallest key (the manifest package yields map-format
 	// domains in no fixed order, so "first" would be arbitrary).
 	Domain string
-	// DomainName is that domain's name. manifest.ScanConfigFor matches by name,
-	// not key, so callers pass DomainName to it. For a generated manifest it
+	// DomainName is that domain's display name. manifest.ScanConfigFor matches by key, then by name,
+	// so either one finds it (the graph domain is Domain). For a generated manifest it
 	// equals Domain.
 	DomainName string
 	// Tech is the manifest's tech list, created or existing.

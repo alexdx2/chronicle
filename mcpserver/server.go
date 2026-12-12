@@ -2306,10 +2306,7 @@ func saveManifestHandler(g *graph.Graph) server.ToolHandlerFunc {
 		// the same manifest entry never produces.
 		domainKey := ""
 		if len(m.Domains) > 0 {
-			domainKey = m.Domains[0].Key
-			if domainKey == "" {
-				domainKey = m.Domains[0].Name
-			}
+			domainKey = m.Domains[0].DomainKey()
 		}
 		// Infra nodes need a revision stamped so they can survive
 		// chronicle_stale_mark (last_seen_revision_id must not stay 0).

@@ -118,7 +118,7 @@ func PlanExtract(g *graph.Graph, o ExtractOptions) (*ExtractPlan, error) {
 		if len(m.Domains) != 1 {
 			return nil, fmt.Errorf("manifest has %d domains — %w", len(m.Domains), ErrExtractNeedsDomain)
 		}
-		domain = m.Domains[0].Name
+		domain = m.Domains[0].DomainKey()
 	}
 	p := &ExtractPlan{Domain: domain, Head: o.Head, Plan: o.Plan}
 	if p.Head == "" {
@@ -169,7 +169,7 @@ func Extract(ctx context.Context, g *graph.Graph, o ExtractOptions, p *ExtractPl
 	var isTest func(string) bool
 	for _, d := range o.Manifest.Domains {
 		if d.Key == p.Domain {
-			if cfg, ok := o.Manifest.ScanConfigFor(d.Name); ok && cfg != nil {
+			if cfg, ok := o.Manifest.ScanConfigFor(d.DomainKey()); ok && cfg != nil {
 				isTest = cfg.IsTest
 			}
 		}

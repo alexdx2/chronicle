@@ -971,7 +971,7 @@ func (r *fullRun) invalidateDropped(d manifest.DomainEntry, multi bool) error {
 	if r.prevM == nil {
 		return nil
 	}
-	prev, ok := r.prevM.ScanConfigFor(d.Name)
+	prev, ok := r.prevM.ScanConfigFor(d.DomainKey())
 	if !ok {
 		return nil
 	}
