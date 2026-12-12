@@ -144,6 +144,17 @@ func (e Env) domainScanConfig(domainKey string) *manifest.ScanConfig {
 // the structural pointer (not since the verification one — they move apart on
 // purpose) and hands graph.StructuralRefresh the files and the reader.
 func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool) (*graph.StructuralResult, error) {
+	// a graph that holds nodes under the domain's display name (a key written wrong by an older scan) is
+	// healed first, whatever else this phase finds to do
+	if m, err := manifest.LoadFile(e.ManifestPath); err == nil {
+		if _, err := g.RetireDomainAliases(m, domainKey); err != nil {
+			return nil, err
+		}
+	}
+	return e.structuralPhase(g, domainKey, head, batch, forceSweep)
+}
+
+func (e Env) structuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool) (*graph.StructuralResult, error) {
 	gitDir := e.RepoDir
 	in := graph.StructuralInput{
 		DomainKey:    domainKey,
