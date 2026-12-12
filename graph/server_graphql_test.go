@@ -1,0 +1,151 @@
+package graph
+
+import (
+	"fmt"
+	"github.com/alexdx2/chronicle-core/store"
+	"strings"
+	"testing"
+
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
+	"github.com/alexdx2/chronicle-core/internal/lexis"
+)
+
+func sgFields(src string) []string {
+	f := lexis.Scan("schema.ts", []byte(src), nil)
+	var out []string
+	for _, x := range serverGraphQLFields(f, lexicon.Default().Calls.GraphQLServer) {
+		out = append(out, fmt.Sprintf("%s /%s @%d", x.Method, x.Name, x.Line))
+	}
+	return out
+}
+
+func sgWant(t *testing.T, src string, want ...string) {
+	t.Helper()
+	got := sgFields(src)
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("fields = %v, want %v", got, want)
+	}
+}
+
+func TestServerGraphQL_FieldCalls(t *testing.T) {
+	sgWant(t, "b.queryField('shopFlows', (t) =>\n  t.field({ type: [X] }))\n"+
+		"b.mutationField(\"setShopModule\", (t) => t.field({}))\n"+
+		"builder.subscriptionField('onTick', (t) => t.field({}))\n",
+		"QUERY /shopFlows @1", "MUTATION /setShopModule @3", "SUBSCRIPTION /onTick @4")
+}
+
+func TestServerGraphQL_FieldsObject(t *testing.T) {
+	sgWant(t, "b.queryFields((t) => ({\n"+
+		"  alpha: t.field({ type: 'String', resolve: () => 'x' }),\n"+
+		"  'beta': t.string({\n    resolve: () => 'y',\n  }),\n"+
+		"  gamma: t.int({ args: { inner: t.arg.int() } }),\n"+
+		"}))\n"+
+		"b.mutationFields((t) => {\n  return {\n    doIt: t.boolean({}),\n  }\n})\n",
+		"QUERY /alpha @2", "QUERY /beta @3", "QUERY /gamma @6", "MUTATION /doIt @10")
+}
+
+func TestServerGraphQL_RootTypeFields(t *testing.T) {
+	sgWant(t, "b.queryType({\n  fields: (t) => ({\n    me: t.field({}),\n    other: t.field({}),\n  }),\n})\n"+
+		"b.mutationType({ fields: (t) => ({ go: t.field({}) }) })\n"+
+		"b.queryType({})\n",
+		"QUERY /me @3", "QUERY /other @4", "MUTATION /go @7")
+}
+
+func TestServerGraphQL_NexusExtendType(t *testing.T) {
+	sgWant(t, "export const Q = extendType({\n  type: 'Query',\n  definition(t) {\n"+
+		"    t.field('plain', { type: 'String' })\n    t.list.field('many', { type: 'String' })\n    t.nonNull.field('must', { type: 'String' })\n  },\n})\n"+
+		"extendType({ type: 'Mutation', definition: (t) => { t.field('save', {}) } })\n"+
+		"extendType({ type: 'Other', definition(t) { t.field('skipped', {}) } })\n"+
+		"queryField('top', { type: 'String' })\n",
+		"QUERY /plain @4", "QUERY /many @5", "QUERY /must @6", "MUTATION /save @9", "QUERY /top @11")
+}
+
+func TestServerGraphQL_CommentsAndStringsAreNoDeclaration(t *testing.T) {
+	sgWant(t, "// b.queryField('commented', (t) => x)\n/* b.mutationField('block', (t) => x) */\n"+
+		"const s = \"b.queryField('instring', (t) => x)\";\n"+
+		"const tpl = `b.queryField('tpl', (t) => x)`;\n"+
+		"b.queryField('real', (t) => x)\n"+
+		"b.queryField(name, (t) => x)\n"+
+		"b.queryField(`dyn${x}`, (t) => x)\n"+
+		"b.queryFields((t) => ({\n  // hidden: t.field({}),\n  shown: t.field({ note: 'inner: 1' }),\n}))\n",
+		"QUERY /real @5", "QUERY /shown @10")
+}
+
+func TestServerGraphQL_Deterministic(t *testing.T) {
+	src := "b.queryFields((t) => ({ b: t.field({}), a: t.field({}) }))\nb.queryField('c', (t) => x)\n"
+	a, b := sgFields(src), sgFields(src)
+	if strings.Join(a, "|") != strings.Join(b, "|") || len(a) != 3 {
+		t.Errorf("runs differ or wrong: %v / %v", a, b)
+	}
+}
+
+const sgServer = "import { builder } from './builder';\n" +
+	"\n" +
+	"builder.queryField('shopFlows', (t) =>\n" +
+	"  t.field({ type: [Flow], resolve: () => [] }))\n" +
+	"\n" +
+	"builder.mutationFields((t) => ({\n" +
+	"  setShopModule: t.field({ type: 'Boolean', resolve: () => true }),\n" +
+	"}))\n"
+
+const sgClient = "query ShopFlows { shopFlows { id } }\n" +
+	"mutation SetShopModule { setShopModule }\n" +
+	"query Gone { removedField { id } }\n"
+
+func TestServerGraphQL_ClientDocumentLinksToPothosServer(t *testing.T) {
+	files := map[string]string{
+		"src/graphql/flows.ts":    sgServer,
+		"src/graphql/ops.graphql": sgClient,
+		"src/graphql/builder.ts":  "export const builder = {};\n",
+	}
+	cfg := w13Cfg(t, files)
+	// the model claims one of the same endpoints too: it must merge, not double
+	g, s, _ := resolveFiles(t, cfg,
+		srcFacts{"src/graphql/flows.ts", []Fact{{Kind: "endpoint", Method: "QUERY", Target: "/shopFlows", From: "Flows", FromType: "controller", Line: 3}}},
+		srcFacts{"src/graphql/ops.graphql", []Fact{}},
+	)
+	for _, k := range []string{"contract:endpoint:demo:query:/shopflows", "contract:endpoint:demo:mutation:/setshopmodule"} {
+		n, _ := s.GetNodeByKey(k)
+		if n == nil || n.Status != "active" {
+			t.Fatalf("server endpoint %s = %+v, want active", k, n)
+		}
+	}
+	exposes := activeEdgesOf(t, s, "EXPOSES_ENDPOINT")
+	want := []string{
+		"code:controller:demo:src/graphql/flows -> contract:endpoint:demo:mutation:/setshopmodule",
+		"code:controller:demo:src/graphql/flows -> contract:endpoint:demo:query:/shopflows",
+	}
+	if strings.Join(exposes, "|") != strings.Join(want, "|") {
+		t.Errorf("EXPOSES_ENDPOINT = %v, want %v", exposes, want)
+	}
+	calls := cgEdges(t, s)
+	from := "code:provider:demo:src/graphql/ops"
+	if line := calls[from+" -> contract:endpoint:demo:query:/shopflows"]; line != 1 {
+		t.Errorf("client call of shopFlows: line %d, edges %v", line, calls)
+	}
+	if line := calls[from+" -> contract:endpoint:demo:mutation:/setshopmodule"]; line != 2 {
+		t.Errorf("client call of setShopModule: line %d, edges %v", line, calls)
+	}
+	// evidence of the declared field is the line of its name
+	eps, _ := s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	lines := map[string][]int{}
+	for _, e := range eps {
+		ev, _ := s.ListEvidenceByEdge(e.EdgeID)
+		for _, r := range ev {
+			lines[e.ToNodeKey] = append(lines[e.ToNodeKey], r.LineStart)
+		}
+	}
+	if got := lines["contract:endpoint:demo:query:/shopflows"]; len(got) != 1 || got[0] != 3 {
+		t.Errorf("shopFlows evidence lines = %v, want [3]", got)
+	}
+	if got := lines["contract:endpoint:demo:mutation:/setshopmodule"]; len(got) != 1 || got[0] != 7 {
+		t.Errorf("setShopModule evidence lines = %v, want [7]", got)
+	}
+	// the call of a field the server no longer has links to no active server endpoint
+	if n, _ := s.GetNodeByKey("contract:endpoint:demo:query:/removedfield"); n != nil && n.Status == "active" {
+		t.Errorf("a field nobody declares became an active endpoint: %+v", n)
+	}
+	if len(ledgerRowsOf(g, CodeEpGQLField)) != 1 {
+		t.Errorf("%s rows = %d, want 1 (the model claim merged)", CodeEpGQLField, len(ledgerRowsOf(g, CodeEpGQLField)))
+	}
+}

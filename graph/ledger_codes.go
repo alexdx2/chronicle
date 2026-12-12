@@ -111,6 +111,7 @@ const (
 	CodeRouteNoSite     = "W7-EP-NO-SITE"          // an endpoint claim no registration site of its file backs
 	CodeRouteUnmounted  = "W7-EP-UNMOUNTED"        // an endpoint claim whose only sites live in a sub-router nothing mounts: it serves nothing
 	CodeRouteComposed   = "W7-EP-COMPOSED"         // a claim matched to a site: the path is the one composed from unit prefixes, mounts and scopes
+	CodeEpGQLField      = "W7-EP-GQL-FIELD"        // a model endpoint claim the file's own code-first GraphQL declaration replaces
 	CodeRouteOperation  = "W7-EP-OPERATION"        // an endpoint claim whose method names an operation served through one endpoint (a query, a mutation): no route
 	CodeRouteDocumented = "W7-EP-DOCUMENTED"       // an endpoint claim of a file that registers nothing, whose path is the tail of a route the code serves
 	CodeRouteVerbless   = "W7-EP-VERBLESS-SKIPPED" // a site that states no verb: left to the model

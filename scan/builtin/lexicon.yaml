@@ -343,6 +343,22 @@ calls:
     generated_paths: [__generated__/, /gql/graphql.ts, /gql/graphql.tsx, /gql/gql.ts]
     generated_patterns: ['export const \w+Document\b', 'export function use\w+(?:Lazy|Suspense)?(?:Query|Mutation|Subscription)\(']
     generated_imports: ["@apollo/client", "@graphql-typed-document-node/core", "urql", "@tanstack/react-query"]
+  # Code-first GraphQL servers (graph/server_graphql.go): the root fields a Pothos or Nexus schema declares are
+  # the endpoints a resolver of that kind produces. field: `b.queryField('name', ...)`; fields:
+  # `b.queryFields((t) => ({ name: t.field(...) }))`; type: `b.queryType({ fields: (t) => ({...}) })`;
+  # extend: `extendType({ type: 'Query', definition(t) { t.field('name', ...) } })` (the value is the option
+  # that names the type). root_types: a type name -> the method; field_methods: what a field-declaring
+  # parameter calls (`t.field`, `t.list.field`, `t.nonNull.field`).
+  graphql_server:
+    exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
+    field: {queryField: QUERY, mutationField: MUTATION, subscriptionField: SUBSCRIPTION}
+    fields: {queryFields: QUERY, mutationFields: MUTATION, subscriptionFields: SUBSCRIPTION}
+    type: {queryType: QUERY, mutationType: MUTATION, subscriptionType: SUBSCRIPTION}
+    fields_key: fields
+    extend: {extendType: type, objectType: name}
+    root_types: {Query: QUERY, Mutation: MUTATION, Subscription: SUBSCRIPTION}
+    definition_keys: [definition]
+    field_methods: [field]
   # SDK clients (graph/sdk_calls.go): a package whose client talks to a fixed vendor API host. A code file of
   # sdk_exts that imports the package (a specifier equal to the key, or under it: `twilio/lib/...`) and uses the
   # imported binding calls that host. Hosts the vendor's client reads from configuration (a Sentry DSN, a

@@ -290,11 +290,31 @@ type Calls struct {
 	ClientWords        []string            `yaml:"client_words"`
 	ClientDecl         ClientDecl          `yaml:"client_decl"`
 	GraphQLDocuments   GraphQLDocuments    `yaml:"graphql_documents"`
+	GraphQLServer      GraphQLServer       `yaml:"graphql_server"`
 	SDKExts            []string            `yaml:"sdk_exts"`
 	SDKHosts           map[string][]string `yaml:"sdk_hosts"`
 	// SDKOverrideKeys are the options that move a vendor client to another host: a call that passes one
 	// leaves the client's host unknown, so the file states no call to the vendor's.
 	SDKOverrideKeys []string `yaml:"sdk_override_keys"`
+}
+
+// GraphQLServer is how a code-first GraphQL server (Pothos, Nexus) declares its root fields: each field is
+// the endpoint a resolver of that kind produces (graph/server_graphql.go). Field, Fields, Type: the call
+// that declares one field (`b.queryField('name', ..)`), the fields of a root kind (`queryFields(t => ({..}))`)
+// or the root type with a fields option (`queryType({fields: t => ({..})})`) -> the method of that kind.
+// Extend: the call that declares fields inside a type (`extendType({type: 'Query', definition(t) {..}})`)
+// -> the option that names the type; RootTypes: a type name -> the method. DefinitionKeys: the options that
+// hold the field-declaring function; FieldMethods: the methods of its parameter that declare one field.
+type GraphQLServer struct {
+	Exts           []string          `yaml:"exts"`
+	Field          map[string]string `yaml:"field"`
+	Fields         map[string]string `yaml:"fields"`
+	Type           map[string]string `yaml:"type"`
+	FieldsKey      string            `yaml:"fields_key"`
+	Extend         map[string]string `yaml:"extend"`
+	RootTypes      map[string]string `yaml:"root_types"`
+	DefinitionKeys []string          `yaml:"definition_keys"`
+	FieldMethods   []string          `yaml:"field_methods"`
 }
 
 // GraphQLDocuments is where client GraphQL operations are written: files that are a document, the
