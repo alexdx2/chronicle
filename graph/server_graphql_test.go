@@ -258,3 +258,91 @@ func TestServerGraphQL_BuilderStopsBeingOneWithoutRereadingTheFields(t *testing.
 		t.Errorf("/sku after the builder returned = %+v, want active", n)
 	}
 }
+
+// a function that receives the builder binds it only when it gives the builder back
+func TestServerGraphQL_WrapperThatDoesNotReturnTheBuilderBindsNothing(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/wrap.ts": "export function proxied<B extends object>(builder: B, s: string): B { return new Proxy(builder, {}); }\n" +
+			"export function same(builder, s) { return builder; }\n" +
+			"export const arrow = (builder, s) => builder;\n" +
+			"export function makeSearchIndex(builder) { register(builder); return { size: 1 }; }\n",
+		"src/graphql/a.ts": "import { builder } from './builder';\nimport { proxied, same, arrow, makeSearchIndex } from './wrap';\n" +
+			"const p = proxied(builder, 'p');\nconst s = same(builder, 's');\nconst a = arrow(builder, 'a');\nconst m = makeSearchIndex(builder);\n" +
+			"p.queryField('viaProxy', (t) => x)\ns.queryField('viaSame', (t) => x)\na.queryField('viaArrow', (t) => x)\nm.queryField('viaIndex', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	var out []string
+	for _, x := range serverGraphQLFields(g.codeFile("src/graphql/a.ts"), cfg, g.srvBindings("src/graphql/a.ts", cfg)) {
+		out = append(out, x.Name)
+	}
+	if got := strings.Join(out, ","); got != "viaProxy,viaSame,viaArrow" {
+		t.Errorf("fields = %q, want viaProxy,viaSame,viaArrow", got)
+	}
+}
+
+// a wrapper that lives in a package the scan does not read stays a wrapper
+func TestServerGraphQL_WrapperFromAnUnreadPackageStaysAWrapper(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/a.ts":       "import { builder } from './builder';\nimport { agentSurfaceBuilder } from '@okeep/agent-server/graphql';\nconst b = agentSurfaceBuilder(builder, 'x');\nb.queryField('wrapped', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	var out []string
+	for _, x := range serverGraphQLFields(g.codeFile("src/graphql/a.ts"), cfg, g.srvBindings("src/graphql/a.ts", cfg)) {
+		out = append(out, x.Name)
+	}
+	if got := strings.Join(out, ","); got != "wrapped" {
+		t.Errorf("fields = %q, want wrapped", got)
+	}
+}
+
+// a named function inside definition(t) has a t of its own
+func TestServerGraphQL_NestedNamedFunctionHasItsOwnParameter(t *testing.T) {
+	sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n    t.field('own', {})\n"+
+		"    function helper(t) {\n      t.field('inner', {})\n    }\n"+
+		"    const h2 = (t) => {\n      t.field('inner2', {})\n    }\n    t.field('after', {})\n  },\n})\n",
+		"QUERY /own @4", "QUERY /after @11")
+}
+
+// an import alias of a Nexus declaration is the declaration
+func TestServerGraphQL_NexusImportAlias(t *testing.T) {
+	writeTree(t, map[string]string{"schema.ts": "import { extendType as extend, queryField as qf } from 'nexus';\n" +
+		"extend({\n  type: 'Query',\n  definition(t) { t.field('aliased', {}) },\n})\nqf('direct', { type: 'X' })\n"})
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	var out []string
+	for _, x := range serverGraphQLFields(g.codeFile("schema.ts"), cfg, g.srvBindings("schema.ts", cfg)) {
+		out = append(out, x.Name)
+	}
+	if got := strings.Join(out, ","); got != "aliased,direct" {
+		t.Errorf("fields = %q, want aliased,direct", got)
+	}
+}
+
+// a builder import chain cut at the depth limit is not remembered as the answer of the files it passed
+func TestServerGraphQL_CutImportChainIsNotCached(t *testing.T) {
+	files := map[string]string{"src/g/f0.ts": sgBuilderFile}
+	for i := 1; i <= 7; i++ {
+		files[fmt.Sprintf("src/g/f%d.ts", i)] = fmt.Sprintf("import { builder } from './f%d';\nexport { builder };\n", i-1)
+	}
+	files["src/g/use.ts"] = "import { builder } from './f2';\nbuilder.queryField('near', (t) => x)\n"
+	files["src/g/far.ts"] = "import { builder } from './f7';\nbuilder.queryField('far', (t) => x)\n"
+	writeTree(t, files)
+	g, _ := newTwinGraph(t)
+	cfg := lexicon.Default().Calls.GraphQLServer
+	names := func(file string) string {
+		var out []string
+		for _, x := range serverGraphQLFields(g.codeFile(file), cfg, g.srvBindings(file, cfg)) {
+			out = append(out, x.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	// asked first about the far file (cut), then the near one: the near answer must not depend on the order
+	_ = names("src/g/far.ts")
+	if got := names("src/g/use.ts"); got != "near" {
+		t.Errorf("near fields after a cut lookup = %q, want near", got)
+	}
+}
