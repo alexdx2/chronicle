@@ -926,9 +926,6 @@ func (g *Graph) graphQLOperationName(file, name string, resolves func(string) bo
 	if len(gi.byName[base]) == 0 {
 		return "", false
 	}
-	if derived {
-		return "the target is the code generated for the GraphQL operation " + base, true
-	}
 	for _, d := range gi.byName[base] {
 		if d.file == file {
 			return "the file defines the GraphQL operation " + base, true
@@ -938,11 +935,28 @@ func (g *Graph) graphQLOperationName(file, name string, resolves func(string) bo
 	if f == nil {
 		return "", false
 	}
-	imported, live := importedNames(f), liveText(f)
-	cands := append([]string{base}, gqlDerivedNames(cfg, base)...)
-	for _, c := range cands {
-		if imported[c] || c != base && containsWord(live, c) {
-			return "the file imports or uses " + c + ", the code generated for the GraphQL operation " + base, true
+	imported := importedNames(f)
+	if derived {
+		// the target is a generated name: the file must bring it in (an import, or a use in code)
+		if imported[name] {
+			return "the file imports " + name + ", the code generated for the GraphQL operation " + base, true
+		}
+	} else if imported[base] {
+		return "the file imports the GraphQL operation " + base, true
+	}
+	// a value use of the generated document or hook (a Document constant or a hook is never a type, so an
+	// object key `{ mutation: XDocument }` counts); a type that merely shares the name (`type R = XQuery`)
+	// is no use
+	body := bindingStmtRe.ReplaceAllString(liveText(f), "")
+	for n := range imported {
+		if b, d := gqlBaseName(cfg, n); d && b == base && (gqlHookShaped(cfg, n) || cfg.DocumentSuffix != "" && strings.HasSuffix(n, cfg.DocumentSuffix)) && containsWord(body, n) {
+			return "the file uses " + n + ", the code generated for the GraphQL operation " + base, true
+		}
+	}
+	found, ambiguous := gi.uses(f, file)
+	for _, u := range append(found, ambiguous...) {
+		if u.name == base {
+			return "the file uses the code generated for the GraphQL operation " + base, true
 		}
 	}
 	return "", false
@@ -976,27 +990,4 @@ func gqlBaseName(cfg lexicon.GraphQLDocuments, name string) (string, bool) {
 		}
 	}
 	return name, false
-}
-
-// gqlDerivedNames are the names codegen derives from an operation name.
-func gqlDerivedNames(cfg lexicon.GraphQLDocuments, name string) []string {
-	var out []string
-	if cfg.DocumentSuffix != "" {
-		out = append(out, name+cfg.DocumentSuffix)
-	}
-	kinds := make([]string, 0, len(cfg.KindSuffixes))
-	for k := range cfg.KindSuffixes {
-		kinds = append(kinds, k)
-	}
-	sort.Strings(kinds)
-	for _, k := range kinds {
-		out = append(out, name+k)
-		if cfg.HookPrefix != "" {
-			out = append(out, cfg.HookPrefix+name+k)
-			for _, m := range cfg.HookModifiers {
-				out = append(out, cfg.HookPrefix+name+m+k)
-			}
-		}
-	}
-	return out
 }

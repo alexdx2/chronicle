@@ -65,14 +65,29 @@ func TestCallsService_BareIndexHitInAnUnrelatedFileStays(t *testing.T) {
 	}
 }
 
-// a target that is itself the generated form of an operation is that operation
-func TestCallsService_GeneratedFormTargetIsTheOperation(t *testing.T) {
-	g, ext := cgpResolve(t, "export const y = 2;\n", "ListWidgetsDocument", "useListWidgetsLazyQuery", "useUnknownThingQuery")
+// a target that is itself the generated form of an operation is that operation when the file brings it in
+func TestCallsService_GeneratedFormTargetNeedsTheFileToImportIt(t *testing.T) {
+	page := "import { ListWidgetsDocument, useListWidgetsLazyQuery } from '../generated';\nexport const y = [ListWidgetsDocument, useListWidgetsLazyQuery];\n"
+	g, ext := cgpResolve(t, page, "ListWidgetsDocument", "useListWidgetsLazyQuery", "useUnknownThingQuery")
 	if hasExternal(ext, "list-widgets-document") || hasExternal(ext, "use-list-widgets-lazy-query") {
-		t.Errorf("a generated form became an external system: %v", ext)
+		t.Errorf("a generated form the file imports became an external system: %v", ext)
 	}
 	if got := len(ledgerRowsOf(g, CodeCallGQLOperation)); got != 2 {
 		t.Errorf("%s rows = %d, want 2; ext %v", CodeCallGQLOperation, got, ext)
+	}
+	// the same target in a file that imports nothing is no evidence about the operation
+	_, ext = cgpResolve(t, "export const y = 2;\n", "ListWidgetsDocument")
+	if !hasExternal(ext, "list-widgets-document") {
+		t.Errorf("a generated-form target of a file that does not import it was suppressed: %v", ext)
+	}
+}
+
+// a type that merely shares the generated name is no use of the operation
+func TestCallsService_TypeOnlyReferenceIsNoUse(t *testing.T) {
+	page := "import { ListWidgetsQuery } from '../generated';\nexport type R = ListWidgetsQuery;\n"
+	_, ext := cgpResolve(t, page, "ListWidgets")
+	if !hasExternal(ext, "list-widgets") {
+		t.Errorf("a type-only reference suppressed the call: %v", ext)
 	}
 }
 
