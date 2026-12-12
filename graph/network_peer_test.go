@@ -190,7 +190,7 @@ func TestResolve_CallTargetThatIsNoNetworkPeer(t *testing.T) {
 			"export async function run(deps: Deps) { await deps.loadCall(id); await deps.fetchCallStatus(id) }\n",
 			`[{"kind":"calls_service","method":"loadCall","to":"deps.loadCall"},{"kind":"calls_service","method":"fetchCallStatus","to":"deps.fetchCallStatus"},{"kind":"calls_service","to":"this.client"},{"kind":"calls_service","to":"config.baseUrl"}]`, 4},
 		{"class imported from a package", "src/live.ts",
-			"import { GoogleGenAI } from '@google/genai'\nconst ai = new GoogleGenAI({ apiKey })\nawait ai.live.connect({})\n",
+			"import { GoogleGenAI } from '@google/genai'\nconst ai = makeClient(apiKey)\nawait ai.live.connect({})\n",
 			`[{"kind":"import","to":"@google/genai","symbols":["GoogleGenAI"]},{"kind":"calls_service","method":"live.connect","to":"GoogleGenAI"}]`, 1},
 		{"class defined in the file", "src/gateway.ts",
 			"export class PaymentGateway { charge() {} }\nnew PaymentGateway().charge()\n",
