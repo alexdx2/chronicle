@@ -67,6 +67,10 @@ type StructuralInput struct {
 	// names the same file here as there. Nil: no index, and what depends on an import that only an index could
 	// name is left as it stands.
 	ListFiles func() ([]string, error)
+	// BlobOf gives the git blob id a file has in the commit (from its tree, `git ls-tree -r`), so a stored
+	// reading is matched to the commit's content, not to a working tree that may hold a local edit. Nil: the
+	// working tree's.
+	BlobOf func(path string) (string, bool)
 	// BacklogBatch caps the files parsed in one run (default
 	// DefaultBacklogBatch; negative means no bound).
 	BacklogBatch int
@@ -283,6 +287,8 @@ func (g *Graph) StructuralRefresh(in StructuralInput) (*StructuralResult, error)
 		// classified from that commit's bytes, not from the working tree.
 		g.channelSourceReader = memoReader(readFile)
 		defer func() { g.channelSourceReader = nil }()
+		g.commitBlobs = in.BlobOf
+		defer func() { g.commitBlobs = nil }()
 		if in.ListFiles != nil {
 			if files, lerr := in.ListFiles(); lerr == nil {
 				g.importIndex = &CodeIndex{Files: files}

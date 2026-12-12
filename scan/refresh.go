@@ -3,7 +3,9 @@ package scan
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/alexdx2/chronicle-core/extract/rules"
 	"github.com/alexdx2/chronicle-core/extract/structural"
@@ -149,6 +151,7 @@ func (e Env) domainScanConfig(domainKey string) *manifest.ScanConfig {
 // purpose) and hands graph.StructuralRefresh the files and the reader.
 func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool) (*graph.StructuralResult, error) {
 	gitDir := e.RepoDir
+	tree := sync.OnceValues(func() (map[string]string, error) { return treeAtCommit(gitDir, head) })
 	in := graph.StructuralInput{
 		DomainKey:    domainKey,
 		HeadSHA:      head,
@@ -169,17 +172,28 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		// Only the files a scan's code index holds: a vendored twin of `graphql/builder.ts` is no candidate there,
 		// so it must not make the alias ambiguous here.
 		ListFiles: func() ([]string, error) {
-			all, err := filesAtCommit(gitDir, head)
+			tree, err := tree()
 			if err != nil {
 				return nil, err
 			}
-			files := all[:0]
-			for _, p := range all {
+			files := make([]string, 0, len(tree))
+			for p := range tree {
 				if isCodeIndexed(p) {
 					files = append(files, p)
 				}
 			}
+			sort.Strings(files)
 			return files, nil
+		},
+		// the blob ids of the commit's tree: a stored reading is matched to the commit's content, and no file
+		// body outside the batch is opened for it
+		BlobOf: func(p string) (string, bool) {
+			tree, err := tree()
+			if err != nil {
+				return "", false
+			}
+			b, ok := tree[p]
+			return b, ok
 		},
 	}
 
@@ -611,17 +625,24 @@ func FilterRefreshable(files []string) []string {
 	return out
 }
 
-// filesAtCommit lists every file the commit holds (repo-relative, slash separated).
-func filesAtCommit(gitDir, rev string) ([]string, error) {
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", rev)
+// treeAtCommit maps every file the commit holds (repo-relative, slash separated) to its git blob id, from
+// one `git ls-tree -r`.
+func treeAtCommit(gitDir, rev string) (map[string]string, error) {
+	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", rev)
 	if err != nil {
 		return nil, fmt.Errorf("git ls-tree %s: %w", rev, err)
 	}
-	var files []string
-	for _, p := range strings.Split(out, "\x00") {
-		if p != "" {
-			files = append(files, p)
+	tree := map[string]string{}
+	for _, rec := range strings.Split(out, "\x00") {
+		// <mode> SP <type> SP <object> TAB <path>
+		meta, p, ok := strings.Cut(rec, "\t")
+		if !ok || p == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 3 && fields[1] == "blob" {
+			tree[p] = fields[2]
 		}
 	}
-	return files, nil
+	return tree, nil
 }

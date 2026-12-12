@@ -4064,7 +4064,7 @@ func (g *Graph) currentBlobsOfExtractedFiles(domainKey string) (map[string]strin
 		if !InScope(f, cfg) {
 			continue
 		}
-		if blob, berr := gitutil.FileBlobSHA(root, f); berr == nil {
+		if blob, berr := g.treeBlob(f); berr == nil {
 			want[f] = blob
 		}
 	}
@@ -8664,6 +8664,9 @@ func (g *Graph) addressSentBySink(domainKey, host, ctor string) (sent bool, by, 
 // currentBlob is the git blob of a file in the tree the resolve reads: the commit the structural phase scans
 // (its reader), else the working tree. A local edit is no content of the commit the evidence belongs to.
 func (g *Graph) currentBlob(filePath string) (string, error) {
+	if g.commitBlobs != nil && !filepath.IsAbs(filePath) {
+		return g.treeBlob(filePath)
+	}
 	if g.channelSourceReader != nil && !filepath.IsAbs(filePath) {
 		b, err := g.channelSourceReader(filePath)
 		if err != nil {
@@ -8672,4 +8675,17 @@ func (g *Graph) currentBlob(filePath string) (string, error) {
 		return gitutil.BlobSHA(paths.GitDir(), b)
 	}
 	return gitutil.FileBlobSHA(ProjectRoot(), filePath)
+}
+
+// treeBlob is the git blob of a file in the tree the resolve reads: the commit the structural phase scans
+// (its object ids, so no file body outside the batch is opened and a local edit is not the commit's content),
+// else the working tree.
+func (g *Graph) treeBlob(file string) (string, error) {
+	if g.commitBlobs != nil && !filepath.IsAbs(file) {
+		if b, ok := g.commitBlobs(file); ok && b != "" {
+			return b, nil
+		}
+		return "", fmt.Errorf("%s is not in the commit", file)
+	}
+	return gitutil.FileBlobSHA(ProjectRoot(), file)
 }

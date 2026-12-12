@@ -60,6 +60,8 @@ type Graph struct {
 	// importIndex is the import index of a resolve that has no config table (the structural phase): the files of
 	// the commit it scans, so an aliased import names a file there as it does in a full scan.
 	importIndex *CodeIndex
+	// commitBlobs, when set (the structural phase), gives the blob id a file has in the commit being scanned.
+	commitBlobs func(path string) (string, bool)
 	// verifyReader, when set (a refresh pinned to a commit), reads the file the evidence is verified against.
 	verifyReader func(path string) ([]byte, error)
 	// ensuredNodeIDs are the nodes the facts of this resolve named through the
