@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
+	"github.com/alexdx2/chronicle-core/store"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -186,5 +188,128 @@ func TestClientGraphQL_DocumentFileWinsOverATemplateOfTheSameName(t *testing.T) 
 	}
 	if _, amb := gi.resolve("Y", ""); !amb {
 		t.Errorf("two templates in code with different root fields stay ambiguous")
+	}
+}
+
+// An incremental scan reads again only the files that changed. The caller of an operation is not one of
+// them when its document changes, so what the caller's row says must follow the document.
+type cgiRun struct {
+	t   *testing.T
+	g   *Graph
+	s   *store.Store
+	src map[string]string
+}
+
+func cgiStart(t *testing.T, files map[string]string) *cgiRun {
+	t.Helper()
+	cfg := w13Cfg(t, files)
+	g, s := newTwinGraph(t)
+	g.SetConfigHosts("demo", cfg)
+	r := &cgiRun{t: t, g: g, s: s, src: files}
+	rev, _ := s.CreateRevision("demo", "s1", "", "manual", "full", "{}")
+	for p := range files {
+		s.UpsertCoverage(store.CoverageRow{DomainKey: "demo", FilePath: p, ExtractorID: "chronicle-scan", ExtractorVersion: "1", Status: "model_extracted"})
+		facts := []Fact{}
+		if p == "api/src/admin.resolver.ts" {
+			facts = []Fact{
+				{Kind: "endpoint", Method: "QUERY", Target: "/allMerchantsAdmin", From: "R", FromType: "controller"},
+				{Kind: "endpoint", Method: "QUERY", Target: "/renamed", From: "R", FromType: "controller"},
+			}
+		}
+		b, _ := json.Marshal(facts)
+		if _, err := g.SaveFileExtraction(rev, "demo", p, "extracted", "", string(b), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.ResolveExtractionsWithOptions("demo", rev, ResolveOptions{AllowDegraded: true}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// next runs an incremental scan: the files in changed are read again (nil body = deleted).
+func (r *cgiRun) next(changed map[string]*string) {
+	r.t.Helper()
+	var reread, deleted []string
+	for p, body := range changed {
+		if body == nil {
+			delete(r.src, p)
+			deleted = append(deleted, p)
+		} else {
+			r.src[p] = *body
+			reread = append(reread, p)
+		}
+	}
+	sort.Strings(reread)
+	sort.Strings(deleted)
+	r.g.SetConfigHosts("demo", w13Cfg(r.t, r.src))
+	rev, _ := r.s.CreateRevision("demo", "sN", "", "manual", "incremental", "{}")
+	if len(deleted) > 0 {
+		r.s.RetireUnbackedByDeletedFiles("demo", deleted, rev)
+		r.s.DeleteCoverageFiles("demo", deleted)
+	}
+	for _, p := range reread {
+		r.s.UpsertCoverage(store.CoverageRow{DomainKey: "demo", FilePath: p, ExtractorID: "chronicle-scan", ExtractorVersion: "1", Status: "model_extracted"})
+		b, _ := json.Marshal([]Fact{})
+		if _, err := r.g.SaveFileExtraction(rev, "demo", p, "extracted", "", string(b), ""); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	r.s.MarkEvidenceStaleByFilesExcept(reread, []string{DepsExtractorID})
+	if _, err := r.g.ResolveExtractionsWithOptions("demo", rev, ResolveOptions{AllowDegraded: true}); err != nil {
+		r.t.Fatal(err)
+	}
+	r.s.RetireUnbackedByFiles("demo", reread, rev)
+}
+
+func (r *cgiRun) callerTargets() string {
+	edges := cgEdges(r.t, r.s)
+	var out []string
+	for k := range edges {
+		if strings.HasPrefix(k, "code:provider:demo:crm/src/pages/merchants ->") {
+			out = append(out, strings.TrimPrefix(k, "code:provider:demo:crm/src/pages/merchants -> contract:endpoint:demo:"))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func cgiBase() map[string]string {
+	return map[string]string{
+		"api/src/admin.resolver.ts":   cgResolver,
+		"crm/ops/a.graphql":           "query AllMerchantsAdmin { allMerchantsAdmin { id } }\n",
+		"crm/src/pages/merchants.tsx": "import { AllMerchantsAdminDocument } from '../gen';\nexport function P() {\n  return useQuery(AllMerchantsAdminDocument);\n}\n",
+	}
+}
+
+func strp(s string) *string { return &s }
+
+func TestClientGraphQL_CallerEdgeFollowsTheDocument(t *testing.T) {
+	r := cgiStart(t, cgiBase())
+	if got := r.callerTargets(); got != "query:/allmerchantsadmin" {
+		t.Fatalf("run 1: caller edges = %q", got)
+	}
+	// the root field is renamed; only the document is read again
+	r.next(map[string]*string{"crm/ops/a.graphql": strp("query AllMerchantsAdmin { renamed { id } }\n")})
+	if got := r.callerTargets(); got != "query:/renamed" {
+		t.Errorf("run 2 (root field renamed): caller edges = %q, want query:/renamed", got)
+	}
+	// the document is deleted
+	r.next(map[string]*string{"crm/ops/a.graphql": nil})
+	if got := r.callerTargets(); got != "" {
+		t.Errorf("run 3 (document deleted): caller edges = %q, want none", got)
+	}
+}
+
+func TestClientGraphQL_CallerEdgeGoesWhenTheNameBecomesAmbiguous(t *testing.T) {
+	r := cgiStart(t, cgiBase())
+	r.next(map[string]*string{"crm/ops/b.graphql": strp("query AllMerchantsAdmin { renamed { id } }\n")})
+	if got := r.callerTargets(); got != "" {
+		t.Errorf("ambiguous name: caller edges = %q, want none", got)
+	}
+	// and comes back when the second definition goes
+	r.next(map[string]*string{"crm/ops/b.graphql": nil})
+	if got := r.callerTargets(); got != "query:/allmerchantsadmin" {
+		t.Errorf("ambiguity resolved: caller edges = %q", got)
 	}
 }

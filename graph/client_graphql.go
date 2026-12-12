@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"path"
 	"regexp"
 	"sort"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
+	"github.com/alexdx2/chronicle-core/store"
 )
 
 // Client GraphQL operations: a document a client sends (a `.graphql` file, or a `gql` template in code)
@@ -780,7 +782,7 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 		return files
 	}
 	var lines []string
-	add := func(key, method, field string, line int, note string) {
+	add := func(key, method, field string, line int, note, reason string) {
 		if seen[key] {
 			return
 		}
@@ -800,14 +802,14 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 		}
 		files[i].facts = append(files[i].facts, Fact{
 			Kind: "calls_endpoint", FromType: "provider", Method: method, Target: "/" + field,
-			Origin: callSiteOrigin, Line: line, EvidenceText: text, Confidence: 1.0, Note: note,
+			Origin: callSiteOrigin, Line: line, EvidenceText: text, Confidence: 1.0, Note: note, Reason: reason,
 		})
 	}
 	if ops := gi.ops[file]; len(ops) > 0 {
 		src, _ := g.readSourceForConfig(file)
 		lines = strings.Split(src, "\n")
 		for _, op := range ops {
-			add(file+"\x00gql\x00"+itoa(op.Line)+"\x00"+op.Method+"\x00"+op.Field, op.Method, op.Field, op.Line, "client GraphQL operation")
+			add(file+"\x00gql\x00"+itoa(op.Line)+"\x00"+op.Method+"\x00"+op.Field, op.Method, op.Field, op.Line, "client GraphQL operation", "")
 		}
 	}
 	if !containsStr(lx.Calls.GraphQLDocuments.CodeExts, ext) {
@@ -817,11 +819,16 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 	if !ok || (!strings.Contains(src, lx.Calls.GraphQLDocuments.DocumentSuffix) && !strings.Contains(src, lx.Calls.GraphQLDocuments.HookPrefix)) {
 		return files
 	}
+	g.gqlUsePass = true
+	if g.gqlExamined == nil {
+		g.gqlExamined = map[string]bool{}
+	}
+	g.gqlExamined[file] = true
 	found, ambiguous := gi.uses(g.codeFile(file), file)
 	lines = strings.Split(src, "\n")
 	for _, u := range found {
 		for _, f := range u.def.fields {
-			add(file+"\x00gqluse\x00"+itoa(u.line)+"\x00"+u.def.method+"\x00"+f, u.def.method, f, u.line, "client GraphQL operation "+u.name+" (defined in "+u.def.file+")")
+			add(file+"\x00gqluse\x00"+itoa(u.line)+"\x00"+u.def.method+"\x00"+f, u.def.method, f, u.line, "client GraphQL operation "+u.name+" (defined in "+u.def.file+")", gqlUseReason+u.def.method+" /"+f)
 		}
 	}
 	for _, u := range ambiguous {
@@ -830,4 +837,60 @@ func (g *Graph) clientOperationFacts(file string, covered map[string]bool, files
 			Detail: "the operation " + u.name + " is defined by several documents with different root fields"})
 	}
 	return files
+}
+
+// gqlUseReason marks the calls derived from the use of an operation defined elsewhere (a Document constant,
+// a codegen hook); the rest of the reason says which call.
+const gqlUseReason = "gql-use:"
+
+// withdrawStaleClientOpUses withdraws what an earlier resolve derived from the use of an operation and this
+// one no longer does: the document changed its root field, became ambiguous or is gone, and the caller file
+// (which is not read again for it) still holds the old row. Only files this resolve examined are judged,
+// and only when the pass ran at all.
+func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, files []fileFacts) error {
+	ran, examined := g.gqlUsePass, g.gqlExamined
+	g.gqlUsePass, g.gqlExamined = false, nil
+	if !ran || len(examined) == 0 || g.resolveRole == store.DepsExtractionRole {
+		return nil
+	}
+	current := map[string]bool{}
+	for _, ff := range files {
+		for _, f := range ff.facts {
+			if f.Kind == "calls_endpoint" && f.Origin == callSiteOrigin && strings.HasPrefix(f.Reason, gqlUseReason) {
+				current[ff.filePath+"\x00"+itoa(f.Line)+"\x00"+f.Reason] = true
+			}
+		}
+	}
+	rows, err := g.store.ListLiveEdgeEvidenceMarked(`"derived":"`+gqlUseReason, ":"+domainKey+":")
+	if err != nil {
+		return err
+	}
+	var stale []int64
+	touched := map[string]bool{}
+	for _, r := range rows {
+		if !examined[r.FilePath] {
+			continue
+		}
+		var a struct {
+			Derived string `json:"derived"`
+		}
+		if json.Unmarshal([]byte(r.Assertion), &a) != nil || current[r.FilePath+"\x00"+itoa(r.LineStart)+"\x00"+a.Derived] {
+			continue
+		}
+		stale = append(stale, r.EvidenceID)
+		touched[r.FilePath] = true
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	if _, err := g.store.SupersedeEvidenceByIDs(stale, revisionID, "the operation this call was derived from changed"); err != nil {
+		return err
+	}
+	var fs []string
+	for f := range touched {
+		fs = append(fs, f)
+	}
+	sort.Strings(fs)
+	_, _, err = g.store.RetireUnbackedByFiles(domainKey, fs, revisionID)
+	return err
 }

@@ -199,3 +199,23 @@ func TestSDKCalls_OverriddenHostIsNoCall(t *testing.T) {
 		t.Errorf("a harmless option removed the call: %v", uses)
 	}
 }
+
+// The import and the use are in the file itself, so reading the file again is all an incremental scan
+// needs for its SDK call to follow the code.
+func TestSDKCalls_FollowTheFileWhenItIsReadAgain(t *testing.T) {
+	r := cgiStart(t, map[string]string{
+		"api/src/admin.resolver.ts": cgResolver,
+		"src/pay.ts":                "import Stripe from 'stripe';\nexport const s = new Stripe('k');\n",
+	})
+	if got := sdkCalls(t, r.s); len(got) != 1 {
+		t.Fatalf("run 1: %v", got)
+	}
+	r.next(map[string]*string{"src/pay.ts": strp("import Stripe from 'stripe';\nexport type T = Stripe.Customer;\n")})
+	if got := sdkCalls(t, r.s); len(got) != 0 {
+		t.Errorf("the use is gone and the file was read again: %v", got)
+	}
+	r.next(map[string]*string{"src/pay.ts": strp("import Stripe from 'stripe';\nexport const s = new Stripe('k');\n")})
+	if got := sdkCalls(t, r.s); len(got) != 1 {
+		t.Errorf("the use is back: %v", got)
+	}
+}

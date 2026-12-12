@@ -472,6 +472,17 @@ func ceAssertion(sub string, rec callAddr) []byte {
 	return b
 }
 
+// ceAssertionFor is ceAssertion for the row of a fact: a call derived from an operation defined in another
+// file carries what it was derived from, so a later resolve can withdraw it when the definition changes.
+func ceAssertionFor(f Fact, sub string, rec callAddr) []byte {
+	m := map[string]any{"substring": sub, "addr": rec.record()}
+	if strings.HasPrefix(f.Reason, gqlUseReason) {
+		m["derived"] = f.Reason
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
 // declaredCallKey says the call is the route annotation of a declarative
 // client: the call is stated by the annotation, so an address that is only a
 // property key still names the service the call goes to.

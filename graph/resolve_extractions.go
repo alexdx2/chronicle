@@ -900,6 +900,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	g.applyMountFacts(allFiles, domainKey)
 	g.precisionEndpoints(allFiles)
 	allFiles = g.injectConfigUses(allFiles, domainKey)
+	if err := g.withdrawStaleClientOpUses(domainKey, revisionID, allFiles); err != nil {
+		return nil, err
+	}
 
 	// Snapshot the packages this domain publishes itself (existing service
 	// nodes + every declares_service fact in this batch) before any
@@ -2390,7 +2393,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			}) {
 				counts.edges++
 			}
-			assertion := ceAssertion(ceSub, ceRec)
+			assertion := ceAssertionFor(fact, ceSub, ceRec)
 			if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 				TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 				LineStart: ceLine, LineEnd: ceLine,
@@ -2411,7 +2414,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			g.queueCall(pendingCall{
 				kind: "calls_endpoint", fromNodeKey: fromNodeKey, fromID: fromID,
 				file: filePath, line: ceLine, method: fact.Method, path: fact.Target,
-				assertion: string(ceAssertion(ceSub, ceRec)), extractorID: extractorID,
+				assertion: string(ceAssertionFor(fact, ceSub, ceRec)), extractorID: extractorID,
 			})
 			return g.skip(counts, "")
 		}
@@ -2429,7 +2432,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		if err == nil {
 			counts.edges++
 		}
-		assertion := ceAssertion(ceSub, ceRec)
+		assertion := ceAssertionFor(fact, ceSub, ceRec)
 		if _, err := g.resolverEdgeEvidence(edgeKey, validate.EvidenceInput{
 			TargetKind: "edge", SourceKind: "file", FilePath: filePath,
 			LineStart: ceLine, LineEnd: ceLine,

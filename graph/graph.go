@@ -147,9 +147,12 @@ type Graph struct {
 	codeCacheBytes int
 	valRes         *Resolver
 	// siteCache holds the request sinks of each file read this resolve (calls.go).
-	siteCache   map[string]*fileSites
-	chCtx       *chanCtx // the evidence the channel claims are judged by (channels_w9.go)
-	siteDone    bool
+	siteCache map[string]*fileSites
+	chCtx     *chanCtx // the evidence the channel claims are judged by (channels_w9.go)
+	siteDone  bool
+	// gqlUsePass: this resolve ran the pass that derives the calls of imported GraphQL operations; gqlExamined are the files it read.
+	gqlUsePass  bool
+	gqlExamined map[string]bool
 	derived     map[string][]*CallSite
 	resolveRole string          // the extraction role the resolve in progress is scoped to ("" = every row)
 	baseServed  map[string]bool // file:line of a client base that some request sink uses

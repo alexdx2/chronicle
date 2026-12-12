@@ -2022,3 +2022,118 @@ func (s *Store) SupersedeOtherDecisions(ownerKind string, ownerID int64, ownerKe
 	}
 	return nil
 }
+
+// ListLiveEdgeEvidenceMarked lists the valid rows of edge evidence whose assertion holds marker (a
+// quoted fragment of the JSON, such as `"derived":"gql-use`) on an edge whose source node key
+// contains fromContains. A pass that derives facts from other files (an operation used in a file it is
+// not defined in) finds with it what an earlier run derived.
+func (s *Store) ListLiveEdgeEvidenceMarked(marker, fromContains string) ([]EvidenceRow, error) {
+	rows, err := s.db.Query(`
+		SELECT e.evidence_id, COALESCE(e.file_path,''), COALESCE(e.line_start,0), COALESCE(e.assertion,'')
+		FROM graph_evidence e JOIN graph_edges ed ON e.edge_id = ed.edge_id
+		WHERE e.target_kind = 'edge' AND e.evidence_status IN ('valid','revalidated')
+		  AND e.evidence_polarity = 'positive' AND instr(e.assertion, ?) > 0
+		  AND instr(ed.from_node_key, ?) > 0
+		ORDER BY e.evidence_id`, marker, fromContains)
+	if err != nil {
+		return nil, fmt.Errorf("ListLiveEdgeEvidenceMarked: %w", err)
+	}
+	defer rows.Close()
+	var out []EvidenceRow
+	for rows.Next() {
+		var r EvidenceRow
+		if err := rows.Scan(&r.EvidenceID, &r.FilePath, &r.LineStart, &r.Assertion); err != nil {
+			return nil, fmt.Errorf("ListLiveEdgeEvidenceMarked scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SupersedeEvidenceByIDs makes the given valid rows superseded by revisionID, journaled like
+// SupersedeEvidenceNotIn. reason is written to invalidated_reason.
+func (s *Store) SupersedeEvidenceByIDs(ids []int64, revisionID int64, reason string) (int64, error) {
+	var total int64
+	for _, part := range chunkInt64s(ids, sqlVarChunk) {
+		where := `e.evidence_id IN (` + placeholderList(len(part)) + `) AND e.evidence_status IN ('valid','revalidated')`
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		type subject struct {
+			id                                                   int64
+			uid, targetKind, ownerKey, sourceKind, repoName, ext string
+			file, polarity                                       string
+			lineStart                                            int
+		}
+		q, err := s.db.Query(`
+			SELECT e.evidence_id, COALESCE(e.evidence_uid,''), e.target_kind, COALESCE(n.node_key, ed.edge_key, ''),
+			       e.source_kind, COALESCE(e.repo_name,''), COALESCE(e.file_path,''), COALESCE(e.line_start,0),
+			       e.extractor_id, e.evidence_polarity
+			FROM graph_evidence e
+			LEFT JOIN graph_nodes n ON e.node_id = n.node_id
+			LEFT JOIN graph_edges ed ON e.edge_id = ed.edge_id
+			WHERE `+where, args...)
+		if err != nil {
+			return total, fmt.Errorf("SupersedeEvidenceByIDs select: %w", err)
+		}
+		var subjects []subject
+		for q.Next() {
+			var sub subject
+			if err := q.Scan(&sub.id, &sub.uid, &sub.targetKind, &sub.ownerKey, &sub.sourceKind, &sub.repoName,
+				&sub.file, &sub.lineStart, &sub.ext, &sub.polarity); err != nil {
+				q.Close()
+				return total, fmt.Errorf("SupersedeEvidenceByIDs scan: %w", err)
+			}
+			subjects = append(subjects, sub)
+		}
+		q.Close()
+		if len(subjects) == 0 {
+			continue
+		}
+		upd := make([]any, 0, len(subjects)+2)
+		upd = append(upd, revisionID, reason)
+		for _, sub := range subjects {
+			upd = append(upd, sub.id)
+		}
+		res, err := s.db.Exec(`UPDATE graph_evidence SET evidence_status = 'superseded', invalidated_by_revision_id = ?,
+			invalidated_reason = ? WHERE evidence_id IN (`+placeholderList(len(subjects))+`)`, upd...)
+		if err != nil {
+			return total, fmt.Errorf("SupersedeEvidenceByIDs update: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		for _, sub := range subjects {
+			if sub.uid == "" {
+				sub.uid = EvidenceKey(sub.targetKind, sub.ownerKey, sub.sourceKind, sub.repoName, sub.file, sub.lineStart, sub.ext, sub.polarity)
+				if _, err := s.db.Exec(`UPDATE graph_evidence SET evidence_uid = ? WHERE evidence_id = ?`, sub.uid, sub.id); err != nil {
+					return total, fmt.Errorf("SupersedeEvidenceByIDs uid backfill: %w", err)
+				}
+			}
+			domain := DomainFromNodeKey(sub.ownerKey)
+			if sub.targetKind == "edge" {
+				domain = domainFromEdgeKey(sub.ownerKey)
+			}
+			if err := s.appendEvent(journalEvent{
+				DomainKey: domain, RevisionID: revisionID, Kind: EvEvidenceStatus, Key: sub.uid, OwnerKey: sub.ownerKey,
+				Fields: map[string]any{"status": "superseded"},
+			}); err != nil {
+				return total, err
+			}
+		}
+	}
+	return total, nil
+}
+
+func chunkInt64s(ids []int64, n int) [][]int64 {
+	var out [][]int64
+	for len(ids) > 0 {
+		k := n
+		if k > len(ids) {
+			k = len(ids)
+		}
+		out = append(out, ids[:k])
+		ids = ids[k:]
+	}
+	return out
+}
