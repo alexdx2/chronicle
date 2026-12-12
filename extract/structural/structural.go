@@ -30,11 +30,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/extract/ast"
 	"github.com/alexdx2/chronicle-core/extract/prisma"
 	"github.com/alexdx2/chronicle-core/extract/rules"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
 
 // ExtractorID is the extractor_id every row this package justifies carries.
@@ -125,6 +127,21 @@ func Supported(path string) bool {
 		return true
 	case strings.HasSuffix(path, ".prisma"):
 		return true
+	case isGraphQLDocument(path):
+		return true
+	}
+	return false
+}
+
+// isGraphQLDocument says the file is a standalone GraphQL document (lexicon calls.graphql_documents.doc_exts):
+// it states no structure of its own, but the scan must have read it, or the client operations it holds are
+// never seen by a structural-only scan or a refresh.
+func isGraphQLDocument(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	for _, e := range lexicon.Default().Calls.GraphQLDocuments.DocExts {
+		if e == ext {
+			return true
+		}
 	}
 	return false
 }
@@ -190,6 +207,12 @@ func ExtractFile(path string, content []byte, tech []string) (res Result) {
 				res.CandidatesJSON = string(cb)
 			}
 		}
+		return res
+	}
+
+	if isGraphQLDocument(path) {
+		// read, and nothing to say: zero facts is a valid answer, and it is the file's coverage
+		res.Outcome = Extracted
 		return res
 	}
 
