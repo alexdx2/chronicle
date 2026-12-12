@@ -340,17 +340,21 @@ func graphQLTemplates(src string, tags []string) []gqlTemplate {
 	for i, t := range tags {
 		alt[i] = regexp.QuoteMeta(t)
 	}
-	re := regexp.MustCompile("(?:^|[\\s=(,\\[{}:;!&|?+*<>])(?:" + strings.Join(alt, "|") + ")\\s*(?:<[^`>()]*>)?\\s*(?:\\(\\s*)?`")
+	re := regexp.MustCompile("(?:^|[\\s=(,\\[{}:;!&|?+*<>])(" + strings.Join(alt, "|") + ")\\s*(?:<[^`>()]*>)?\\s*(?:\\(\\s*)?`")
 	var out []gqlTemplate
 	pos := 0
 	for pos < len(src) {
-		m := re.FindStringIndex(src[pos:])
+		from := pos - 1 // the byte before the search start can be the lead of a tag that starts at pos
+		if from < 0 {
+			from = 0
+		}
+		m := re.FindStringSubmatchIndex(src[from:])
 		if m == nil {
 			break
 		}
-		start, end := pos+m[0], pos+m[1] // end is just past the backtick
-		ls := strings.LastIndexByte(src[:start+1], '\n') + 1
-		if lead := strings.TrimSpace(src[ls:start]); strings.HasPrefix(lead, "//") || strings.HasPrefix(lead, "*") || strings.HasPrefix(lead, "/*") {
+		tag, end := from+m[2], from+m[1] // the tag's first byte; just past the backtick
+		ls := strings.LastIndexByte(src[:tag], '\n') + 1
+		if lead := strings.TrimSpace(src[ls:tag]); strings.HasPrefix(lead, "//") || strings.HasPrefix(lead, "*") || strings.HasPrefix(lead, "/*") {
 			pos = end
 			continue
 		}

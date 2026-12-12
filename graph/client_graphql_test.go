@@ -166,3 +166,21 @@ func TestClientOps_Deterministic(t *testing.T) {
 	a, b := parseOps(t, src), parseOps(t, src)
 	wantOps(t, a, b...)
 }
+
+func TestClientOps_TagAtColumnZeroAfterANewline(t *testing.T) {
+	for name, src := range map[string]string{
+		"first line":    "gql`query Q { a }`",
+		"after newline": "\ngql`query Q { a }`",
+		"after blank":   "const x = 1;\n\ngql`query Q { a }`;\n",
+		"call form":     "\ngraphql(`query Q { a }`)",
+		"crlf":          "x;\r\ngql`query Q { a }`",
+		"back to back":  "gql`query A { a }`\ngql`query B { b }`",
+	} {
+		got := templateOps(t, "x.ts", src)
+		if len(got) == 0 {
+			t.Errorf("%s: no operation found", name)
+		}
+	}
+	wantOps(t, templateOps(t, "x.ts", "x;\n\ngql`query Q { a }`"), "QUERY a@3")
+	wantOps(t, templateOps(t, "x.ts", "gql`query A { a }`\ngql`query B { b }`"), "QUERY a@1", "QUERY b@2")
+}
