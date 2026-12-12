@@ -537,6 +537,10 @@ func structuralTargets(changed []string, rest ...[]string) []string {
 	return out
 }
 
+// memoReaderMaxBytes bounds the bodies memoReader holds: a resolve of a large batch must not keep every source
+// blob it read until it ends. Past the bound the cache is dropped and refilled (a read is then a git process).
+const memoReaderMaxBytes = 32 << 20
+
 // memoReader answers a path once per run: the resolve reads the same committed file for several rows of
 // evidence (its text, its blob), and each read of a commit is a git process. A commit's content does not change.
 func memoReader(read func(string) ([]byte, error)) func(string) ([]byte, error) {
@@ -545,12 +549,17 @@ func memoReader(read func(string) ([]byte, error)) func(string) ([]byte, error) 
 		err error
 	}
 	seen := map[string]answer{}
+	held := 0
 	return func(p string) ([]byte, error) {
 		if a, ok := seen[p]; ok {
 			return a.b, a.err
 		}
 		b, err := read(p)
+		if held+len(b) > memoReaderMaxBytes {
+			seen, held = map[string]answer{}, 0
+		}
 		seen[p] = answer{b, err}
+		held += len(b)
 		return b, err
 	}
 }

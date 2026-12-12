@@ -52,3 +52,21 @@ func TestStoredMountFacts_KeyedToTheCommitsBlob(t *testing.T) {
 		t.Errorf("storedMountFacts = %v, want the commit's one mount", got)
 	}
 }
+
+// the body cache of a structural run is bounded: past the limit it is dropped, answers stay right
+func TestMemoReader_IsBounded(t *testing.T) {
+	reads := 0
+	big := make([]byte, memoReaderMaxBytes/2+1)
+	read := func(p string) ([]byte, error) { reads++; return big, nil }
+	m := memoReader(read)
+	m("a")
+	m("a")
+	if reads != 1 {
+		t.Fatalf("reads = %d, want 1 (memoised)", reads)
+	}
+	m("b") // two bodies exceed the bound: the cache restarts
+	m("a")
+	if reads != 3 {
+		t.Errorf("reads = %d, want 3 (the cache must not hold more than its bound)", reads)
+	}
+}
