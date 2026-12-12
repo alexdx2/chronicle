@@ -322,6 +322,16 @@ calls:
     - {names: [request, Request, exchange], default: GET}
     - {names: [NewRequest], default: GET}
     - {names: [request, rawRequest, query, mutate], graphql: true, receiver_ctors: [GraphQLClient, ApolloClient, Client, GraphQLRequestClient]}
+  # Client GraphQL operations (graph/client_graphql.go): a document of operations is a call of the endpoint
+  # each root field names. doc_exts: files that are a document; code_exts + tags: documents written in a
+  # tagged template (gql`...`) or its call form (gql(`...`)). operations: the keyword -> the method of the
+  # endpoint a server resolver of that kind produces. skip_fields: root fields that are no endpoint.
+  graphql_documents:
+    tags: [gql, graphql]
+    doc_exts: [.graphql, .gql]
+    code_exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]
+    operations: {query: QUERY, mutation: MUTATION, subscription: SUBSCRIPTION}
+    skip_fields: [__typename, __schema, __type]
   url_keys: [url, uri, path, endpoint, href, target]
   method_keys: [method, verb, httpMethod, http_method]
   # A verb call with no address of its own, followed in the same statement by one of these

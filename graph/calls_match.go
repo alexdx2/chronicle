@@ -292,6 +292,9 @@ func (g *Graph) matchCallSites(files []fileFacts, idx map[string]int, seen map[s
 		if isNonCallSiteFile(p) {
 			continue
 		}
+		if !depsOnly {
+			files = g.clientOperationFacts(p, covered, files, idx, seen)
+		}
 		fs := g.callSites(p)
 		if fs.f == nil {
 			continue
@@ -902,6 +905,11 @@ func pathRunsOf(p string) []string {
 // request it describes. A fact matched to a site cites the site; otherwise
 // the live string that spells its path; otherwise what the fact brought.
 func (g *Graph) siteAnchor(filePath string, fact Fact, method, pathLit, sub, ctx string) (string, string, int) {
+	if fact.Kind == "calls_endpoint" && fact.Origin == callSiteOrigin && fact.Line > 0 && fact.EvidenceText != "" {
+		// a client GraphQL operation: the line of its root field, which the file holds as written (the
+		// endpoint's path is not a text of the file)
+		return fact.EvidenceText, "", fact.Line
+	}
 	fs := g.callSites(filePath)
 	if fs.f == nil {
 		// a language the call engine does not read: no site, but the claim may still say which line it is about

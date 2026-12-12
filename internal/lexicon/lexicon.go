@@ -289,6 +289,18 @@ type Calls struct {
 	NonClientReceivers []string            `yaml:"non_client_receivers"`
 	ClientWords        []string            `yaml:"client_words"`
 	ClientDecl         ClientDecl          `yaml:"client_decl"`
+	GraphQLDocuments   GraphQLDocuments    `yaml:"graphql_documents"`
+}
+
+// GraphQLDocuments is where client GraphQL operations are written: files that are a document, the
+// tags and extensions of the code that holds documents in templates, the operation keywords (each
+// with the method of the endpoint a resolver of that kind has) and the root fields that name no endpoint.
+type GraphQLDocuments struct {
+	Tags       []string          `yaml:"tags"`
+	DocExts    []string          `yaml:"doc_exts"`
+	CodeExts   []string          `yaml:"code_exts"`
+	Operations map[string]string `yaml:"operations"`
+	SkipFields []string          `yaml:"skip_fields"`
 }
 
 // ImportRule says how the import specifiers of the files with these

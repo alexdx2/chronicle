@@ -3,8 +3,8 @@ id: graphql
 language: graphql
 frameworks: [graphql]
 match:
-  exts: [.graphql, .gql, .ts, .cs, .go, .py]
+  exts: [.graphql, .gql, .ts, .tsx, .js, .jsx, .cs, .go, .py]
   always: [.graphql, .gql]
-  contains: ["@Resolver", "@Query", "@Mutation", "GraphQL", "type Query"]
+  contains: ["@Resolver", "@Query", "@Mutation", "GraphQL", "type Query", "gql`", "@apollo/client", "urql", "graphql-request"]
 sanitize:
   strip_handler_loopback_calls: true
