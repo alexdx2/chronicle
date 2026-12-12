@@ -281,7 +281,7 @@ func (g *Graph) StructuralRefresh(in StructuralInput) (*StructuralResult, error)
 	if len(extracted) > 0 || len(in.Deleted) > 0 {
 		// The commit being read is the source of record: a channel's file is
 		// classified from that commit's bytes, not from the working tree.
-		g.channelSourceReader = readFile
+		g.channelSourceReader = memoReader(readFile)
 		defer func() { g.channelSourceReader = nil }()
 		if in.ListFiles != nil {
 			if files, lerr := in.ListFiles(); lerr == nil {
@@ -529,4 +529,22 @@ func structuralTargets(changed []string, rest ...[]string) []string {
 		}
 	}
 	return out
+}
+
+// memoReader answers a path once per run: the resolve reads the same committed file for several rows of
+// evidence (its text, its blob), and each read of a commit is a git process. A commit's content does not change.
+func memoReader(read func(string) ([]byte, error)) func(string) ([]byte, error) {
+	type answer struct {
+		b   []byte
+		err error
+	}
+	seen := map[string]answer{}
+	return func(p string) ([]byte, error) {
+		if a, ok := seen[p]; ok {
+			return a.b, a.err
+		}
+		b, err := read(p)
+		seen[p] = answer{b, err}
+		return b, err
+	}
 }

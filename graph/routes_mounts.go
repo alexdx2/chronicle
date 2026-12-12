@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"github.com/alexdx2/chronicle-core/store"
@@ -1614,7 +1615,7 @@ func (g *Graph) storedMountFacts(domainKey string, inResolve map[string]bool) []
 	var out []mountFact
 	for _, p := range paths {
 		r := newest[p]
-		if blob, err := g.currentBlob(p); err != nil || blob != r.BlobSHA {
+		if blob, err := gitutil.FileBlobSHA(ProjectRoot(), p); err != nil || blob != r.BlobSHA {
 			continue
 		}
 		var facts []Fact
