@@ -233,3 +233,44 @@ func TestStructuralRefresh_UnnamedBuilderKeepsFieldEvidenceThroughReplacement(t 
 		t.Errorf("the EXPOSES_ENDPOINT edge of /current is gone: %+v", edges)
 	}
 }
+
+// A caller file that also declares a field through an aliased builder the index cannot name (two files bear
+// the alias): what hangs on the unnamed builder stands, but the call derived from the client operation the
+// file uses is judged by the document alone, and follows it when the document changes.
+func TestStructuralRefresh_UnnamedBuilderDoesNotKeepAnObsoleteClientCall(t *testing.T) {
+	g, s, f := srSetup(t)
+	app := "import { ShopDocument } from './gen';\nimport { builder } from '@/graphql/builder';\n" +
+		"export function P() { return useQuery(ShopDocument); }\n" +
+		"builder.queryField('own', (t) => t.field({}));\n"
+	f.content = map[string]string{
+		"src/graphql/builder.ts":     sdBuilder,
+		"lib/src/graphql/builder.ts": sdBuilder,
+		"src/app.ts":                 app,
+		"src/ops.graphql":            "query Shop { current { id } }\n",
+		"srv/fields.ts":              "import { builder } from './builder';\nbuilder.queryField('current', (t) => t.field({}));\nbuilder.queryField('other', (t) => t.field({}));\n",
+		"srv/builder.ts":             sdBuilder,
+	}
+	first := srInput(f, "head-1", "src/graphql/builder.ts", "lib/src/graphql/builder.ts", "src/app.ts", "src/ops.graphql", "srv/fields.ts", "srv/builder.ts")
+	first.ListFiles = sdFiles(f)
+	srRun(t, g, first)
+	calls := func() []string {
+		var out []string
+		edges, _ := s.ListEdges(store.EdgeFilter{EdgeType: "CALLS_ENDPOINT"})
+		for _, e := range edges {
+			if e.Active && e.FromNodeKey == "code:provider:"+srDomain+":src/app" {
+				out = append(out, e.ToNodeKey)
+			}
+		}
+		return out
+	}
+	if got := calls(); len(got) != 1 || got[0] != "contract:endpoint:"+srDomain+":query:/current" {
+		t.Fatalf("after the first run the caller's calls = %v, want /current", got)
+	}
+	f.content["src/ops.graphql"] = "query Shop { other { id } }\n"
+	in := srInput(f, "head-2", "src/ops.graphql")
+	in.ListFiles = sdFiles(f)
+	srRun(t, g, in)
+	if got := calls(); len(got) != 1 || got[0] != "contract:endpoint:"+srDomain+":query:/other" {
+		t.Errorf("after the document changed the caller's calls = %v, want only /other", got)
+	}
+}

@@ -998,18 +998,25 @@ func (g *Graph) withdrawStaleClientOpUses(domainKey string, revisionID int64, fi
 	var stale []int64
 	touched := map[string]bool{}
 	for _, r := range rows {
-		if !examined[r.FilePath] || keep[r.FilePath] {
-			// a file whose fields hang on an import this resolve could not name keeps its rows, also through
-			// the replacement a structural run makes of what the file asserts
-			if keep[r.FilePath] && g.det != nil {
-				g.det.evidenceByFile[r.FilePath] = append(g.det.evidenceByFile[r.FilePath], r.EvidenceID)
-			}
+		if !examined[r.FilePath] {
 			continue
 		}
 		var a struct {
 			Derived string `json:"derived"`
 		}
-		if json.Unmarshal([]byte(r.Assertion), &a) != nil || current[r.FilePath+"\x00"+itoa(r.LineStart)+"\x00"+a.Derived] {
+		if json.Unmarshal([]byte(r.Assertion), &a) != nil {
+			continue
+		}
+		if keep[r.FilePath] && strings.HasPrefix(a.Derived, gqlFieldReason) {
+			// a file whose fields hang on an import this resolve could not name keeps those field rows, also
+			// through the replacement a structural run makes of what the file asserts; the rows derived from
+			// the use of a client operation are still judged
+			if g.det != nil {
+				g.det.evidenceByFile[r.FilePath] = append(g.det.evidenceByFile[r.FilePath], r.EvidenceID)
+			}
+			continue
+		}
+		if current[r.FilePath+"\x00"+itoa(r.LineStart)+"\x00"+a.Derived] {
 			continue
 		}
 		stale = append(stale, r.EvidenceID)
