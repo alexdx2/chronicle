@@ -103,3 +103,17 @@ func TestServerGraphQL_ShadowingArrowStopsAtItsArgument(t *testing.T) {
 		"  },\n})\n",
 		"QUERY /own @4", "QUERY /own2 @5")
 }
+
+// a wrapper that calls `iterator.return(builder)` (a method) and then returns something else gives no builder
+func TestServerGraphQL_MethodNamedReturnIsNoWrapperReturn(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/a.ts": "import { builder } from './builder';\n" +
+			"function wrap(b) { iterator.return(b); return mock; }\n" +
+			"const m = wrap(builder);\nm.queryField('phantomField', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	if got, _ := sbFields(g, "src/graphql/a.ts"); got != "" {
+		t.Errorf("fields %q, want none: `iterator.return(b)` is no return of the builder", got)
+	}
+}

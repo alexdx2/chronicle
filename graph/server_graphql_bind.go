@@ -357,8 +357,8 @@ func returnsFirstParam(src, name string) bool {
 		}
 		// the returns of the body itself: each runs to the end of its own expression
 		body := blankNestedFunctions(rest[1:end])
-		for _, loc := range wrapperReturnRe.FindAllStringIndex(body, -1) {
-			expr := body[loc[1]:]
+		for _, end := range returnStatementEnds(body) {
+			expr := body[end:]
 			if isOwn(expr[:exprEnd(expr)]) {
 				return true
 			}
@@ -368,7 +368,23 @@ func returnsFirstParam(src, name string) bool {
 	return isOwn(rest[:exprEnd(rest)])
 }
 
-var wrapperReturnRe = regexp.MustCompile(`\breturn\b`)
+// returnStatementEnds lists, for each `return` statement of a body (live text), the offset just after the
+// keyword. It reads lexer tokens: a `return` that follows `.` or `?.` is a property name (`it.return(x)`),
+// not a statement.
+func returnStatementEnds(body string) []int {
+	toks := lexis.ScanLex("body.ts", []byte(body), nil).Toks
+	var out []int
+	for i, t := range toks {
+		if t.Kind != lexis.Ident || t.Text != "return" {
+			continue
+		}
+		if i > 0 && (toks[i-1].Kind == lexis.Punct && toks[i-1].Text == "." || toks[i-1].Kind == lexis.Op && toks[i-1].Text == "?.") {
+			continue
+		}
+		out = append(out, t.End)
+	}
+	return out
+}
 
 // exprEnd is the offset where the expression that starts at the beginning of s ends: at a `,` or `;` or a line
 // break outside every bracket, or at the bracket that closes what the expression sits in. s is live text
@@ -405,19 +421,13 @@ func unwrapParens(e string) string {
 }
 
 // blankNestedFunctions blanks the bodies of the functions declared inside a body (declarations, arrows, methods
-// of an object literal), so what is left holds only the returns of the function itself.
+// of an object literal), so what is left holds only the returns of the function itself. Heads are read with
+// balanced parentheses, so a default value that calls (`init(x = fn()) {`) does not hide a method.
 func blankNestedFunctions(body string) string {
 	b := []byte(body)
-	for _, loc := range blankFnRe.FindAllStringSubmatchIndex(body, -1) {
-		if loc[2] >= 0 && controlKeywords[body[loc[2]:loc[3]]] {
-			continue // `if (x) {`, `while (y) {`: control flow, its returns are the function's
-		}
-		var start int
-		if loc[2] >= 0 { // the head of a method ends with the brace that opens its body
-			start = loc[1] - 1
-		} else {
-			start = len(body) - len(strings.TrimLeft(body[loc[1]:], " \t\r\n"))
-		}
+	blankBody := func(at int) {
+		rest := body[at:]
+		start := len(body) - len(strings.TrimLeft(rest, " \t\r\n"))
 		end := len(body)
 		if start < len(body) && body[start] == '{' {
 			if e := bracketEnd(body[start:], 0, '{', '}'); e >= 0 {
@@ -432,14 +442,81 @@ func blankNestedFunctions(body string) string {
 			}
 		}
 	}
+	// `x => ..`, `async x => ..`
+	for _, loc := range blankFnRe.FindAllStringIndex(body, -1) {
+		blankBody(loc[1])
+	}
+	// a parenthesised head: `function f(..) {`, `(..) =>`, a method `name(..) {`
+	for p := 0; p < len(body); p++ {
+		if body[p] != '(' {
+			continue
+		}
+		cl := bracketEnd(body, p, '(', ')')
+		if cl < 0 {
+			continue
+		}
+		after := strings.TrimLeft(body[cl+1:], " \t\r\n")
+		at := len(body) - len(after)
+		if strings.HasPrefix(after, ":") { // a return type
+			if i := strings.IndexAny(after[1:], "{=;()"); i >= 0 {
+				at += 1 + i
+				after = body[at:]
+			}
+		}
+		if strings.HasPrefix(after, "=>") {
+			blankBody(at + 2)
+			continue
+		}
+		if !strings.HasPrefix(after, "{") {
+			continue
+		}
+		word, wordStart := identBefore(body, p)
+		if word == "" {
+			continue
+		}
+		if word == "function" {
+			blankBody(at)
+			continue
+		}
+		if controlKeywords[word] && (word != "await" || wordBefore(body, wordStart) == "for") {
+			continue // `if (x) {`, `while (y) {`: control flow, its returns are the function's
+		}
+		blankBody(at) // the method of an object literal or class
+	}
 	return string(b)
 }
 
+// identBefore is the identifier that ends right before offset p (blanks allowed between), with its start.
+func identBefore(s string, p int) (string, int) {
+	e := p
+	for e > 0 && (s[e-1] == ' ' || s[e-1] == '\t' || s[e-1] == '\r' || s[e-1] == '\n') {
+		e--
+	}
+	st := e
+	for st > 0 && isIdentChar(s[st-1]) {
+		st--
+	}
+	if st == e || s[st] >= '0' && s[st] <= '9' {
+		return "", st
+	}
+	return s[st:e], st
+}
+
+func wordBefore(s string, p int) string {
+	w, _ := identBefore(s, p)
+	return w
+}
+
+func isIdentChar(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// controlKeywords head a parenthesised condition whose block is not a function. `await` is control flow only
+// in `for await (..) {`; an object method may be called `await`.
 var controlKeywords = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "with": true, "await": true}
 
-// blankFnRe: a function head whose body follows: `function name(..)`, `(..) =>`, `param =>`, and the method of an
-// object literal (`name(..) {`; group 1 is its name, so control flow can be told from it).
-var blankFnRe = regexp.MustCompile(`\bfunction\s*\*?\s*[\w$]*\s*(?:<[^>(]*>)?\s*\([^()]*\)\s*(?::[^{=;]*)?|\([^()]*\)\s*(?::[^{=;()]*)?=>|(?:^|[^\w$.])[A-Za-z_$][\w$]*\s*=>|\b([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*(?::[^{=;()]*)?\{`)
+// blankFnRe: the single-parameter arrow, `param =>` and `async param =>`.
+var blankFnRe = regexp.MustCompile(`(?:^|[^\w$.])[A-Za-z_$][\w$]*\s*=>`)
 
 // bracketEnd returns the offset of the bracket closing the one at open, -1 when there is none.
 func bracketEnd(s string, open int, o, c byte) int {
