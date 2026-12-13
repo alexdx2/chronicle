@@ -56,6 +56,16 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 		return nil, fmt.Errorf("VerifyFileEvidence: %w", err)
 	}
 
+	// Nothing to verify: the obligation is met without opening the file (a sweep names every tracked file, and
+	// most of them have no evidence; reading each one is a git process apiece).
+	if len(evidence) == 0 {
+		result := &VerifyFileResult{File: filePath, VerifierID: "mixed", VerifierVersion: "v1"}
+		g.recordVerificationRun(revisionID, domainKey, filePath, "mixed", "v1", "succeeded", result.Summary, startedAt)
+		g.SatisfyFileObligation(revisionID, filePath)
+		result.ObligationSatisfied = true
+		return result, nil
+	}
+
 	// Read file content. Evidence paths are repository-relative: the project
 	// root says which tree they are in, not the process's working directory.
 	var content []byte
