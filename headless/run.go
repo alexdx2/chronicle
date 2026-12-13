@@ -138,6 +138,10 @@ type RunResult struct {
 		Edges int64 `json:"edges"`
 		Nodes int64 `json:"nodes"`
 	} `json:"retired"`
+	// Standing counts the rows of earlier readings that a file read again
+	// under the same instructions did not restate and that the file as it is
+	// now still bears out (graph.StandingReadings): they were kept, not retired.
+	Standing    int                   `json:"standing_rows"`
 	Finalize    *graph.FinalizeResult `json:"finalize"`
 	Limitations []string              `json:"limitations"`
 	// ReplayHashMisses and PromptSHAMismatch are set only when the backend
@@ -203,6 +207,10 @@ func truncate(s string, n int) string {
 // Run extracts Files with the LLM backend through the scan pipeline: claim a
 // revision, discover, check out obligations, write outbox artifacts, commit,
 // resolve and finalize.
+// modelExtractorID is the extractor identity of a model reading: its coverage
+// rows and its evidence rows carry it.
+const modelExtractorID = "chronicle-scan"
+
 func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if in.G == nil || in.Backend == nil || in.Manifest == nil {
 		return nil, fmt.Errorf("headless: Run needs a graph, a backend and a manifest")
@@ -274,7 +282,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	}
 	covered := map[string]store.CoverageRow{}
 	for _, c := range coverage {
-		if c.ExtractorID == "chronicle-scan" {
+		if c.ExtractorID == modelExtractorID {
 			covered[c.FilePath] = c
 		}
 	}
@@ -342,7 +350,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			}
 			blob, _ := gitutil.FileBlobSHA(in.RepoRoot, f.Path)
 			if err := st.UpsertCoverage(store.CoverageRow{
-				DomainKey: in.Domain, FilePath: f.Path, ExtractorID: "chronicle-scan",
+				DomainKey: in.Domain, FilePath: f.Path, ExtractorID: modelExtractorID,
 				ExtractorVersion: versionFor(f.Path),
 				Status:           status, BlobSHA: blob,
 			}); err != nil {
@@ -352,7 +360,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		// A forced attempt can fail at the same blob as a previous reading.
 		// Remove that coverage so the next run still retries the file.
 		for _, domain := range []string{in.Domain, ""} {
-			if err := st.DeleteCoverageOf(domain, "chronicle-scan", failed); err != nil {
+			if err := st.DeleteCoverageOf(domain, modelExtractorID, failed); err != nil {
 				return fmt.Errorf("headless: clear failed coverage: %w", err)
 			}
 		}
@@ -481,7 +489,25 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	// on the manifests the model also reads and replaces them itself when it
 	// runs (WriteDepsExtractions); `chronicle extract` does not run it, so a
 	// manifest read as a neighbour would lose its service and dependencies.
-	if _, _, _, err := st.MarkEvidenceStaleByFilesExcept(reread, []string{graph.DepsExtractorID}); err != nil {
+	// A file read again under the instructions of its earlier reading is a
+	// second sample of the same question: what the new answer leaves out and
+	// the file as it is now still bears out stays (graph.StandingReadings).
+	// Only new instructions, or code that no longer holds the cited text,
+	// withdraw a fact the new answer does not restate.
+	var same []string
+	for _, f := range reread {
+		if prev, ok := covered[f]; ok && store.IsModelReadingStatus(prev.Status) && prev.ExtractorVersion == versionFor(f) {
+			same = append(same, f)
+		}
+	}
+	standing, err := g.StandingReadings(same, modelExtractorID, func(path string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(in.RepoRoot, filepath.FromSlash(path)))
+	})
+	if err != nil {
+		return nil, fmt.Errorf("headless: earlier readings still standing: %w", err)
+	}
+	res.Standing = len(standing)
+	if _, _, _, err := st.MarkEvidenceStaleByFilesKeeping(reread, []string{graph.DepsExtractorID}, standing); err != nil {
 		return nil, fmt.Errorf("headless: mark previous evidence stale: %w", err)
 	}
 	if res.Resolve, err = g.ResolveExtractionsWithOptions(in.Domain, rev, graph.ResolveOptions{AllowDegraded: true, IncludeDevDeps: includeDev}); err != nil {

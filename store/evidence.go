@@ -685,6 +685,28 @@ func (s *Store) ListReverifiableEvidenceByFile(filePath string) ([]EvidenceRow, 
 		append([]any{filePath}, ownedArgs...)...)
 }
 
+// ListLiveEvidenceOfExtractor lists the live rows (valid or revalidated,
+// positive, not refuted by a verifier) that extractorID wrote from files: the
+// candidates a re-read can find still standing (graph.StandingReadings).
+func (s *Store) ListLiveEvidenceOfExtractor(files []string, extractorID string) ([]EvidenceRow, error) {
+	var out []EvidenceRow
+	for _, part := range chunkStrings(files, sqlVarChunk) {
+		args := make([]any, 0, len(part)+1)
+		for _, f := range part {
+			args = append(args, f)
+		}
+		args = append(args, extractorID)
+		rows, err := s.queryEvidenceArgs(`e.file_path IN (`+placeholderList(len(part))+`)
+			AND e.extractor_id = ? AND e.evidence_status IN ('valid','revalidated')
+			AND e.evidence_polarity = 'positive' AND COALESCE(e.verification_status,'') <> 'rejected'`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("ListLiveEvidenceOfExtractor: %w", err)
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
+}
+
 // UpdateEvidenceVerification updates an evidence row after mechanical verification.
 func (s *Store) UpdateEvidenceVerification(evidenceID int64, status, verificationStatus, verificationReason string, lineStart, lineEnd int, revisionID int64) error {
 	// Resolve identity + owner for journaling (and uid backfill for legacy rows).
@@ -882,15 +904,26 @@ func (s *Store) MarkEvidenceStaleByFiles(filePaths []string) (staleCount int64, 
 // reading's to withdraw (the model reads package.json and states nothing about
 // dependencies: the dependency pass's rows there stay).
 func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []string) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+	return s.MarkEvidenceStaleByFilesKeeping(filePaths, keepExtractorIDs, nil)
+}
+
+// MarkEvidenceStaleByFilesKeeping is MarkEvidenceStaleByFilesExcept that also
+// leaves the rows keepEvidenceIDs as they are: rows of an earlier reading that
+// the file as it is now still bears out (graph.StandingReadings).
+func (s *Store) MarkEvidenceStaleByFilesKeeping(filePaths, keepExtractorIDs []string, keepEvidenceIDs []int64) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 	if len(filePaths) == 0 {
 		return 0, nil, nil, nil
 	}
 	// SQLite binds a bounded number of variables per statement: the list goes in
 	// chunks, all in one transaction.
+	keep := make(map[int64]bool, len(keepEvidenceIDs))
+	for _, id := range keepEvidenceIDs {
+		keep[id] = true
+	}
 	run := func(tx *Store) error {
 		seenE, seenN := map[int64]bool{}, map[int64]bool{}
 		for _, part := range chunkStrings(filePaths, sqlVarChunk) {
-			c, es, ns, e := tx.markEvidenceStaleByFilesChunk(part, keepExtractorIDs)
+			c, es, ns, e := tx.markEvidenceStaleByFilesChunk(part, keepExtractorIDs, keep)
 			staleCount += c
 			if e != nil {
 				return e
@@ -921,7 +954,7 @@ func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []str
 	return staleCount, affectedEdgeIDs, affectedNodeIDs, nil
 }
 
-func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []string) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []string, keepIDs map[int64]bool) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 
 	// Build placeholders.
 	placeholders := ""
@@ -984,6 +1017,9 @@ func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []stri
 			selRows.Close()
 			return 0, nil, nil, fmt.Errorf("MarkEvidenceStaleByFiles select scan: %w", err)
 		}
+		if keepIDs[sub.id] {
+			continue
+		}
 		subjects = append(subjects, sub)
 	}
 	if err := selRows.Err(); err != nil {
@@ -992,15 +1028,24 @@ func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []stri
 	}
 	selRows.Close()
 
-	// Mark stale.
-	updQ := `UPDATE graph_evidence SET evidence_status='stale'
-		WHERE file_path IN (` + placeholders + `)
-		AND evidence_status IN ('valid','revalidated')` + skipOwnedBare
-	res, err := s.db.Exec(updQ, fileAndOwnedArgs...)
-	if err != nil {
-		return 0, nil, nil, fmt.Errorf("MarkEvidenceStaleByFiles update: %w", err)
+	// Mark stale: exactly the rows selected above, so a kept row stays as it is.
+	ids := make([]int64, len(subjects))
+	for i, sub := range subjects {
+		ids[i] = sub.id
 	}
-	staleCount, _ = res.RowsAffected()
+	for _, part := range chunkInt64s(ids, sqlVarChunk) {
+		updArgs := make([]any, len(part))
+		for i, id := range part {
+			updArgs[i] = id
+		}
+		res, err := s.db.Exec(`UPDATE graph_evidence SET evidence_status='stale'
+			WHERE evidence_id IN (`+placeholderList(len(part))+`) AND evidence_status IN ('valid','revalidated')`, updArgs...)
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("MarkEvidenceStaleByFiles update: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		staleCount += n
+	}
 
 	// Journal one evidence_status per transitioned row (backfilling legacy NULL uids).
 	for _, sub := range subjects {
