@@ -117,3 +117,40 @@ func TestServerGraphQL_MethodNamedReturnIsNoWrapperReturn(t *testing.T) {
 		t.Errorf("fields %q, want none: `iterator.return(b)` is no return of the builder", got)
 	}
 }
+
+// a baseUrl import (`src/graphql/wrapper`) of a file that is gone is a deleted wrapper, not a package
+func TestServerGraphQL_WrapperFromADeletedRootedPathIsNoBuilder(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/a.ts": "import { builder } from './builder';\nimport { wrap } from 'src/graphql/wrapper';\n" +
+			"const b = wrap(builder);\nb.queryField('wrapped', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/a.ts"}}
+	if got, unknown := sbFields(g, "src/graphql/a.ts"); got != "" || unknown {
+		t.Errorf("fields %q unknown %v, want none (the wrapper file is gone)", got, unknown)
+	}
+}
+
+// the commit has the relative builder and it cannot be read: unknown, not absent
+func TestServerGraphQL_UnreadableRelativeBuilderIsUnknown(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/fields.ts": "import { builder } from './builder';\nbuilder.queryField('kept', (t) => t.field({}));\n",
+	})
+	g, _ := newTwinGraph(t)
+	g.commitBlobs = func(p string) (string, bool) { return "blob", p == "src/graphql/builder.ts" || p == "src/graphql/fields.ts" }
+	if got, unknown := sbFields(g, "src/graphql/fields.ts"); got != "" || !unknown {
+		t.Errorf("fields %q unknown %v, want none and unknown", got, unknown)
+	}
+	g2, _ := newTwinGraph(t) // not in the commit either: absent
+	if _, unknown := sbFields(g2, "src/graphql/fields.ts"); unknown {
+		t.Errorf("a builder the commit does not have was taken for unknown")
+	}
+}
+
+func TestServerGraphQL_ArrowSpanSkipsTypeArguments(t *testing.T) {
+	sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n"+
+		"    register([(t) => pass<A, B>(t.field('inner', {})), t.field('own', {})])\n"+
+		"  },\n})\n",
+		"QUERY /own @4")
+}

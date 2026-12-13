@@ -262,6 +262,8 @@ func (g *Graph) wrapperKeepsBuilder(file string, f *lexis.File, callee string) (
 				return false, false // a relative path no file bears: the wrapper is gone
 			case g.isRepoAlias(file, imp.Path):
 				return false, unk // a repository alias: without an index it is not known, with one the file is gone
+			case g.importIndexOf().RootedLocal(file, imp.Path):
+				return false, false // a path from a root of the repository (a baseUrl import): the file is gone
 			}
 			return true, false // a package of an ecosystem, which the scan does not read
 		}
@@ -400,6 +402,11 @@ func exprEnd(s string) int {
 				return i
 			}
 			depth--
+		case '<':
+			// the type arguments of a call (`pass<A, B>(x)`) are no list of their own
+			if e := typeArgsEnd(s, i); e > 0 {
+				i = e
+			}
 		case ',', ';', '\n':
 			if depth == 0 {
 				return i
@@ -407,6 +414,34 @@ func exprEnd(s string) int {
 		}
 	}
 	return len(s)
+}
+
+// typeArgsEnd is the offset of the `>` that closes the type arguments opened by the `<` at i, or 0 when the
+// `<` is no such opening: it must follow an identifier, hold only what a type is written with, and be followed
+// by the `(` of the call it types. A comparison (`a < b`) is none of these.
+func typeArgsEnd(s string, i int) int {
+	if i == 0 || !isIdentChar(s[i-1]) {
+		return 0
+	}
+	depth := 0
+	for k := i; k < len(s); k++ {
+		switch c := s[k]; {
+		case c == '<':
+			depth++
+		case c == '>':
+			depth--
+			if depth == 0 {
+				if rest := strings.TrimLeft(s[k+1:], " \t"); strings.HasPrefix(rest, "(") {
+					return k
+				}
+				return 0
+			}
+		case isIdentChar(c), c == ' ', c == '\t', c == ',', c == '.', c == '[', c == ']', c == '|', c == '&', c == '?', c == ':', c == '{', c == '}', c == '\n':
+		default:
+			return 0
+		}
+	}
+	return 0
 }
 
 // unwrapParens removes the parentheses that wrap the whole of an expression: `((builder))` is `builder`.
@@ -593,6 +628,9 @@ func (g *Graph) resolveImportedFile(from, spec string) (file string, unknown boo
 			cand := base + ext
 			if src, ok := g.readSourceForConfig(cand); ok && src != "" && path.Ext(cand) != "" {
 				return cand, false
+			} else if !ok && path.Ext(cand) != "" && g.inCommit(cand) {
+				// the commit has the file and it cannot be read: nothing is known of what it exports
+				return "", true
 			}
 		}
 		return "", false
@@ -608,6 +646,15 @@ func (g *Graph) resolveImportedFile(from, spec string) (file string, unknown boo
 		return r[0], false
 	}
 	return "", true
+}
+
+// inCommit says the commit being scanned holds the file (only a structural run knows its commit's tree).
+func (g *Graph) inCommit(file string) bool {
+	if g.commitBlobs == nil {
+		return false
+	}
+	_, ok := g.commitBlobs(file)
+	return ok
 }
 
 // importIndexOf is the index imports are resolved by: the config table's, else the one the structural phase
