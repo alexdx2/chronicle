@@ -365,3 +365,18 @@ func TestPublicationMapAgreesWithResolveVersion(t *testing.T) {
 		t.Errorf("c1 must resolve through the remote twin first, got %s", pm[c1].Ref)
 	}
 }
+
+func TestSignedRescanSupersedesIncludedHead(t *testing.T) {
+	key, signer := sshKeyT(t, "ci@test")
+	repo := initGitRepoT(t)
+	setOriginDefaultT(t, repo, "publishers:\n  allowed_signers: |\n    "+signer+"\n")
+	sha := codeCommitT(t, repo, "f", "1", "c1")
+	old, m := graphFilesT(t, 1, "HEAD")
+	next, _ := graphFilesT(t, 2, "REBUILT")
+	publishT(t, repo, HeadRefPrefix+sha, sha, "merge-request/1", "", old, m, false)
+	forced := publishT(t, repo, ChainRefPrefix+"main", sha, "main", key, next, m, true)
+	v, err := ResolveVersionWith(repo, sha, ResolveOptions{IncludeHeads: []string{sha}})
+	if err != nil || v.Commit != forced || v.Signature != SigGood || v.Source != "chain" {
+		t.Fatalf("expected signed replacement: %+v %v", v, err)
+	}
+}

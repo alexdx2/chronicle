@@ -1291,8 +1291,17 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		// Non-relative (bare) imports fall through to the alias / stem path below.
 		var toNodeKey string
 		var toID int64
-		if strings.HasPrefix(fact.To, "./") || strings.HasPrefix(fact.To, "../") {
+		directory := fact.To == "." || fact.To == ".." || fact.To == "./" || fact.To == "../"
+		if directory || strings.HasPrefix(fact.To, "./") || strings.HasPrefix(fact.To, "../") {
 			resolvedPath := filepath.Join(filepath.Dir(filePath), fact.To)
+			// Dot specifiers name directories, never provider names. Only
+			// resolve an index that the graph has actually seen.
+			if directory {
+				if importEcosystemOfFile(filePath) != "npm" || !filepath.IsLocal(resolvedPath) {
+					return g.skipCode(counts, CodeUnresolved, "unsupported directory import")
+				}
+				resolvedPath = filepath.Join(resolvedPath, "index")
+			}
 			resolvedPath = strings.ReplaceAll(resolvedPath, "\\", "/")
 			// Strip known extensions so the key matches path-keyed nodes.
 			for _, ext := range []string{".ts", ".tsx", ".js", ".jsx"} {
@@ -1304,6 +1313,9 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			// A file this resolve did not read is still a file the graph may
 			// know: by a stored reading, or by the node that stands for it.
 			targetFile := g.knownFile(domainKey, resolvedPath)
+			if directory && targetFile == "" {
+				return g.skipCode(counts, CodeUnresolved, "directory import has no known index")
+			}
 
 			// The node of that file, whatever its type (file_node.go). The
 			// class name suggests a type only when nothing states one and the

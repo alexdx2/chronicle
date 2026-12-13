@@ -57,7 +57,7 @@ func ResolveVersion(repoRoot, rev string) (GraphVersion, error) {
 //  2. `git rev-list --topo-order rev` gives every ancestor a position;
 //  3. unverified publications whose code sha is an ancestor become candidates,
 //     ordered by (position, ref order, distance from the tip); a requested
-//     head beats the chains for its own sha;
+//     head wins for its SHA unless a verified signed rescan replaces it;
 //  4. the verifier is loaded and candidates are walked in order: heads are
 //     accepted as is, chain candidates are signature-checked in VerifySigned
 //     mode and the first trusted one wins;
@@ -149,19 +149,38 @@ func ResolveVersionWith(repoRoot, rev string, opt ResolveOptions) (GraphVersion,
 		defer loaded.Close()
 		v = loaded
 	}
+	// Hold an included head only until the first trusted chain for
+	// this same SHA. Older replacements cannot outrank newer publications.
+	var head *Publication
 	for _, c := range cands {
 		p := c.p
-		if !c.head && v.Mode == VerifySigned {
+		if head != nil && head.CodeSha != p.CodeSha {
+			return versionFromPublication(repoRoot, *head)
+		}
+		if c.head {
+			if v.Mode != VerifySigned {
+				return versionFromPublication(repoRoot, p)
+			}
+			head = &p
+			continue
+		}
+		if v.Mode == VerifySigned {
 			code, err := runGit(repoRoot, append(v.GitArgs(), "log", "-1", "--format=%G?", "--end-of-options", p.Commit)...)
 			if err != nil {
 				return GraphVersion{}, fmt.Errorf("snapshot: ResolveVersion: verify %s: %w", p.Commit, err)
 			}
 			p.Signature = signatureFromCode(strings.TrimSpace(code))
 		}
-		if !c.head && !v.Trusted(p) {
+		if !v.Trusted(p) {
 			continue
 		}
+		if head != nil && !p.Force {
+			return versionFromPublication(repoRoot, *head)
+		}
 		return versionFromPublication(repoRoot, p)
+	}
+	if head != nil {
+		return versionFromPublication(repoRoot, *head)
 	}
 	return resolveInTree(repoRoot, rev)
 }
@@ -183,7 +202,8 @@ func existingHeadRefs(repoRoot string, shas []string) map[string][]string {
 
 // PublicationMap builds code sha → winning publication. Within one ref the
 // publication closest to the tip wins; across refs, a requested head beats
-// any chain (it describes exactly that sha); among chains the first ref in
+// ordinary chains. A verified forced chain replaces the old MR snapshot.
+// Among chains the first ref in
 // ChainRefs order wins (remote twins before local). Warnings list skipped
 // commits: malformed trailers, and — in VerifySigned mode — unsigned or
 // foreign-signed commits.
@@ -226,6 +246,9 @@ func PublicationMap(repoRoot string, opt ResolveOptions) (map[string]Publication
 		}
 	}
 	for _, sha := range opt.IncludeHeads {
+		if chain := result[sha]; chain.Force && chain.Signature == SigGood {
+			continue
+		}
 		local, remote := HeadRef(sha)
 		for _, ref := range []string{remote, local} {
 			if _, err := runGit(repoRoot, "rev-parse", "--verify", "-q", "--end-of-options", ref); err != nil {
@@ -239,7 +262,7 @@ func PublicationMap(repoRoot string, opt ResolveOptions) (map[string]Publication
 			if len(pubs) > 0 && pubs[0].CodeSha == sha {
 				p := pubs[0]
 				p.Signature = SigUnchecked
-				result[sha] = p // own head beats the chain
+				result[sha] = p
 				break
 			}
 		}
