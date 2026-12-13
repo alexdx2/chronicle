@@ -1,121 +1,62 @@
 package scan
 
 import (
-	"bufio"
 	"fmt"
-	"io"
+	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/alexdx2/chronicle-core/gitdiff"
 )
 
-// pinnedReader reads files of one commit through a single `git cat-file --batch` process, started on the
-// first read: a sweep that names thousands of files would otherwise start a git process for each. A file
-// read without an error is never nil (an empty file is empty, not unreadable). Anything the batch cannot
-// answer (a path with a line break, a process that failed) is read the one-shot way.
+// pinnedReader reads files of one commit. The commit's tree is listed once (`git ls-tree -r -z -l`), which
+// says which paths exist and what their blob ids are; each file that is actually read is one short-lived
+// `git cat-file blob <oid>`. Presence is never taken from parsing git's answer, and no process outlives a
+// read. A file read without an error is never nil (an empty file is empty, not unreadable).
 type pinnedReader struct {
 	gitDir, rev string
-
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
-	failed bool
+	tree        func() (map[string]treeEntry, error)
 }
 
 func newPinnedReader(gitDir, rev string) *pinnedReader {
-	return &pinnedReader{gitDir: gitDir, rev: rev}
+	return &pinnedReader{gitDir: gitDir, rev: rev, tree: sync.OnceValues(func() (map[string]treeEntry, error) { return treeAtCommit(gitDir, rev) })}
 }
 
 func (r *pinnedReader) Read(rel string) ([]byte, error) {
-	b, err, ok := r.batch(rel)
-	if !ok {
-		b, err = gitdiff.Show(r.gitDir, r.rev, rel)
+	tree, err := r.tree()
+	if err != nil {
+		return nil, err
 	}
-	if err == nil && b == nil {
+	ent, ok := tree[rel]
+	if !ok {
+		return nil, fmt.Errorf("git show %s:%s: not in the commit", r.rev, rel)
+	}
+	args := []string{"cat-file", "blob", ent.blob}
+	if r.gitDir != "" {
+		args = append([]string{"-C", r.gitDir}, args...)
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Env = cleanGitEnv(os.Environ())
+	b, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file %s:%s: %w", r.rev, rel, err)
+	}
+	if b == nil {
 		b = []byte{}
 	}
-	return b, err
+	return b, nil
 }
 
-// batch answers ok=false when the batch process cannot be used for this read.
-func (r *pinnedReader) batch(rel string) (data []byte, err error, ok bool) {
-	if strings.ContainsAny(rel, "\n\x00") {
-		return nil, nil, false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.failed {
-		return nil, nil, false
-	}
-	if r.cmd == nil {
-		args := []string{"cat-file", "--batch"}
-		if r.gitDir != "" {
-			args = append([]string{"-C", r.gitDir}, args...)
+// Close is kept for the callers' defer; nothing is held open.
+func (r *pinnedReader) Close() {}
+
+// cleanGitEnv drops the tracing switches: a trace written to stdout would be taken for file content.
+func cleanGitEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_TRACE") {
+			continue
 		}
-		cmd := exec.Command("git", args...)
-		in, ierr := cmd.StdinPipe()
-		out, oerr := cmd.StdoutPipe()
-		if ierr != nil || oerr != nil || cmd.Start() != nil {
-			r.failed = true
-			return nil, nil, false
-		}
-		r.cmd, r.in, r.out = cmd, in, bufio.NewReaderSize(out, 1<<20)
+		out = append(out, kv)
 	}
-	if _, werr := io.WriteString(r.in, r.rev+":"+rel+"\n"); werr != nil {
-		r.fail()
-		return nil, nil, false
-	}
-	header, herr := r.out.ReadString('\n')
-	if herr != nil {
-		r.fail()
-		return nil, nil, false
-	}
-	fields := strings.Fields(header)
-	if len(fields) == 2 && fields[1] == "missing" {
-		return nil, fmt.Errorf("git show %s:%s: not in the commit", r.rev, rel), true
-	}
-	if len(fields) != 3 {
-		r.fail()
-		return nil, nil, false
-	}
-	size, serr := strconv.Atoi(fields[2])
-	if serr != nil {
-		r.fail()
-		return nil, nil, false
-	}
-	buf := make([]byte, size+1) // the content and the line break git adds after it
-	if _, rerr := io.ReadFull(r.out, buf); rerr != nil {
-		r.fail()
-		return nil, nil, false
-	}
-	if fields[1] != "blob" {
-		return nil, fmt.Errorf("git show %s:%s: not a file (%s)", r.rev, rel, fields[1]), true
-	}
-	return buf[:size], nil, true
-}
-
-// fail abandons the batch process: what is left to read goes the one-shot way.
-func (r *pinnedReader) fail() {
-	r.failed = true
-	r.closeLocked()
-}
-
-func (r *pinnedReader) closeLocked() {
-	if r.cmd == nil {
-		return
-	}
-	_ = r.in.Close()
-	_ = r.cmd.Wait()
-	r.cmd = nil
-}
-
-// Close ends the batch process.
-func (r *pinnedReader) Close() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.closeLocked()
+	return out
 }

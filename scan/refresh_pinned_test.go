@@ -39,26 +39,40 @@ func TestSweepFiles_FollowThePinnedCommitNotTheLiveHead(t *testing.T) {
 	}
 }
 
-func TestPinnedReader_ReadsTheCommitThroughOneProcess(t *testing.T) {
+func TestPinnedReader_ReadsTheCommitsBlobs(t *testing.T) {
 	root, pinned, _, _ := scanRepo(t)
 	writeT(t, root, "src/empty.ts", "")
+	writeT(t, root, "src/proof.txt", "plain\n")
+	writeT(t, root, "src/with space.ts", "export const s = 1;\n")
 	writeT(t, root, "src/a.ts", "export const a = 'changed';\n")
-	commitAllT(t, root, "later")
+	later := commitAllT(t, root, "later")
 	r := newPinnedReader(root, pinned)
-	defer r.Close()
 	if b, err := r.Read("src/a.ts"); err != nil || string(b) != "export const a = 1;\n" {
 		t.Errorf("a.ts = %q, %v, want the pinned commit's bytes", b, err)
 	}
 	if _, err := r.Read("src/empty.ts"); err == nil {
 		t.Errorf("a file the pinned commit lacks was read")
 	}
-	if b, err := r.Read("src/a.ts"); err != nil || len(b) == 0 {
-		t.Errorf("a read after a miss = %q, %v", b, err)
-	}
-	r2 := newPinnedReader(root, "HEAD")
-	defer r2.Close()
+	r2 := newPinnedReader(root, later)
 	if b, err := r2.Read("src/empty.ts"); err != nil || b == nil || len(b) != 0 {
 		t.Errorf("empty file = %v, %v, want empty and not nil", b, err)
+	}
+	if _, err := r2.Read("src/proof.txt\r"); err == nil {
+		t.Errorf("a path with a carriage return read its sibling")
+	}
+	if b, err := r2.Read("src/with space.ts"); err != nil || string(b) != "export const s = 1;\n" {
+		t.Errorf("path with a space = %q, %v", b, err)
+	}
+	if _, err := r2.Read("src/nope space.ts"); err == nil {
+		t.Errorf("a missing path with a space was read")
+	}
+	// a trace on stdout is no part of the content, and a large blob does not block
+	writeT(t, root, "src/big.ts", strings.Repeat("export const x = 1;\n", 100000))
+	big := commitAllT(t, root, "big")
+	t.Setenv("GIT_TRACE_PACK_ACCESS", "/dev/stdout")
+	t.Setenv("GIT_TRACE", "/dev/stdout")
+	if b, err := newPinnedReader(root, big).Read("src/big.ts"); err != nil || len(b) != 20*100000 {
+		t.Errorf("big blob under a trace: %d bytes, %v", len(b), err)
 	}
 }
 

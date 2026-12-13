@@ -3,6 +3,8 @@ package scan
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -620,10 +622,13 @@ type treeEntry struct {
 // treeAtCommit maps every file the commit holds (repo-relative, slash separated) to its blob, from
 // one `git ls-tree -r -l`.
 func treeAtCommit(gitDir, rev string) (map[string]treeEntry, error) {
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", "-z", rev)
+	cmd := exec.Command("git", "-C", gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", "-z", rev)
+	cmd.Env = cleanGitEnv(os.Environ()) // a trace on stdout would be taken for tree records
+	raw, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("git ls-tree %s: %w", rev, err)
 	}
+	out := string(raw)
 	tree := map[string]treeEntry{}
 	for _, rec := range strings.Split(out, "\x00") {
 		// <mode> SP <type> SP <object> SP+ <size> TAB <path>
