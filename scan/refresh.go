@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
 )
@@ -30,7 +32,7 @@ import (
 func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep bool) (res *graph.RefreshResult, quietLine, humanLine string, err error) {
 	var touchedAll, deletedAll, changed, deleted []string
 	if sweep {
-		touchedAll, deletedAll, err = e.sweepFiles(g.Store(), domainKey)
+		touchedAll, deletedAll, err = e.sweepFiles(g.Store(), domainKey, head)
 		changed, deleted = touchedAll, deletedAll
 	} else {
 		touchedAll, deletedAll, err = e.DiffFiles(base, head)
@@ -78,14 +80,10 @@ func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep boo
 		return res, "", "Graph is current — no refreshable changes since last scan.", nil
 	}
 
-	gitDir := e.RepoDir
-	res, err = g.RefreshFromDiffAt(domainKey, head, changed, deleted, func(rel string) ([]byte, error) {
-		b, err := gitdiff.Show(gitDir, head, rel)
-		if err == nil && b == nil {
-			b = []byte{}
-		}
-		return b, err
-	})
+	// one git process reads every blob of the pinned commit (a sweep names thousands of files)
+	reader := newPinnedReader(e.RepoDir, head)
+	defer reader.Close()
+	res, err = g.RefreshFromDiffAt(domainKey, head, changed, deleted, reader.Read)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -102,22 +100,24 @@ func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep boo
 	return res, line, "", nil
 }
 
-// sweepFiles is the sweep's changed set: every git-tracked file at HEAD inside
-// the domain's scan scope (not only the ones a tree-sitter extractor supports),
-// and as deleted every path the domain holds a coverage row for that HEAD no
-// longer carries.
-func (e Env) sweepFiles(s *store.Store, domainKey string) (touched, deleted []string, err error) {
+// sweepFiles is the sweep's changed set: every git-tracked file of the pinned
+// commit inside the domain's scan scope (not only the ones a tree-sitter
+// extractor supports), and as deleted every path the domain holds a coverage
+// row for that the commit no longer carries. The commit, not the live HEAD:
+// a checkout that moved on while the refresh ran must not change what it judges.
+func (e Env) sweepFiles(s *store.Store, domainKey, head string) (touched, deleted []string, err error) {
 	gitDir := e.RepoDir
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", "HEAD")
+	tree, err := treeAtCommit(gitDir, head)
 	if err != nil {
-		return nil, nil, fmt.Errorf("sweep: git ls-tree HEAD: %w", err)
+		return nil, nil, fmt.Errorf("sweep: %w", err)
 	}
 	cfg := e.domainScanConfig(domainKey)
-	for _, p := range strings.Split(out, "\x00") {
-		if p != "" && graph.InScope(p, cfg) {
+	for p := range tree {
+		if graph.InScope(p, cfg) {
 			touched = append(touched, p)
 		}
 	}
+	sort.Strings(touched)
 	cov, err := s.ListCoverage(domainKey)
 	if err != nil {
 		return nil, nil, err
@@ -126,7 +126,7 @@ func (e Env) sweepFiles(s *store.Store, domainKey string) (touched, deleted []st
 	for _, c := range cov {
 		covPaths = append(covPaths, c.FilePath)
 	}
-	_, gone, err := splitByPresenceAtHead(gitDir, dedupePaths(covPaths))
+	_, gone, err := splitByPresenceAtCommit(gitDir, head, dedupePaths(covPaths))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,7 +151,9 @@ func (e Env) domainScanConfig(domainKey string) *manifest.ScanConfig {
 // purpose) and hands graph.StructuralRefresh the files and the reader.
 func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool) (*graph.StructuralResult, error) {
 	gitDir := e.RepoDir
-	tree := sync.OnceValues(func() (map[string]string, error) { return treeAtCommit(gitDir, head) })
+	tree := sync.OnceValues(func() (map[string]treeEntry, error) { return treeAtCommit(gitDir, head) })
+	reader := newPinnedReader(gitDir, head)
+	defer reader.Close()
 	in := graph.StructuralInput{
 		DomainKey:    domainKey,
 		HeadSHA:      head,
@@ -161,24 +163,19 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		// tree would put structure in the graph that no commit contains —
 		// a half-staged file, an editor buffer — attributed to the commit
 		// that does not contain it, and record its bytes as already seen.
-		ReadFile: func(rel string) ([]byte, error) {
-			b, err := gitdiff.Show(gitDir, head, rel)
-			if err == nil && b == nil {
-				b = []byte{} // an empty file read without an error is empty, not unreadable
-			}
-			return b, err
-		},
+		ReadFile: reader.Read, // an empty file read without an error is empty, not unreadable
 		// the files of the commit: the import index a full scan has, so an aliased import names the same file
 		// Only the files a scan's code index holds: a vendored twin of `graphql/builder.ts` is no candidate there,
-		// so it must not make the alias ambiguous here.
+		// nor is a minified or oversize one (the scan does not lex it), so none of them may make the alias
+		// ambiguous here.
 		ListFiles: func() ([]string, error) {
 			tree, err := tree()
 			if err != nil {
 				return nil, err
 			}
 			files := make([]string, 0, len(tree))
-			for p := range tree {
-				if isCodeIndexed(p) {
+			for p, ent := range tree {
+				if isCodeIndexed(p) && sourceEligible(p, ent, reader) {
 					files = append(files, p)
 				}
 			}
@@ -192,8 +189,8 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 			if err != nil {
 				return "", false
 			}
-			b, ok := tree[p]
-			return b, ok
+			ent, ok := tree[p]
+			return ent.blob, ok
 		},
 	}
 
@@ -228,7 +225,7 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		// to diff against: every supported file is owed structure. Bounded per
 		// run by graph.DefaultBacklogBatch — the remainder is reported and the
 		// pointer stays put until it is drained.
-		files, err := e.supportedFilesAtHead(domainKey)
+		files, err := e.supportedFilesAtCommit(domainKey, head)
 		if err != nil {
 			return nil, err
 		}
@@ -305,7 +302,7 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 	// mentions them. Whatever HEAD still has is re-read under the base this run
 	// can actually stand behind; the rest is gone and says so.
 	if len(forgotten) > 0 {
-		atHead, gone, err := splitByPresenceAtHead(gitDir, forgotten)
+		atHead, gone, err := splitByPresenceAtCommit(gitDir, head, forgotten)
 		if err != nil {
 			return nil, err
 		}
@@ -381,21 +378,15 @@ func goneFromHead(s *store.Store, domainKey string, atHead []string) ([]string, 
 	return gone, nil
 }
 
-// splitByPresenceAtHead sorts paths into those HEAD still carries and those it
+// splitByPresenceAtCommit sorts paths into those the commit still carries and those it
 // does not, from one tree listing rather than a subprocess per path.
-func splitByPresenceAtHead(gitDir string, paths []string) (atHead, gone []string, err error) {
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", "HEAD")
+func splitByPresenceAtCommit(gitDir, rev string, paths []string) (atHead, gone []string, err error) {
+	tree, err := treeAtCommit(gitDir, rev)
 	if err != nil {
-		return nil, nil, fmt.Errorf("structural: git ls-tree HEAD: %w", err)
-	}
-	present := map[string]struct{}{}
-	for _, p := range strings.Split(out, "\x00") {
-		if p != "" {
-			present[p] = struct{}{}
-		}
+		return nil, nil, fmt.Errorf("structural: %w", err)
 	}
 	for _, p := range paths {
-		if _, ok := present[p]; ok {
+		if _, ok := tree[p]; ok {
 			atHead = append(atHead, p)
 		} else {
 			gone = append(gone, p)
@@ -423,31 +414,26 @@ func dedupePaths(paths []string) []string {
 	return out
 }
 
-// supportedFilesAtHead is every file in HEAD's tree with a deterministic
+// supportedFilesAtCommit is every file in the pinned commit's tree with a deterministic
 // extractor, narrowed to the domain's own scan.include/exclude when the
 // manifest defines them — the sweep must not claim files another domain owns.
 //
-// HEAD's tree, not the index: the phase reads committed blobs, and a file that
-// is staged but never committed has nothing at HEAD to read.
-func (e Env) supportedFilesAtHead(domainKey string) ([]string, error) {
-	gitDir := e.RepoDir
-	// -z with quoting off, for the same reason gitdiff.ChangedFiles uses them:
-	// core.quotePath renders a non-ASCII path as a quoted C string, and
-	// splitting on newlines is fine but trimming is not — a path can legally
-	// contain a space, and losing one here is a file that is never structured
-	// while `complete: true` is stamped over its absence.
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", "HEAD")
+// The commit's tree, not the index and not the live HEAD: the phase reads
+// committed blobs of the commit it was given.
+func (e Env) supportedFilesAtCommit(domainKey, rev string) ([]string, error) {
+	tree, err := treeAtCommit(e.RepoDir, rev)
 	if err != nil {
-		return nil, fmt.Errorf("structural: git ls-tree HEAD: %w", err)
+		return nil, fmt.Errorf("structural: %w", err)
 	}
 	inScope := e.domainScopeFilter(domainKey)
 	var files []string
-	for _, path := range strings.Split(out, "\x00") {
-		if path == "" || !structural.Supported(path) || !inScope(path) {
+	for path := range tree {
+		if !structural.Supported(path) || !inScope(path) {
 			continue
 		}
 		files = append(files, path)
 	}
+	sort.Strings(files)
 	return files, nil
 }
 
@@ -625,24 +611,58 @@ func FilterRefreshable(files []string) []string {
 	return out
 }
 
-// treeAtCommit maps every file the commit holds (repo-relative, slash separated) to its git blob id, from
-// one `git ls-tree -r`.
-func treeAtCommit(gitDir, rev string) (map[string]string, error) {
-	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-z", rev)
+// treeEntry is a blob of a commit's tree: its git id and its size in bytes.
+type treeEntry struct {
+	blob string
+	size int64
+}
+
+// treeAtCommit maps every file the commit holds (repo-relative, slash separated) to its blob, from
+// one `git ls-tree -r -l`.
+func treeAtCommit(gitDir, rev string) (map[string]treeEntry, error) {
+	out, err := gitutil.RunRaw(gitDir, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", "-z", rev)
 	if err != nil {
 		return nil, fmt.Errorf("git ls-tree %s: %w", rev, err)
 	}
-	tree := map[string]string{}
+	tree := map[string]treeEntry{}
 	for _, rec := range strings.Split(out, "\x00") {
-		// <mode> SP <type> SP <object> TAB <path>
+		// <mode> SP <type> SP <object> SP+ <size> TAB <path>
 		meta, p, ok := strings.Cut(rec, "\t")
 		if !ok || p == "" {
 			continue
 		}
 		fields := strings.Fields(meta)
-		if len(fields) == 3 && fields[1] == "blob" {
-			tree[p] = fields[2]
+		if len(fields) == 4 && fields[1] == "blob" {
+			size, _ := strconv.ParseInt(fields[3], 10, 64)
+			tree[p] = treeEntry{blob: fields[2], size: size}
 		}
 	}
 	return tree, nil
+}
+
+// sourceEligible applies the full scan's source rules to a file of the pinned commit: one over the size
+// limit, or a bundle (a line over the limit, or dense text), is not lexed there and so is no candidate of
+// the import index. A file too small to be a bundle is decided from its size alone; only the others are
+// read, from the commit.
+func sourceEligible(p string, ent treeEntry, r *pinnedReader) bool {
+	l := lexicon.Default().SourceLimits
+	if l.MaxBytes > 0 && ent.size > int64(l.MaxBytes) {
+		return false
+	}
+	floor := int64(-1) // the smallest size at which a file can be a bundle
+	if l.MaxLineBytes > 0 {
+		floor = int64(l.MaxLineBytes) + 1
+	}
+	if l.DenseMinBytes > 0 && l.DenseAvgLine > 0 && (floor < 0 || int64(l.DenseMinBytes) < floor) {
+		floor = int64(l.DenseMinBytes)
+	}
+	if floor < 0 || ent.size < floor {
+		return true
+	}
+	raw, err := r.Read(p)
+	if err != nil {
+		return true // unreadable here is not a reason to drop a candidate the scan may hold
+	}
+	code, _ := lexicon.Default().SourceSkip(raw)
+	return code == ""
 }
