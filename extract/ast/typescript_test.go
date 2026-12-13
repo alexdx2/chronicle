@@ -195,3 +195,51 @@ func hasRawFact(facts []RawFact, check rawCheck) bool {
 	}
 	return false
 }
+
+// A comment between stacked decorators, or between the last decorator and the declaration, is not
+// part of the code: every decorator of the stack still decorates the declaration after it.
+func TestDecoratorTarget_CommentsInTheStackDoNotCutIt(t *testing.T) {
+	src := []byte(`class R {
+  @UseGuards(Guard)
+  @Mutation(() => Result)
+  // the selection depth stops at the two counts
+  @AgentField({
+    preview: (args: Record<string, unknown>) => {
+      const n = 1;
+      return ` + "`x ${n}`" + `;
+    },
+  })
+  async lineComment(a: string) {}
+
+  @Query(() => Result)
+  /* a block comment */
+  @Other()
+  /** a doc comment on the method */
+  async blockComments() {}
+
+  @Mutation(() => Result)
+  async noComment() {}
+}
+`)
+	want := map[string]string{"UseGuards": "lineComment", "AgentField": "lineComment", "Other": "blockComments", "Mutation": "", "Query": "blockComments"}
+	got := map[string][]string{}
+	for _, f := range ExtractTypeScript(src).Facts {
+		if f.Kind == "decorator" {
+			if f.TargetKind != "method" {
+				t.Errorf("@%s decorates %q, want a method", f.Name, f.TargetKind)
+			}
+			got[f.Name] = append(got[f.Name], f.Method)
+		}
+	}
+	for name, method := range want {
+		if method == "" {
+			continue
+		}
+		if len(got[name]) == 0 || got[name][0] != method {
+			t.Errorf("@%s decorates %v, want %s", name, got[name], method)
+		}
+	}
+	if m := got["Mutation"]; len(m) != 2 || m[0] != "lineComment" || m[1] != "noComment" {
+		t.Errorf("@Mutation decorates %v, want [lineComment noComment]", m)
+	}
+}

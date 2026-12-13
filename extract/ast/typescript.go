@@ -252,9 +252,10 @@ func findDecoratorTarget(decoratorNode *sitter.Node, src []byte) (kind string, n
 	if decoratorNode == nil {
 		return "", ""
 	}
-	// Walk past stacked decorator siblings to find the actual target
+	// Walk past stacked decorator siblings to find the actual target. A comment in the
+	// stack is not code: it never ends the stack.
 	next := decoratorNode.NextSibling()
-	for next != nil && next.Kind() == "decorator" {
+	for next != nil && (next.Kind() == "decorator" || next.Kind() == "comment") {
 		next = next.NextSibling()
 	}
 	if next == nil {
