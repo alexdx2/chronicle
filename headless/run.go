@@ -366,6 +366,20 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		}
 		return nil
 	}
+	// The files this run has to read: their scan obligation is open now. A file
+	// whose obligation is already satisfied (a current reading) is not work.
+	toRead := map[string]bool{}
+	if len(in.Files) > 0 {
+		open, err := st.ListOpenObligations(rev)
+		if err != nil {
+			return fail(fmt.Errorf("headless: list open obligations: %w", err))
+		}
+		for _, o := range open {
+			if o.ObligationType == "scan_file" {
+				toRead[o.TargetKey] = true
+			}
+		}
+	}
 	waves := 0
 	for len(in.Files) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -454,6 +468,20 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			if waveErr != nil {
 				return fail(waveErr)
 			}
+		}
+	}
+	// A file this run had to read and that no wave read had its obligation
+	// satisfied before a wave claimed it (an answer in the outbox that this run
+	// did not write): it was not read now, and the report says so instead of
+	// leaving it out.
+	reported := make(map[string]bool, len(res.Files))
+	for _, f := range res.Files {
+		reported[f.Path] = true
+	}
+	for _, f := range discFiles {
+		if toRead[f] && !reported[f] {
+			res.Files = append(res.Files, FileUsage{Path: f, Status: "skipped", Error: "not read by this run: its obligation was satisfied before a wave claimed it"})
+			reported[f] = true
 		}
 	}
 	if pending, err := st.CountPendingObligations(rev, "scan_file"); len(in.Files) > 0 && err == nil && pending > 0 {

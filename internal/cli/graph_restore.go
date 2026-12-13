@@ -165,6 +165,14 @@ func runGraphRestore(in restoreInput) (restoreResult, error) {
 			return restoreResult{}, err
 		}
 	}
+	// The restored database numbers its revisions from the start again. A scan
+	// outbox or wave work left beside it belongs to the database it replaced (or
+	// to one deleted by hand): the first commit of a revision with the same
+	// number would import those answers as this run's and satisfy obligations no
+	// wave of it claimed. Removed only once the restore succeeded.
+	if err := dropScanArtifacts(filepath.Dir(in.DBPath)); err != nil {
+		return restoreResult{}, err
+	}
 
 	return restoreResult{
 		Path: src, Seq: snap.Header.Seq, Commit: commit, Publication: pub,
@@ -231,4 +239,15 @@ Exit codes: 0 restored, 2 no snapshot to restore, 1 any other error.`,
 	cmd.Flags().StringVar(&mergeBaseWith, "merge-base-with", "", "resolve --at as the merge base of --at and this revision (CI: --at origin/main --merge-base-with HEAD)")
 	cmd.Flags().BoolVar(&force, "force", false, "replace an existing database")
 	return cmd
+}
+
+// dropScanArtifacts removes the scan outbox and the wave work directories of
+// a chronicle directory: they hold checkouts of a database that is gone.
+func dropScanArtifacts(chronicleDir string) error {
+	for _, d := range []string{"scan-outbox", "scan-work"} {
+		if err := os.RemoveAll(filepath.Join(chronicleDir, d)); err != nil {
+			return fmt.Errorf("remove %s of the replaced database: %w", d, err)
+		}
+	}
+	return nil
 }

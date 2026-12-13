@@ -124,7 +124,12 @@ from a revision with `--at <rev>`; `--merge-base-with <rev>` resolves `--at` as 
 two (CI: `--at origin/main --merge-base-with HEAD`). It refuses to replace an existing database
 unless `--force` is given. It also registers one structural "restore" scan revision per domain
 (trigger `ci_pipeline`, metadata kind `restore`) pinned to the snapshot's commit, so `chronicle
-refresh` diffs from that commit, and it marks the on-disk event journal as consumed.
+refresh` diffs from that commit, and it marks the on-disk event journal as consumed. A restored
+database numbers its revisions from 1 again, so a successful restore removes `.depbot/scan-outbox/`
+and `.depbot/scan-work/`: left there, the checkouts of the database it replaced (or of one deleted
+by hand) would be committed as the new revision 1's answers and satisfy obligations no wave of the
+run claimed. `extract` reports every file whose obligation was open when it started: one no wave
+read is `skipped` with the reason, never left out.
 
 `chronicle extract` re-extracts with an LLM the files a range touched. It diffs from the merge base
 of `--base` and `--head` (like `review A...B`), adds the graph neighbourhood of the changed files

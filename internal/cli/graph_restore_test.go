@@ -338,3 +338,61 @@ func TestRunGraphRestore_PublicationPinsCodeCommit(t *testing.T) {
 		t.Fatalf("restore revision must pin code commit %s, got %+v (err %v)", code, rev, err)
 	}
 }
+
+// A restored database starts its revision numbers again, so the scan outbox and the wave work of
+// the database it replaces (or of one deleted by hand) would be read as its own: the first commit
+// of revision 1 would import another database's answers and satisfy obligations no wave of this run
+// claimed. Restore removes them, whether it replaces a database or creates the first one; a
+// restore that fails keeps them.
+func TestRunGraphRestore_DropsTheOutboxOfAnotherDatabase(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		force   bool
+		removed bool
+	}{{"new database", false, true}, {"replaced database", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, dbPath, graphPath, reg := seedRepoWithSnapshot(t)
+			if !tc.force {
+				os.Remove(dbPath)
+			}
+			dir := filepath.Dir(dbPath)
+			stale := []string{
+				filepath.Join(dir, "scan-outbox", "1", "src__a.ts.json"),
+				filepath.Join(dir, "scan-work", "1", "wave-1", "items.json"),
+			}
+			for _, p := range stale {
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(`{}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := runGraphRestore(restoreInput{RepoRoot: repo, DBPath: dbPath, GraphPath: graphPath, Force: tc.force, Registry: reg}); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []string{"scan-outbox", "scan-work"} {
+				if _, err := os.Stat(filepath.Join(dir, d)); !os.IsNotExist(err) {
+					t.Errorf("%s survived the restore (stat err %v)", d, err)
+				}
+			}
+		})
+	}
+	t.Run("failed restore keeps them", func(t *testing.T) {
+		repo, dbPath, graphPath, reg := seedRepoWithSnapshot(t)
+		os.Remove(dbPath)
+		p := filepath.Join(filepath.Dir(dbPath), "scan-outbox", "1", "src__a.ts.json")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGraphRestore(restoreInput{RepoRoot: repo, DBPath: dbPath, GraphPath: graphPath + ".missing", Registry: reg}); err == nil {
+			t.Fatal("restore of a missing snapshot succeeded")
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("a failed restore removed the outbox: %v", err)
+		}
+	})
+}
