@@ -263,3 +263,13 @@ const (
 	CodeBaseUnitOpen      = "W13-BASE-UNIT-OPEN"      // a unit-wide prefix (context path, global prefix, application path) is configured by an expression the repository's values do not give: the record says the front part is incomplete, the path has no prefix of that layer
 	CodeBaseUnitAmbiguous = "W13-BASE-UNIT-AMBIGUOUS" // two different unit-wide prefixes of one layer apply to the file alike: none is applied (as before), the record says the front part is incomplete
 )
+
+// IsVocabularyGap flags possible missing vocabulary for manual assessment.
+// A dropped claim alone cannot establish that the model was right.
+func IsVocabularyGap(code string) bool {
+	switch code {
+	case CodeRouteNoSite, CodeEpNoServerEvidence, CodeCallNoSink:
+		return true
+	}
+	return false
+}

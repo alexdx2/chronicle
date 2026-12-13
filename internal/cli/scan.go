@@ -357,12 +357,24 @@ func writeLedger(path string, l *graph.Ledger) error {
 	if err != nil {
 		return fmt.Errorf("ledger: %w", err)
 	}
-	if err := graph.WriteLedgerJSONL(f, l.Rows()); err != nil {
+	rows := l.Rows()
+	if err := graph.WriteLedgerJSONL(f, rows); err != nil {
 		f.Close()
 		return fmt.Errorf("ledger: write %s: %w", path, err)
 	}
 	if n := l.Overflow(); n > 0 {
 		fmt.Fprintf(os.Stderr, "ledger: %d rows over the cap were not kept\n", n)
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// A custom ledger name can share a directory with other runs.
+	if filepath.Base(path) != "ledger.jsonl" {
+		return nil
+	}
+	data, err := json.MarshalIndent(graph.VocabularyGaps(rows, l.Overflow()), "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(filepath.Dir(path), "gaps.json"), append(data, '\n'), 0600)
 }

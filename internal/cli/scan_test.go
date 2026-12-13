@@ -288,6 +288,9 @@ func TestScanCmd_WritesTheFactLedger(t *testing.T) {
 		t.Fatalf("code=%d err=%v\n%s", code, err, buf.String())
 	}
 	check(filepath.Join(out, "ledger.jsonl"))
+	if data, err := os.ReadFile(filepath.Join(out, "gaps.json")); err != nil || !json.Valid(data) {
+		t.Fatalf("gap report: %s %v", data, err)
+	}
 
 	e2 := scanRepoEnv(t)
 	elsewhere := filepath.Join(t.TempDir(), "sub", "l.jsonl")
