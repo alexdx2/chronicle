@@ -118,17 +118,57 @@ func TestServerGraphQL_MethodNamedReturnIsNoWrapperReturn(t *testing.T) {
 	}
 }
 
-// a baseUrl import (`src/graphql/wrapper`) of a file that is gone is a deleted wrapper, not a package
-func TestServerGraphQL_WrapperFromADeletedRootedPathIsNoBuilder(t *testing.T) {
+// a bare path from a root of the repository that no file answers to may be a package or a deleted file:
+// which is not told, so what stood stands and nothing new is bound
+func TestServerGraphQL_BareImportNoFileAnswersToIsUnknown(t *testing.T) {
+	for _, spec := range []string{"wrappers/graphql/wrapper", "lodash/identity"} {
+		writeTree(t, map[string]string{
+			"src/graphql/builder.ts": sgBuilderFile,
+			"src/compat/lodash/x.ts": "export const x = 1;\n",
+			"src/graphql/a.ts": "import { builder } from './builder';\nimport { wrap } from '" + spec + "';\n" +
+				"const b = wrap(builder);\nb.queryField('wrapped', (t) => x)\n",
+		})
+		g, _ := newTwinGraph(t)
+		g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/a.ts", "src/compat/lodash/x.ts"}}
+		if got, unknown := sbFields(g, "src/graphql/a.ts"); got != "" || !unknown {
+			t.Errorf("%s: fields %q unknown %v, want none and unknown", spec, got, unknown)
+		}
+	}
+}
+
+// the pinned tree has the relative wrapper and it cannot be read: unknown, the evidence stands
+func TestServerGraphQL_UnreadableRelativeWrapperIsUnknown(t *testing.T) {
 	writeTree(t, map[string]string{
 		"src/graphql/builder.ts": sgBuilderFile,
-		"src/graphql/a.ts": "import { builder } from './builder';\nimport { wrap } from 'src/graphql/wrapper';\n" +
+		"src/graphql/a.ts": "import { builder } from './builder';\nimport { wrap } from './wrapper';\n" +
 			"const b = wrap(builder);\nb.queryField('wrapped', (t) => x)\n",
 	})
 	g, _ := newTwinGraph(t)
-	g.importIndex = &CodeIndex{Files: []string{"src/graphql/builder.ts", "src/graphql/a.ts"}}
-	if got, unknown := sbFields(g, "src/graphql/a.ts"); got != "" || unknown {
-		t.Errorf("fields %q unknown %v, want none (the wrapper file is gone)", got, unknown)
+	g.commitBlobs = func(p string) (string, bool) { return "blob", p == "src/graphql/wrapper.ts" }
+	if got, unknown := sbFields(g, "src/graphql/a.ts"); got != "" || !unknown {
+		t.Errorf("fields %q unknown %v, want none and unknown", got, unknown)
+	}
+}
+
+func TestServerGraphQL_NestedGenericFunctionReturnIsNotTheWrappers(t *testing.T) {
+	writeTree(t, map[string]string{
+		"src/graphql/builder.ts": sgBuilderFile,
+		"src/graphql/a.ts": "import { builder } from './builder';\n" +
+			"function wrap(b) { function helper<T>(x: T) { return b } return {} }\n" +
+			"const m = wrap(builder);\nm.queryField('phantom', (t) => x)\n",
+	})
+	g, _ := newTwinGraph(t)
+	if got, _ := sbFields(g, "src/graphql/a.ts"); got != "" {
+		t.Errorf("fields %q, want none", got)
+	}
+}
+
+func TestServerGraphQL_ArrowSpanSkipsSpacedAndFunctionTypeArguments(t *testing.T) {
+	for call, line := range map[string]string{"pass <A, B>(t.field('inner', {}))": "@4", "pass<A, () => B>(t.field('inner', {}))": "@4", "pass<\n A,\n B\n>(t.field('inner', {}))": "@7"} {
+		sgWant(t, "extendType({\n  type: 'Query',\n  definition(t) {\n"+
+			"    register([(t) => "+call+", t.field('own', {})])\n"+
+			"  },\n})\n",
+			"QUERY /own "+line)
 	}
 }
 
@@ -138,7 +178,9 @@ func TestServerGraphQL_UnreadableRelativeBuilderIsUnknown(t *testing.T) {
 		"src/graphql/fields.ts": "import { builder } from './builder';\nbuilder.queryField('kept', (t) => t.field({}));\n",
 	})
 	g, _ := newTwinGraph(t)
-	g.commitBlobs = func(p string) (string, bool) { return "blob", p == "src/graphql/builder.ts" || p == "src/graphql/fields.ts" }
+	g.commitBlobs = func(p string) (string, bool) {
+		return "blob", p == "src/graphql/builder.ts" || p == "src/graphql/fields.ts"
+	}
 	if got, unknown := sbFields(g, "src/graphql/fields.ts"); got != "" || !unknown {
 		t.Errorf("fields %q unknown %v, want none and unknown", got, unknown)
 	}

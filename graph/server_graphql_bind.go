@@ -258,14 +258,18 @@ func (g *Graph) wrapperKeepsBuilder(file string, f *lexis.File, callee string) (
 		target, unk := g.resolveImportedFile(file, imp.Path)
 		if target == "" {
 			switch {
+			case strings.HasPrefix(imp.Path, "@") && !g.isRepoAlias(file, imp.Path):
+				return true, false // a scoped package (`@scope/name`) is never a path from a root: it is not read, the call stays a wrapper
+			case unk:
+				return false, true // no index, several files, or a file the commit has and cannot be read
 			case strings.HasPrefix(imp.Path, "."):
 				return false, false // a relative path no file bears: the wrapper is gone
 			case g.isRepoAlias(file, imp.Path):
-				return false, unk // a repository alias: without an index it is not known, with one the file is gone
-			case g.importIndexOf().RootedLocal(file, imp.Path):
-				return false, false // a path from a root of the repository (a baseUrl import): the file is gone
+				return false, false // a repository alias the index names no file for: the file is gone
 			}
-			return true, false // a package of an ecosystem, which the scan does not read
+			// a bare specifier no file answers to: a package or a path from a root of the repository; which
+			// it is cannot be told, so what stood stands and nothing new is bound
+			return false, true
 		}
 		tf := g.codeFile(target)
 		if tf == nil {
@@ -417,27 +421,45 @@ func exprEnd(s string) int {
 }
 
 // typeArgsEnd is the offset of the `>` that closes the type arguments opened by the `<` at i, or 0 when the
-// `<` is no such opening: it must follow an identifier, hold only what a type is written with, and be followed
-// by the `(` of the call it types. A comparison (`a < b`) is none of these.
+// `<` is no such opening: it must follow an identifier (blanks allowed), and its angle brackets must balance
+// before a `;` or a closing bracket of the enclosing code, across blanks, line breaks, nested brackets and
+// `=>`, and the closing `>` must be followed by the `(` of the call it types. Where that cannot be told the
+// span goes on to the end of the argument, never short of it.
 func typeArgsEnd(s string, i int) int {
-	if i == 0 || !isIdentChar(s[i-1]) {
+	if i+1 < len(s) && (s[i+1] == '=' || s[i+1] == '<') {
 		return 0
 	}
-	depth := 0
+	p := i
+	for p > 0 && (s[p-1] == ' ' || s[p-1] == '\t') {
+		p--
+	}
+	if p == 0 || !isIdentChar(s[p-1]) {
+		return 0
+	}
+	angle, nest := 0, 0
 	for k := i; k < len(s); k++ {
-		switch c := s[k]; {
-		case c == '<':
-			depth++
-		case c == '>':
-			depth--
-			if depth == 0 {
-				if rest := strings.TrimLeft(s[k+1:], " \t"); strings.HasPrefix(rest, "(") {
+		switch s[k] {
+		case '<':
+			angle++
+		case '>':
+			if k > 0 && s[k-1] == '=' {
+				continue // the arrow of a function type
+			}
+			angle--
+			if angle == 0 {
+				if rest := strings.TrimLeft(s[k+1:], " \t\r\n"); strings.HasPrefix(rest, "(") {
 					return k
 				}
 				return 0
 			}
-		case isIdentChar(c), c == ' ', c == '\t', c == ',', c == '.', c == '[', c == ']', c == '|', c == '&', c == '?', c == ':', c == '{', c == '}', c == '\n':
-		default:
+		case '(', '[', '{':
+			nest++
+		case ')', ']', '}':
+			nest--
+			if nest < 0 {
+				return 0
+			}
+		case ';':
 			return 0
 		}
 	}
@@ -505,7 +527,7 @@ func blankNestedFunctions(body string) string {
 		if !strings.HasPrefix(after, "{") {
 			continue
 		}
-		word, wordStart := identBefore(body, p)
+		word, wordStart := identBefore(body, genericsStart(body, p))
 		if word == "" {
 			continue
 		}
@@ -519,6 +541,36 @@ func blankNestedFunctions(body string) string {
 		blankBody(at) // the method of an object literal or class
 	}
 	return string(b)
+}
+
+// genericsStart is p, or, when the head has generic parameters before its `(` (`helper<T>(x)`), the offset of
+// the `<` that opens them: `<` and `>` are balanced across blanks, nested brackets and `=>`.
+func genericsStart(s string, p int) int {
+	e := p
+	for e > 0 && (s[e-1] == ' ' || s[e-1] == '\t' || s[e-1] == '\r' || s[e-1] == '\n') {
+		e--
+	}
+	if e == 0 || s[e-1] != '>' || e >= 2 && s[e-2] == '=' {
+		return p
+	}
+	depth := 0
+	for k := e - 1; k >= 0; k-- {
+		switch s[k] {
+		case '>':
+			if k > 0 && s[k-1] == '=' {
+				continue
+			}
+			depth++
+		case '<':
+			depth--
+			if depth == 0 {
+				return k
+			}
+		case ';', '{', '}':
+			return p
+		}
+	}
+	return p
 }
 
 // identBefore is the identifier that ends right before offset p (blanks allowed between), with its start.

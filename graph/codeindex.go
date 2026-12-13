@@ -252,26 +252,6 @@ func (x *CodeIndex) ResolveImport(from, spec string) []string {
 	return out
 }
 
-// RootedLocal says a bare specifier names a path from a root of the repository (a TypeScript baseUrl import,
-// `src/graphql/wrapper`) whether or not a file answers to it: its first element is a directory of the
-// repository, which no package of an ecosystem is. A nil index cannot say.
-func (x *CodeIndex) RootedLocal(from, spec string) bool {
-	if x == nil || spec == "" || strings.HasPrefix(spec, ".") {
-		return false
-	}
-	x.build()
-	x.buildImportIndexes()
-	rule, _, ok := lexicon.Default().ImportRuleOf(from)
-	if !ok || rule.Bare != "rooted" {
-		return false
-	}
-	first := spec
-	if i := strings.IndexAny(first, "/."); i >= 0 {
-		first = first[:i]
-	}
-	return x.dirNames[first]
-}
-
 func (x *CodeIndex) sameGroup(f string, group int, hasRule bool) bool {
 	if !hasRule {
 		return true
