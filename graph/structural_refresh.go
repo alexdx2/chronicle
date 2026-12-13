@@ -555,6 +555,9 @@ func memoReader(read func(string) ([]byte, error)) func(string) ([]byte, error) 
 			return a.b, a.err
 		}
 		b, err := read(p)
+		if len(b) > memoReaderMaxBytes {
+			return b, err // a body over the bound alone is never held (and drops nothing that is)
+		}
 		if held+len(b) > memoReaderMaxBytes {
 			seen, held = map[string]answer{}, 0
 		}

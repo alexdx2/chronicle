@@ -70,3 +70,29 @@ func TestMemoReader_IsBounded(t *testing.T) {
 		t.Errorf("reads = %d, want 3 (the cache must not hold more than its bound)", reads)
 	}
 }
+
+// one body above the bound is returned and not held: the memo stays under its cap and keeps what it had
+func TestMemoReader_DoesNotHoldASingleOversizeBody(t *testing.T) {
+	reads := map[string]int{}
+	huge := make([]byte, memoReaderMaxBytes+1)
+	read := func(p string) ([]byte, error) {
+		reads[p]++
+		if p == "huge" {
+			return huge, nil
+		}
+		return []byte("x"), nil
+	}
+	m := memoReader(read)
+	m("small")
+	if b, _ := m("huge"); len(b) != len(huge) {
+		t.Fatalf("the oversize body was not returned whole: %d bytes", len(b))
+	}
+	m("huge")
+	m("small")
+	if reads["huge"] != 2 {
+		t.Errorf("huge read %d times, want 2 (never cached)", reads["huge"])
+	}
+	if reads["small"] != 1 {
+		t.Errorf("small read %d times, want 1 (the oversize body must not evict it)", reads["small"])
+	}
+}
