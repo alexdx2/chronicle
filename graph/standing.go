@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+	"unicode"
 
+	"github.com/alexdx2/chronicle-core/internal/lexis"
 	"github.com/alexdx2/chronicle-core/verify"
 )
 
@@ -16,7 +18,11 @@ import (
 // (a path segment, a common word) says nothing about the claim. For a text
 // assertion the cited line must also hold the asserted text itself: the
 // verifier's fallbacks (case, route segments) can anchor a row on a line that
-// states something else (DELETE /orders/{id} on the line of GET /orders).
+// states something else (DELETE /orders/{id} on the line of GET /orders). The
+// one case difference that still names the same thing is a single identifier
+// written as an identifier of the code on that line (StepSetting cited on
+// prisma.stepSetting.findMany): a comment or a string literal that holds the
+// word in another case is prose, not the code naming it.
 //
 // A model's reading of a file is one sample. A later reading under the same
 // instructions that does not restate a fact the code still holds has not shown
@@ -38,6 +44,7 @@ func (g *Graph) StandingReadings(files []string, extractorID string, read func(p
 	}
 	reg := verify.DefaultRegistry()
 	content := map[string][]byte{}
+	lexed := map[string]*lexis.File{}
 	unreadable := map[string]bool{}
 	var keep []int64
 	for _, ev := range rows {
@@ -64,8 +71,18 @@ func (g *Graph) StandingReadings(files []string, extractorID string, read func(p
 		if res.NewLocator != nil && res.NewLocator.LineStart != ev.LineStart {
 			continue
 		}
-		if ev.AssertionKind == "text_contains" && !lineHolds(body, ev.LineStart, ev.Assertion) {
-			continue
+		if ev.AssertionKind == "text_contains" {
+			code := func() *lexis.File {
+				f, ok := lexed[ev.FilePath]
+				if !ok {
+					f = lexis.ScanLex(ev.FilePath, body, nil)
+					lexed[ev.FilePath] = f
+				}
+				return f
+			}
+			if !lineHolds(body, ev.LineStart, ev.Assertion, code) {
+				continue
+			}
 		}
 		keep = append(keep, ev.EvidenceID)
 	}
@@ -73,9 +90,12 @@ func (g *Graph) StandingReadings(files []string, extractorID string, read func(p
 	return keep, nil
 }
 
-// lineHolds says whether line (1-based) of content contains the substring of a
-// text_contains assertion verbatim.
-func lineHolds(content []byte, line int, assertion string) bool {
+// lineHolds says whether line (1-based) of content holds the substring of a
+// text_contains assertion: verbatim, or, for a substring that is one
+// identifier, as an identifier token of the code on that line in another case.
+// code lexes the file (comments and string literals are not identifier
+// tokens); it is called only when the verbatim test fails.
+func lineHolds(content []byte, line int, assertion string, code func() *lexis.File) bool {
 	var a struct {
 		Substring string `json:"substring"`
 	}
@@ -86,5 +106,34 @@ func lineHolds(content []byte, line int, assertion string) bool {
 	if line < 1 || line > len(lines) {
 		return false
 	}
-	return strings.Contains(lines[line-1], a.Substring)
+	if strings.Contains(lines[line-1], a.Substring) {
+		return true
+	}
+	if !isIdentifier(a.Substring) || code == nil {
+		return false
+	}
+	f := code()
+	if f == nil {
+		return false
+	}
+	for _, t := range f.Toks {
+		if t.Line == line && t.Kind == lexis.Ident && strings.EqualFold(t.Text, a.Substring) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIdentifier says s is one identifier: a letter, '_' or '$', then letters,
+// digits, '_' or '$'.
+func isIdentifier(s string) bool {
+	for i, r := range s {
+		switch {
+		case r == '_' || r == '$' || unicode.IsLetter(r):
+		case i > 0 && unicode.IsDigit(r):
+		default:
+			return false
+		}
+	}
+	return s != ""
 }
