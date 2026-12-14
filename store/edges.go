@@ -565,6 +565,19 @@ func (s *Store) getEdgeByID(edgeID int64) (*EdgeRow, error) {
 	return r, nil
 }
 
+// EdgeActiveByID reports whether an edge row is currently active.
+func (s *Store) EdgeActiveByID(edgeID int64) (bool, error) {
+	var active int
+	err := s.db.QueryRow(`SELECT active FROM graph_edges WHERE edge_id = ?`, edgeID).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("edge %d: %w", edgeID, ErrNotFound)
+	}
+	if err != nil {
+		return false, fmt.Errorf("edge %d active: %w", edgeID, err)
+	}
+	return active != 0, nil
+}
+
 // UpdateEdgeTrust updates computed trust fields on an edge.
 func (s *Store) UpdateEdgeTrust(edgeID int64, confidence, freshness, trustScore float64, status string) error {
 	// A stale edge (no live positive evidence, only stale rows) keeps whatever
@@ -641,11 +654,11 @@ func (s *Store) GetEdgesWithNoValidEvidence(domainKey string) ([]EdgeRow, error)
 			WHERE ev.edge_id = e.edge_id
 			  AND ev.evidence_polarity = 'positive'
 			  AND ev.evidence_status IN ('valid','revalidated')
-			  AND `+notCertifiedSQL("ev")+`
+			  AND ` + notCertifiedSQL("ev") + `
 		  )
 		  AND EXISTS (
 			SELECT 1 FROM graph_evidence ev2
-			WHERE ev2.edge_id = e.edge_id AND `+notCertifiedSQL("ev2")+`
+			WHERE ev2.edge_id = e.edge_id AND ` + notCertifiedSQL("ev2") + `
 		  )
 	`
 	rows, err := s.db.Query(q, domainKey, domainKey)
@@ -852,16 +865,16 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		           OR (de.evidence_status IN ('valid','revalidated') AND ` + refutedSQL("de") + `)))
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence le WHERE le.%[1]s = %[2]s.%[1]s
 		      AND le.evidence_polarity = 'positive' AND le.evidence_status IN ('valid','revalidated')
-		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '`+ConfigValueRule+`'
+		      AND le.source_kind <> 'synthetic' AND COALESCE(le.ast_rule,'') <> '` + ConfigValueRule + `'
 		      AND ` + notSignalSQL("le") + ` AND ` + notRefutedSQL("le") + ` AND ` + notCertifiedSQL("le") + `)`
 
 	// A call derived from a configuration value is as live as that value: when
 	// the config row went stale and no config row is live, the unchanged code
 	// line that names the symbol no longer backs the call.
 	const deadConfig = `EXISTS (SELECT 1 FROM graph_evidence ce WHERE ce.%[1]s = %[2]s.%[1]s
-		      AND ce.file_path IN (%[3]s) AND ce.ast_rule = '`+ConfigValueRule+`' AND ce.evidence_status IN ('stale','superseded','invalidated'))
+		      AND ce.file_path IN (%[3]s) AND ce.ast_rule = '` + ConfigValueRule + `' AND ce.evidence_status IN ('stale','superseded','invalidated'))
 		  AND NOT EXISTS (SELECT 1 FROM graph_evidence cl WHERE cl.%[1]s = %[2]s.%[1]s
-		      AND cl.ast_rule = '`+ConfigValueRule+`' AND cl.evidence_polarity = 'positive' AND cl.evidence_status IN ('valid','revalidated'))`
+		      AND cl.ast_rule = '` + ConfigValueRule + `' AND cl.evidence_polarity = 'positive' AND cl.evidence_status IN ('valid','revalidated'))`
 	deadClause := func(col, alias, marks string) string {
 		return "((" + fmt.Sprintf(deadFrom, col, alias, marks) + ") OR (" + fmt.Sprintf(deadConfig, col, alias, marks) + "))"
 	}

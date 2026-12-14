@@ -67,6 +67,62 @@ func TestRun_RereadWithNewInstructionsWithdrawsWhatTheAnswerOmits(t *testing.T) 
 	if res.Standing != 0 {
 		t.Errorf("standing rows = %d, want 0 under new instructions", res.Standing)
 	}
+	if _, err := e.g.RefreshFromDiff("d", e.head, []string{"src/pub.ts"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, active, n := topicState(t, e, "orders-v2"); active || n != 0 {
+		t.Errorf("sweep undid the new reading: topic active=%v edges=%d", active, n)
+	}
+}
+
+// An undecided check of a retired WS exposure used to put the contract back
+// in the MR diff. Leaving its row stale also asks for a new reading on every
+// sweep, even though a successful reading already withdrew it.
+func TestRun_WithdrawnExposureStaysOutOfRefresh(t *testing.T) {
+	e := newRunEnv(t)
+	const file = "src/ws.ts"
+	const stated = `{"status":"extracted","from_type":"controller","facts":[{"kind":"endpoint","method":"WS","target":"/order.update"}]}`
+	b := &answerBackend{answers: map[string]string{file: stated}}
+	write(t, e.root, file, "router.get('/health', handler)\nexport const message = 'order.update'\n")
+	commitAll(t, e.root, "message")
+	read := func(answer string) {
+		t.Helper()
+		e.newHead(t)
+		b.set(file, answer)
+		if _, err := Run(context.Background(), e.input(b, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		edges, err := e.g.Store().ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+		if err != nil || len(edges) != 1 || edges[0].Active != want {
+			t.Fatalf("want one exposure with active=%v, got %+v, %v", want, edges, err)
+		}
+	}
+	read(stated)
+	check(true)
+	write(t, e.root, "src/other.ts", "export const other = 1\n")
+	commitAll(t, e.root, "other")
+	read(endpointsAnswer())
+	check(false)
+	for range 2 {
+		res, err := e.g.RefreshFromDiff("d", e.head, []string{file}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+		if len(res.PendingSemantic) != 0 {
+			t.Fatalf("successful re-read still pending: %+v", res.Invalidated.AutoVerified)
+		}
+	}
+	if v, err := e.g.VerifyJournal(); err != nil || v.NoJournal || !v.Diff.Clean() {
+		t.Fatalf("journal after sweeps: %+v, %v", v, err)
+	}
+	write(t, e.root, "src/other.ts", "export const other = 2\n")
+	commitAll(t, e.root, "restated")
+	read(stated)
+	check(true)
 }
 
 // A change elsewhere in the file leaves the cited line as it was: the earlier
@@ -150,5 +206,137 @@ func TestRun_RereadKeepsAModelTheCodeNamesInAnotherCase(t *testing.T) {
 	}
 	if res.Standing == 0 {
 		t.Errorf("standing rows = 0")
+	}
+}
+
+func TestFinishReadings_KeepsImporterDeclaredEntitiesAlive(t *testing.T) {
+	e := newRunEnv(t)
+	s := e.g.Store()
+	rev, err := s.CreateRevision("d", "", e.head, "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		fromKey = "ui:screen:d:orders"
+		toKey   = "code:provider:d:orders"
+		edgeKey = fromKey + "->" + toKey + ":CALLS_SERVICE"
+	)
+	var fromID, toID, edgeID int64
+	if err := s.WithTx(func(tx *store.Store) error {
+		var err error
+		fromID, err = tx.UpsertNode(store.NodeRow{
+			NodeKey: fromKey, Layer: "ui", NodeType: "screen", DomainKey: "d",
+			Name: "orders", FilePath: "src/a.ts", Status: "active", LastSeenRevisionID: rev, Metadata: "{}",
+		})
+		if err != nil {
+			return err
+		}
+		toID, err = tx.UpsertNode(store.NodeRow{
+			NodeKey: toKey, Layer: "code", NodeType: "provider", DomainKey: "d",
+			Name: "orders", FilePath: "src/other.ts", Status: "active", LastSeenRevisionID: rev, Metadata: "{}",
+		})
+		if err != nil {
+			return err
+		}
+		edgeID, err = tx.UpsertEdge(store.EdgeRow{
+			EdgeKey: edgeKey, FromNodeID: fromID, ToNodeID: toID,
+			FromNodeKey: fromKey, ToNodeKey: toKey,
+			EdgeType: "CALLS_SERVICE", DerivationKind: "hard",
+			Active: true, LastSeenRevisionID: rev, Metadata: "{}",
+		})
+		if err != nil {
+			return err
+		}
+		for _, r := range []store.EvidenceRow{
+			{
+				TargetKind: "node", NodeID: fromID, SourceKind: "declared",
+				FilePath: "src/a.ts", LineStart: 1, ExtractorID: "okeep-surface",
+				ExtractorVersion: "1", Confidence: 0.95, EvidenceStatus: "valid",
+				EvidencePolarity: "positive", AssertionKind: "decision", Metadata: "{}", ValidFromRevisionID: rev,
+			},
+			{
+				TargetKind: "node", NodeID: fromID, SourceKind: "file",
+				FilePath: "src/a.ts", LineStart: 2, ExtractorID: "chronicle-scan",
+				ExtractorVersion: "1", Confidence: 0.85, EvidenceStatus: "stale",
+				EvidencePolarity: "positive", Metadata: "{}", ValidFromRevisionID: rev,
+			},
+			{
+				TargetKind: "node", NodeID: toID, SourceKind: "file",
+				FilePath: "src/other.ts", LineStart: 1, ExtractorID: "chronicle-scan",
+				ExtractorVersion: "1", Confidence: 0.85, EvidenceStatus: "valid",
+				EvidencePolarity: "positive", Metadata: "{}", ValidFromRevisionID: rev,
+			},
+			{
+				TargetKind: "edge", EdgeID: edgeID, SourceKind: "declared",
+				FilePath: "src/a.ts", LineStart: 1, ExtractorID: "okeep-surface",
+				ExtractorVersion: "1", Confidence: 0.95, EvidenceStatus: "valid",
+				EvidencePolarity: "positive", AssertionKind: "decision", Metadata: "{}", ValidFromRevisionID: rev,
+			},
+			{
+				TargetKind: "edge", EdgeID: edgeID, SourceKind: "file",
+				FilePath: "src/a.ts", LineStart: 3, ExtractorID: "chronicle-scan",
+				ExtractorVersion: "1", Confidence: 0.85, EvidenceStatus: "stale",
+				EvidencePolarity: "positive", Metadata: "{}", ValidFromRevisionID: rev,
+			},
+		} {
+			if _, err := tx.AddEvidence(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := e.g.FinishReadings("d", []string{"src/a.ts"}, rev); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := s.GetNodeByID(fromID)
+	if err != nil || n.Status != "active" {
+		t.Fatalf("declared node status = %v (err=%v), want active", n, err)
+	}
+	ed, err := s.GetEdgeByKey(edgeKey)
+	if err != nil || !ed.Active {
+		t.Fatalf("declared edge = %+v (err=%v), want active=true", ed, err)
+	}
+	checkRows := func(kind string, rows []store.EvidenceRow) {
+		t.Helper()
+		seenDeclared, seenScan := false, false
+		for _, r := range rows {
+			switch r.SourceKind {
+			case "declared":
+				seenDeclared = true
+				if r.EvidenceStatus != "valid" {
+					t.Errorf("%s declared row status = %s, want valid", kind, r.EvidenceStatus)
+				}
+			case "file":
+				seenScan = true
+				if r.EvidenceStatus != "superseded" {
+					t.Errorf("%s stale scan row status = %s, want superseded", kind, r.EvidenceStatus)
+				}
+			}
+		}
+		if !seenDeclared || !seenScan {
+			t.Fatalf("%s missing rows: declared=%v scan=%v", kind, seenDeclared, seenScan)
+		}
+	}
+	nRows, err := s.ListEvidenceByNode(fromID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows("node", nRows)
+	eRows, err := s.ListEvidenceByEdge(edgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows("edge", eRows)
+
+	vr, err := e.g.VerifyJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vr.NoJournal || !vr.Diff.Clean() {
+		t.Fatalf("journal replay diverges (NoJournal=%v):\n%s", vr.NoJournal, vr.Diff.String())
 	}
 }

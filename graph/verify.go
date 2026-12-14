@@ -43,8 +43,8 @@ type VerifySummary struct {
 	Changed     int `json:"changed"`
 	Ambiguous   int `json:"ambiguous"`
 	Unsupported int `json:"unsupported"`
-	// Unchanged counts rows put back because their file has the bytes they
-	// were recorded from and the re-check could not decide.
+	// Unchanged counts rows whose previous verdict stood after an
+	// inconclusive check. A stale row may still need a semantic reading.
 	Unchanged int `json:"unchanged,omitempty"`
 }
 
@@ -63,6 +63,14 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 // such row from the graph (a dependency's package node, a field read of a
 // common name). A decided re-check (missing, moved, verified) applies as
 // before, and a file whose bytes changed keeps the row stale for a new reading.
+//
+// The same holds the other way. A row this run did not withdraw entered the
+// re-check already stale (an earlier reading or check withdrew it) or rejected;
+// a re-check that cannot decide leaves it as it found it. Without this, a row
+// with no line (the verifier finds its text somewhere and keeps it asserted)
+// that a re-read withdrew came back on the next sweep, and a review built on
+// that graph reported it as added. With withdrawn nil we cannot infer the
+// previous state, but an undecided check still cannot undo a refutation.
 func (g *Graph) verifyFileEvidence(filePath string, revisionID int64, domainKey string, withdrawn map[int64]bool) (*VerifyFileResult, error) {
 	startedAt := time.Now().UTC().Format(time.RFC3339)
 
@@ -132,7 +140,8 @@ func (g *Graph) verifyFileEvidence(filePath string, revisionID int64, domainKey 
 
 	for _, ev := range evidence {
 		unchanged := withdrawn[ev.EvidenceID] && ev.BlobSHA != "" && ev.BlobSHA == contentBlob
-		item := g.verifyOneEvidence(ev, content, reg, revisionID, unchanged)
+		earlier := withdrawn != nil && !withdrawn[ev.EvidenceID]
+		item := g.verifyOneEvidence(ev, content, reg, revisionID, unchanged, earlier)
 		result.Results = append(result.Results, item)
 
 		switch item.Status {
@@ -181,7 +190,7 @@ func (g *Graph) verifyFileEvidence(filePath string, revisionID int64, domainKey 
 	return result, nil
 }
 
-func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg *verify.Registry, revisionID int64, unchanged bool) EvidenceVerifyItem {
+func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg *verify.Registry, revisionID int64, unchanged, earlier bool) EvidenceVerifyItem {
 	item := EvidenceVerifyItem{
 		EvidenceID:    ev.EvidenceID,
 		Target:        formatEvidenceTarget(ev),
@@ -197,11 +206,33 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", ev.VerificationStatus, ev.VerificationReason, 0, 0, revisionID)
 		return item
 	}
+	// An undecided re-check of a row this run did not withdraw (it came in
+	// stale or rejected): the row stays as it was found (see verifyFileEvidence).
+	// A non-rejected stale row still needs a semantic reading when its owner is
+	// live or when verification reported the file missing (restored-file rescan).
+	leaveAsFound := func(reason string) EvidenceVerifyItem {
+		item.Status = "unchanged"
+		item.Reason = reason + "; the row was " + ev.EvidenceStatus + " before this re-check and stays so"
+		item.ActionTaken = "kept_as_found"
+		item.NeedsClaude = ev.EvidenceStatus == "stale" &&
+			ev.VerificationStatus != "rejected" &&
+			(ev.VerificationStatus == "missing" || g.evidenceOwnerAwaitsRescan(ev))
+		return item
+	}
+	undecided := func(reason string) (EvidenceVerifyItem, bool) {
+		switch {
+		case unchanged:
+			return keepUnchanged(reason + "; the file is unchanged since the row was recorded"), true
+		case earlier || store.VerificationRefutes(ev.VerificationStatus):
+			return leaveAsFound(reason), true
+		}
+		return item, false
+	}
 
 	// If no assertion, can't verify mechanically
 	if ev.AssertionKind == "" || ev.Assertion == "" || ev.Assertion == "{}" {
-		if unchanged {
-			return keepUnchanged("no assertion; the file is unchanged since the row was recorded")
+		if it, ok := undecided("no assertion"); ok {
+			return it
 		}
 		item.Status = "unsupported"
 		item.Reason = "no assertion — needs Claude"
@@ -214,8 +245,8 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 	// Run verifier
 	vResult, err := reg.Verify(ev.AssertionKind, fileContent, json.RawMessage(ev.Assertion), locatorFromEvidence(ev))
 	if err != nil {
-		if unchanged {
-			return keepUnchanged(err.Error() + "; the file is unchanged since the row was recorded")
+		if it, ok := undecided(err.Error()); ok {
+			return it
 		}
 		item.Status = "unsupported"
 		item.Reason = err.Error()
@@ -229,7 +260,10 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 	item.ChangeType = vResult.ChangeType
 	item.Reason = vResult.Reason
 
-	if vResult.SuggestedAction == verify.KeepAsserted {
+	if vResult.SuggestedAction == verify.KeepAsserted || vResult.Status == "unverified" {
+		if it, ok := undecided(vResult.Reason); ok {
+			return it
+		}
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", vResult.Status, vResult.Reason, 0, 0, revisionID)
 		item.ActionTaken = "kept_asserted"
 		return item
@@ -248,25 +282,13 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", "verified", vResult.Reason, lineStart, lineEnd, revisionID)
 		item.ActionTaken = "verified"
 
-	case "unverified":
-		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", "unverified", vResult.Reason, 0, 0, revisionID)
-		item.ActionTaken = "kept_asserted"
-
 	case "missing":
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", "missing", vResult.Reason, 0, 0, revisionID)
 		item.ActionTaken = "kept_stale"
 
-	case "ambiguous":
-		if unchanged {
-			return keepUnchanged(vResult.Reason + "; the file is unchanged since the row was recorded")
-		}
-		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", "ambiguous", vResult.Reason, 0, 0, revisionID)
-		item.ActionTaken = "kept_stale"
-		item.NeedsClaude = true
-
-	default: // "unsupported" or other
-		if unchanged {
-			return keepUnchanged(vResult.Reason + "; the file is unchanged since the row was recorded")
+	default: // ambiguous, unsupported, or another undecided result
+		if it, ok := undecided(vResult.Reason); ok {
+			return it
 		}
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", vResult.Status, vResult.Reason, 0, 0, revisionID)
 		item.ActionTaken = "kept_stale"
@@ -274,6 +296,18 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 	}
 
 	return item
+}
+
+func (g *Graph) evidenceOwnerAwaitsRescan(ev store.EvidenceRow) bool {
+	if ev.TargetKind == "edge" && ev.EdgeID > 0 {
+		active, err := g.store.EdgeActiveByID(ev.EdgeID)
+		return err != nil || active
+	}
+	if ev.TargetKind == "node" && ev.NodeID > 0 {
+		n, err := g.store.GetNodeByID(ev.NodeID)
+		return err != nil || n.Status != "deleted"
+	}
+	return true
 }
 
 func locatorFromEvidence(ev store.EvidenceRow) *verify.Locator {

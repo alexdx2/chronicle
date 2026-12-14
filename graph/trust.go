@@ -404,7 +404,22 @@ func (g *Graph) RecalculateEdgeTrust(edgeID int64) error {
 	}
 
 	confidence, freshness, trustScore, status := ComputeTrust(evidence)
+	if status == "removed" && hasLiveDeclaredRow(evidence) {
+		// An importer-declared fact whose observation rows were superseded stays
+		// active until the importer retracts its ruling; "unknown" keeps the
+		// edge's current active flag unchanged.
+		status = "unknown"
+	}
 	return g.store.UpdateEdgeTrust(edgeID, confidence, freshness, trustScore, status)
+}
+
+func hasLiveDeclaredRow(evidence []store.EvidenceRow) bool {
+	for _, e := range evidence {
+		if e.SourceKind == "declared" && (e.EvidenceStatus == "valid" || e.EvidenceStatus == "revalidated") {
+			return true
+		}
+	}
+	return false
 }
 
 // RecalculateTrustAfterJournalSync recomputes derived trust when THIS process's
@@ -538,7 +553,7 @@ func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
 		// evidence points at it: that edge is independent proof the thing is
 		// there (a topic one consumer stopped asserting, still consumed by
 		// another and published by a third). Contradiction always wins.
-		if status == "removed" && g.nodeHasLiveEdge(nodeID) {
+		if status == "removed" && (g.nodeHasLiveEdge(nodeID) || hasLiveDeclaredRow(evidence)) {
 			status = "active"
 		} else if status == "removed" && g.nodeIsRetired(nodeID) {
 			// Retired already (RetireUnbackedByFiles, journaled as stale): a

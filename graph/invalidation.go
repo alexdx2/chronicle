@@ -1,6 +1,10 @@
 package graph
 
-import "github.com/alexdx2/chronicle-core/store"
+import (
+	"slices"
+
+	"github.com/alexdx2/chronicle-core/store"
+)
 
 // InvalidateResult is returned by InvalidateChanged.
 type InvalidateResult struct {
@@ -153,8 +157,9 @@ func (g *Graph) invalidateChangedInTx(domainKey string, revisionID int64, change
 			continue // no stale evidence in this file
 		}
 		autoVerified = append(autoVerified, *result)
-		// If anything is unresolved (missing/ambiguous/unsupported), Claude needs this file
-		if result.Summary.Missing > 0 || result.Summary.Ambiguous > 0 || result.Summary.Unsupported > 0 {
+		// An unchanged verdict can still leave an earlier edit unresolved.
+		if result.Summary.Missing > 0 || result.Summary.Ambiguous > 0 || result.Summary.Unsupported > 0 ||
+			slices.ContainsFunc(result.Results, func(it EvidenceVerifyItem) bool { return it.NeedsClaude }) {
 			needsClaude = append(needsClaude, fp)
 		}
 	}

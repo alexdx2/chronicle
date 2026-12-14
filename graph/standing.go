@@ -7,8 +7,35 @@ import (
 	"unicode"
 
 	"github.com/alexdx2/chronicle-core/internal/lexis"
+	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/verify"
 )
+
+// FinishReadings retires vanished facts and closes the old rows of the files
+// just resolved. Only a completed reading can distinguish an omitted claim
+// from one still waiting for a semantic check after an edit or a deletion.
+func (g *Graph) FinishReadings(domain string, files []string, revisionID int64) (edges, nodes int64, err error) {
+	finish := func(tx *store.Store) error {
+		var err error
+		edges, nodes, err = tx.RetireUnbackedByFiles(domain, files, revisionID)
+		if err != nil {
+			return err
+		}
+		changed, err := tx.SupersedeStaleReadings(domain, files, revisionID)
+		if err != nil || changed == 0 {
+			return err
+		}
+		g2 := *g
+		g2.store = tx
+		return g2.recalculateSupersededTrust(revisionID)
+	}
+	if g.store.InTx() {
+		err = finish(g.store)
+	} else {
+		err = g.store.WithTx(finish)
+	}
+	return edges, nodes, err
+}
 
 // StandingReadings lists the rows of earlier readings of files, written by
 // extractorID, that the files as they are now still bear out: a live, positive

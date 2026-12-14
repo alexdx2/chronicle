@@ -681,7 +681,7 @@ func (s *Store) ListStaleEvidenceByFile(filePath string) ([]EvidenceRow, error) 
 func (s *Store) ListReverifiableEvidenceByFile(filePath string) ([]EvidenceRow, error) {
 	skipOwned, ownedArgs := notOwnedByAnotherWriter("e.")
 	return s.queryEvidenceArgs(
-		"e.file_path = ? AND (e.evidence_status = 'stale' OR e.verification_status = 'rejected')"+skipOwned,
+		"e.file_path = ? AND (e.evidence_status = 'stale' OR (e.evidence_status IN ('valid','revalidated') AND e.verification_status = 'rejected'))"+skipOwned,
 		append([]any{filePath}, ownedArgs...)...)
 }
 
@@ -2116,9 +2116,54 @@ func (s *Store) ListLiveEdgeEvidenceMarked(marker, fromContains string) ([]Evide
 // SupersedeEvidenceByIDs makes the given valid rows superseded by revisionID, journaled like
 // SupersedeEvidenceNotIn. reason is written to invalidated_reason.
 func (s *Store) SupersedeEvidenceByIDs(ids []int64, revisionID int64, reason string) (int64, error) {
+	return s.supersedeEvidenceByIDs(ids, revisionID, reason, "'valid','revalidated'")
+}
+
+// SupersedeStaleReadings closes the scan, AST and resolve rows a completed
+// reading left stale. The owner can still be active on another file's evidence,
+// or already inactive in a restored snapshot. Neither tells us which files were
+// read. Leave other files, other domains and other writers alone.
+func (s *Store) SupersedeStaleReadings(domain string, files []string, revisionID int64) (int64, error) {
+	var ids []int64
+	skipOwned, ownedArgs := notOwnedByAnotherWriter("e.")
+	for _, part := range chunkStrings(files, sqlVarChunk) {
+		args := make([]any, 0, len(part)+1+len(ownedArgs))
+		for _, path := range part {
+			args = append(args, path)
+		}
+		args = append(args, domain)
+		rows, err := s.db.Query(`
+			SELECT e.evidence_id FROM graph_evidence e
+			LEFT JOIN graph_edges ed ON ed.edge_id = e.edge_id
+			JOIN graph_nodes n ON n.node_id = COALESCE(e.node_id, ed.from_node_id)
+			WHERE e.file_path IN (`+placeholderList(len(part))+`) AND n.domain_key = ?
+			  AND e.evidence_status = 'stale'
+			  AND (e.extractor_id IN ('chronicle-scan','chronicle-ast') OR e.extractor_id LIKE 'chronicle:resolve:%')
+			  AND (e.valid_to_revision_id IS NULL OR e.valid_to_revision_id = 0)
+			  AND `+notSignalSQL("e")+` AND `+notCertifiedSQL("e")+skipOwned+` ORDER BY e.evidence_id`, append(args, ownedArgs...)...)
+		if err != nil {
+			return 0, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return s.supersedeEvidenceByIDs(ids, revisionID, "not restated by the new reading", "'stale'")
+}
+
+func (s *Store) supersedeEvidenceByIDs(ids []int64, revisionID int64, reason, fromStatuses string) (int64, error) {
 	var total int64
 	for _, part := range chunkInt64s(ids, sqlVarChunk) {
-		where := `e.evidence_id IN (` + placeholderList(len(part)) + `) AND e.evidence_status IN ('valid','revalidated')`
+		where := `e.evidence_id IN (` + placeholderList(len(part)) + `) AND e.evidence_status IN (` + fromStatuses + `)`
 		args := make([]any, len(part))
 		for i, id := range part {
 			args[i] = id
@@ -2151,6 +2196,9 @@ func (s *Store) SupersedeEvidenceByIDs(ids []int64, revisionID int64, reason str
 			subjects = append(subjects, sub)
 		}
 		q.Close()
+		if err := q.Err(); err != nil {
+			return total, err
+		}
 		if len(subjects) == 0 {
 			continue
 		}

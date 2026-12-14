@@ -68,7 +68,9 @@ type MarkdownOptions struct {
 //     case: the PR that adds the graph file necessarily has head.Origin ==
 //     "snapshot", so a Head-only check would never fire for the one example
 //     the brief cites).
+//
 //  2. No-system-level-change: r.Verdict.NoSystemChange.
+//
 //  3. Impact-unknown — this task's own 4th state, not in the brief's literal
 //     three-way branch but named by its own commit message and pinned by a
 //     fourth mockup thread ("!44 · new leaderboard filters") the brief's
@@ -101,7 +103,7 @@ func RenderMarkdown(r *ReviewResult, o MarkdownOptions) (string, error) {
 	if r.Base.Origin == OriginMissing || r.Head.Origin == OriginMissing {
 		return renderMissingGraph(r, o), nil
 	}
-	if r.Verdict.NoSystemChange {
+	if r.Verdict.NoSystemChange && !r.Incomplete {
 		return renderNoSystemChange(r, o), nil
 	}
 	if covered, uncovered, _ := changedFileCounts(r); covered == 0 && uncovered > 0 {
@@ -119,10 +121,9 @@ func RenderMarkdown(r *ReviewResult, o MarkdownOptions) (string, error) {
 	return incompleteBanner + out, nil
 }
 
-// incompleteBanner opens a review whose impact queries failed: the lists
-// below may be missing affected systems, so the report says so up front
-// instead of leaving it to a footnote.
-const incompleteBanner = "**Incomplete review: some impact queries failed. The affected systems listed here may not be all of them; see Limitations.**\n\n"
+// A federation can have gaps even when every query succeeded. The warnings
+// under Limitations identify the actual cause.
+const incompleteBanner = "**Incomplete review. Some affected systems may be missing. See Limitations.**\n\n"
 
 func incompleteLimitations(r *ReviewResult) string {
 	var b strings.Builder
@@ -276,7 +277,11 @@ func renderNormal(r *ReviewResult, o MarkdownOptions) (string, error) {
 		b.WriteString("\n\n")
 	}
 
-	fmt.Fprintf(&b, "**%s**\n\n", verdictHeadline(r.Verdict))
+	headline := verdictHeadline(r.Verdict)
+	if r.Incomplete && r.Verdict.SystemsAffected == 0 {
+		headline = "The available evidence does not establish the full impact of this change."
+	}
+	fmt.Fprintf(&b, "**%s**\n\n", headline)
 	if details := verdictDetails(r.Verdict); details != "" {
 		b.WriteString(details)
 		b.WriteString("\n\n")

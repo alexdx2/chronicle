@@ -515,6 +515,26 @@ func TestRecordingQuerier_CollapseErrorIsRecorded(t *testing.T) {
 	}
 }
 
+func TestRender_IncompleteCoverageDoesNotClaimQueriesFailedOrGiveClearance(t *testing.T) {
+	r := &ReviewResult{
+		Base:       Provenance{Origin: OriginSnapshot, Ref: "main"},
+		Head:       Provenance{Origin: OriginSnapshot, Ref: "feat"},
+		Incomplete: true,
+		Warnings:   []string{"neighbor orders has incomplete extraction coverage (1 file)"},
+	}
+	for _, clean := range []bool{false, true} {
+		r.Verdict.NoSystemChange = clean
+		md, err := RenderMarkdown(r, MarkdownOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(md, "Incomplete review") || !strings.Contains(md, r.Warnings[0]) ||
+			strings.Contains(md, "queries failed") || strings.Contains(md, "No systems appear") {
+			t.Fatalf("misleading coverage warning:\n%s", md)
+		}
+	}
+}
+
 // An incomplete review says so in both renderings, in every state that is not
 // the missing-graph page.
 func TestRender_IncompleteIsExplicit(t *testing.T) {

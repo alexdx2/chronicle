@@ -542,7 +542,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		return nil, fmt.Errorf("headless: resolve: %w", err)
 	}
 	if len(reread) > 0 {
-		e, n, err := st.RetireUnbackedByFiles(in.Domain, reread, rev)
+		e, n, err := g.FinishReadings(in.Domain, reread, rev)
 		if err != nil {
 			return nil, fmt.Errorf("headless: retire vanished facts: %w", err)
 		}
