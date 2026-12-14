@@ -40,6 +40,8 @@ type RefreshOutput struct {
 	StructuralError string                  `json:"structural_error,omitempty"`
 	// Sweep is set when --sweep widened both phases to every in-scope file.
 	Sweep bool `json:"sweep,omitempty"`
+	// Dependencies is the dependency pass that runs with phase 2 (DependencyPhase).
+	Dependencies *DependencyResult `json:"dependencies,omitempty"`
 }
 
 // Refresh is `chronicle refresh`: phase 1 re-verifies the evidence of what
@@ -70,6 +72,11 @@ func (e Env) Refresh(g *graph.Graph, o RefreshOptions) (out *RefreshOutput, quie
 	}
 	if !o.NoStructural {
 		out.Structural, structuralErr = e.StructuralPhase(g, rev.DomainKey, head, o.StructuralBatch, o.Sweep)
+		// The dependency pass is structure too (deterministic, no model): it runs
+		// beside phase 2 and its failure is reported the same way.
+		var depsErr error
+		out.Dependencies, depsErr = e.DependencyPhase(g, rev.DomainKey, rev.GitAfterSHA, head, o.Sweep)
+		structuralErr = errors.Join(structuralErr, depsErr)
 		if structuralErr != nil {
 			out.StructuralError = structuralErr.Error()
 		}

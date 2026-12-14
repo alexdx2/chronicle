@@ -90,9 +90,15 @@ func runRefresh(quiet, noStructural bool, structuralBatch int, sweep bool) {
 		if line := structuralQuietLine(out.Structural); line != "" {
 			fmt.Println(line)
 		}
+		if line := dependencyQuietLine(out.Dependencies); line != "" {
+			fmt.Println(line)
+		}
 	case humanLine != "":
 		fmt.Println(humanLine)
 		if line := structuralQuietLine(out.Structural); line != "" {
+			fmt.Println(line)
+		}
+		if line := dependencyQuietLine(out.Dependencies); line != "" {
 			fmt.Println(line)
 		}
 		if structuralErr != nil {
@@ -152,6 +158,20 @@ func structuralQuietLine(res *graph.StructuralResult) string {
 	}
 	return fmt.Sprintf("chronicle refresh: structure %d files (%d failed, %d not read, %d unresolved, %d remaining)",
 		res.Processed, len(res.Failed), len(res.Unread), res.Unresolved, res.Backlog)
+}
+
+// dependencyQuietLine is the line the dependency pass adds: which manifests it
+// stated, or why it did not read them although one changed.
+func dependencyQuietLine(res *scan.DependencyResult) string {
+	switch {
+	case res == nil:
+		return ""
+	case res.Skipped != "":
+		return "chronicle refresh: dependencies not read: " + res.Skipped
+	case res.Manifests == 0:
+		return ""
+	}
+	return fmt.Sprintf("chronicle refresh: dependencies of %d manifests", res.Manifests)
 }
 
 // latestRevisionAnyDomain returns the most recent revision across all domains,

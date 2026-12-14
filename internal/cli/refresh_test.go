@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1202,5 +1203,105 @@ func TestRefresh_Sweep_DeletedCoverageMarked(t *testing.T) {
 	}
 	if status != "stale" {
 		t.Errorf("evidence on the vanished file is %q, want stale", status)
+	}
+}
+
+// depsRows counts the dependency pass's rows of a file by evidence status.
+func depsRows(t *testing.T, dir, file string) map[string]int {
+	t.Helper()
+	s := openRepoStore(t, dir)
+	defer s.Close()
+	out := map[string]int{}
+	for _, st := range []string{"valid", "stale", "superseded", "revalidated", "invalidated"} {
+		var n int
+		q := fmt.Sprintf(`SELECT COUNT(*) FROM graph_evidence
+			WHERE file_path = '%s' AND extractor_id = 'chronicle-deps' AND evidence_status = '%s'`, file, st)
+		if err := s.QueryRowScan(q, &n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			out[st] = n
+		}
+	}
+	return out
+}
+
+const (
+	leftPadKey = "code:package:d:npm:left-pad"
+	isOddKey   = "code:package:d:npm:is-odd"
+	isEvenKey  = "code:package:d:npm:is-even"
+)
+
+// A refresh that re-checks a manifest states its dependencies again, the way a
+// full scan does. Phase 1 marks the manifest's rows stale and no verifier
+// decides a dependency row, so a pipeline that refreshes and extracts but never
+// runs `scan --full` lost every dependency of a changed manifest and gained
+// none (OKeep shared and analytics, 13.12.2026: 46 and 38 packages).
+func TestRefreshStatesTheDependenciesOfAChangedManifest(t *testing.T) {
+	dir, _ := structuralRepo(t)
+	writeCommit(t, dir, "package.json", `{"name":"svc","dependencies":{"left-pad":"1.0.0","is-odd":"3.0.0"}}`+"\n", "dependencies")
+	runRefreshIn(t, dir, "--quiet")
+	for _, k := range []string{leftPadKey, isOddKey} {
+		if st := nodeStatus(t, dir, k); st != "active" {
+			t.Fatalf("%s after the commit that added it: %q, want active", k, st)
+		}
+	}
+
+	writeCommit(t, dir, "package.json", `{"name":"svc","dependencies":{"left-pad":"1.1.0","is-even":"1.0.0"}}`+"\n", "bump")
+	runRefreshIn(t, dir, "--quiet")
+	if st := nodeStatus(t, dir, leftPadKey); st != "active" {
+		t.Errorf("left-pad, still a dependency of the changed manifest: %q, want active", st)
+	}
+	if st := nodeStatus(t, dir, isEvenKey); st != "active" {
+		t.Errorf("is-even, added by the commit: %q, want active", st)
+	}
+	if st := nodeStatus(t, dir, isOddKey); st == "active" {
+		t.Errorf("is-odd, removed by the commit, is still active")
+	}
+	if got := depsRows(t, dir, "package.json"); got["stale"] != 0 && got["valid"] < 2 {
+		t.Errorf("dependency rows of the manifest: %v", got)
+	}
+}
+
+// A sweep states every manifest again, so a dependency row an earlier pass
+// withdrew while the manifest did not change comes back.
+func TestRefreshSweepRestatesDependenciesAnEarlierPassWithdrew(t *testing.T) {
+	dir, _ := structuralRepo(t)
+	writeCommit(t, dir, "package.json", `{"name":"svc","dependencies":{"left-pad":"1.0.0"}}`+"\n", "dependencies")
+	runRefreshIn(t, dir, "--quiet")
+	s := openRepoStore(t, dir)
+	if _, _, _, err := s.MarkEvidenceStaleByFiles([]string{"package.json"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if got := depsRows(t, dir, "package.json"); got["valid"] != 0 || got["stale"] == 0 {
+		t.Fatalf("setup: want only stale dependency rows, got %v", got)
+	}
+
+	runRefreshIn(t, dir, "--quiet", "--sweep", "--structural-batch=-1")
+	if got := depsRows(t, dir, "package.json"); got["valid"] == 0 || got["stale"] != 0 {
+		t.Errorf("dependency rows after the sweep: %v, want all valid", got)
+	}
+	if st := nodeStatus(t, dir, leftPadKey); st != "active" {
+		t.Errorf("left-pad after the sweep: %q, want active", st)
+	}
+}
+
+// The dependency report is read from the working tree, the refresh judges the
+// commit: a manifest edited but not committed is not read, and the output
+// says why the pass did not run.
+func TestRefreshLeavesDependenciesWhenTheManifestDiffersFromTheCommit(t *testing.T) {
+	dir, _ := structuralRepo(t)
+	writeCommit(t, dir, "package.json", `{"name":"svc","dependencies":{"left-pad":"1.0.0"}}`+"\n", "dependencies")
+	if err := os.WriteFile(filepath.Join(dir, "package.json"),
+		[]byte(`{"name":"svc","dependencies":{"left-pad":"1.0.0","is-odd":"3.0.0"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := runRefreshIn(t, dir)
+	if st := nodeStatus(t, dir, isOddKey); st != "" {
+		t.Errorf("a dependency only the working tree states is in the graph (%q)", st)
+	}
+	if !strings.Contains(out, `package.json differs from the commit in the working tree`) {
+		t.Errorf("the output does not say why the dependency pass did not run:\n%s", out)
 	}
 }
