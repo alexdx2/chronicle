@@ -91,6 +91,11 @@ func (g *Graph) invalidateChangedInTx(domainKey string, revisionID int64, change
 	var staleCount int64
 	var affectedEdgeIDs, affectedNodeIDs []int64
 	var err error
+	// The rows this invalidation takes from valid to stale: a re-check that
+	// cannot decide (no verifier, several matches) puts them back when their
+	// file still has the bytes they were recorded from. Rows that were stale
+	// before it (an earlier reading withdrew them) are not among them.
+	var withdrawn map[int64]bool
 
 	if contextID > 0 {
 		var nodeIDs, edgeIDs []int64
@@ -98,7 +103,13 @@ func (g *Graph) invalidateChangedInTx(domainKey string, revisionID int64, change
 		affectedNodeIDs = nodeIDs
 		affectedEdgeIDs = edgeIDs
 	} else {
-		staleCount, affectedEdgeIDs, affectedNodeIDs, err = g.store.MarkEvidenceStaleByFiles(changedFiles)
+		var staled []int64
+		staled, affectedEdgeIDs, affectedNodeIDs, err = g.store.MarkEvidenceStaleByFilesTracked(changedFiles)
+		staleCount = int64(len(staled))
+		withdrawn = make(map[int64]bool, len(staled))
+		for _, id := range staled {
+			withdrawn[id] = true
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -132,7 +143,7 @@ func (g *Graph) invalidateChangedInTx(domainKey string, revisionID int64, change
 	var needsClaude []string
 
 	for _, fp := range changedFiles {
-		result, verifyErr := g.VerifyFileEvidence(fp, revisionID, domainKey)
+		result, verifyErr := g.verifyFileEvidence(fp, revisionID, domainKey, withdrawn)
 		if verifyErr != nil {
 			// File can't be verified mechanically — Claude needs to read it
 			needsClaude = append(needsClaude, fp)

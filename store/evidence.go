@@ -911,6 +911,21 @@ func (s *Store) MarkEvidenceStaleByFilesExcept(filePaths, keepExtractorIDs []str
 // leaves the rows keepEvidenceIDs as they are: rows of an earlier reading that
 // the file as it is now still bears out (graph.StandingReadings).
 func (s *Store) MarkEvidenceStaleByFilesKeeping(filePaths, keepExtractorIDs []string, keepEvidenceIDs []int64) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+	return s.markEvidenceStaleByFiles(filePaths, keepExtractorIDs, keepEvidenceIDs, nil)
+}
+
+// MarkEvidenceStaleByFilesTracked is MarkEvidenceStaleByFiles that also says
+// which rows it took from valid to stale: a re-check that follows can tell the
+// rows this mark withdrew from rows an earlier step had already withdrawn.
+func (s *Store) MarkEvidenceStaleByFilesTracked(filePaths []string) (staledIDs, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+	_, affectedEdgeIDs, affectedNodeIDs, err = s.markEvidenceStaleByFiles(filePaths, nil, nil, &staledIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return staledIDs, affectedEdgeIDs, affectedNodeIDs, nil
+}
+
+func (s *Store) markEvidenceStaleByFiles(filePaths, keepExtractorIDs []string, keepEvidenceIDs []int64, staled *[]int64) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 	if len(filePaths) == 0 {
 		return 0, nil, nil, nil
 	}
@@ -923,7 +938,7 @@ func (s *Store) MarkEvidenceStaleByFilesKeeping(filePaths, keepExtractorIDs []st
 	run := func(tx *Store) error {
 		seenE, seenN := map[int64]bool{}, map[int64]bool{}
 		for _, part := range chunkStrings(filePaths, sqlVarChunk) {
-			c, es, ns, e := tx.markEvidenceStaleByFilesChunk(part, keepExtractorIDs, keep)
+			c, es, ns, e := tx.markEvidenceStaleByFilesChunk(part, keepExtractorIDs, keep, staled)
 			staleCount += c
 			if e != nil {
 				return e
@@ -954,7 +969,7 @@ func (s *Store) MarkEvidenceStaleByFilesKeeping(filePaths, keepExtractorIDs []st
 	return staleCount, affectedEdgeIDs, affectedNodeIDs, nil
 }
 
-func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []string, keepIDs map[int64]bool) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
+func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []string, keepIDs map[int64]bool, staled *[]int64) (staleCount int64, affectedEdgeIDs, affectedNodeIDs []int64, err error) {
 
 	// Build placeholders.
 	placeholders := ""
@@ -1032,6 +1047,9 @@ func (s *Store) markEvidenceStaleByFilesChunk(filePaths, keepExtractorIDs []stri
 	ids := make([]int64, len(subjects))
 	for i, sub := range subjects {
 		ids[i] = sub.id
+	}
+	if staled != nil {
+		*staled = append(*staled, ids...)
 	}
 	for _, part := range chunkInt64s(ids, sqlVarChunk) {
 		updArgs := make([]any, len(part))

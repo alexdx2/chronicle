@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/alexdx2/chronicle-core/gitutil"
 	"os"
 	"time"
 
@@ -42,10 +43,27 @@ type VerifySummary struct {
 	Changed     int `json:"changed"`
 	Ambiguous   int `json:"ambiguous"`
 	Unsupported int `json:"unsupported"`
+	// Unchanged counts rows put back because their file has the bytes they
+	// were recorded from and the re-check could not decide.
+	Unchanged int `json:"unchanged,omitempty"`
 }
 
 // VerifyFileEvidence runs mechanical verification on all stale evidence for a file.
 func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey string) (*VerifyFileResult, error) {
+	return g.verifyFileEvidence(filePath, revisionID, domainKey, nil)
+}
+
+// verifyFileEvidence is VerifyFileEvidence that knows which rows the caller
+// has just taken from valid to stale (withdrawn). Such a row whose file still
+// has the bytes it was recorded from (its blob) and whose re-check cannot
+// decide (no verifier for its assertion, no assertion, the text found on
+// several lines) is put back as it was: the same bytes give the verdict they
+// gave when the row was written, and an undecided re-check is no reason to
+// withdraw it. A sweep of an unchanged commit would otherwise strip every
+// such row from the graph (a dependency's package node, a field read of a
+// common name). A decided re-check (missing, moved, verified) applies as
+// before, and a file whose bytes changed keeps the row stale for a new reading.
+func (g *Graph) verifyFileEvidence(filePath string, revisionID int64, domainKey string, withdrawn map[int64]bool) (*VerifyFileResult, error) {
 	startedAt := time.Now().UTC().Format(time.RFC3339)
 
 	// Get evidence this file needs to re-examine: stale rows, plus rows
@@ -104,9 +122,17 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 	result := &VerifyFileResult{
 		File: filePath,
 	}
+	contentBlob := ""
+	for _, ev := range evidence {
+		if withdrawn[ev.EvidenceID] && ev.BlobSHA != "" {
+			contentBlob, _ = gitutil.BlobSHA(ProjectRoot(), content)
+			break
+		}
+	}
 
 	for _, ev := range evidence {
-		item := g.verifyOneEvidence(ev, content, reg, revisionID)
+		unchanged := withdrawn[ev.EvidenceID] && ev.BlobSHA != "" && ev.BlobSHA == contentBlob
+		item := g.verifyOneEvidence(ev, content, reg, revisionID, unchanged)
 		result.Results = append(result.Results, item)
 
 		switch item.Status {
@@ -122,6 +148,8 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 			result.Summary.Ambiguous++
 		case "unsupported", "unverified":
 			result.Summary.Unsupported++
+		case "unchanged":
+			result.Summary.Unchanged++
 		default:
 			result.Summary.Changed++
 		}
@@ -153,15 +181,28 @@ func (g *Graph) VerifyFileEvidence(filePath string, revisionID int64, domainKey 
 	return result, nil
 }
 
-func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg *verify.Registry, revisionID int64) EvidenceVerifyItem {
+func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg *verify.Registry, revisionID int64, unchanged bool) EvidenceVerifyItem {
 	item := EvidenceVerifyItem{
 		EvidenceID:    ev.EvidenceID,
 		Target:        formatEvidenceTarget(ev),
 		AssertionKind: ev.AssertionKind,
 	}
+	// An undecided re-check of a row whose file has the bytes it was recorded
+	// from: the row goes back as it was (see verifyFileEvidence).
+	keepUnchanged := func(reason string) EvidenceVerifyItem {
+		item.Status = "unchanged"
+		item.Reason = reason
+		item.ActionTaken = "kept_unchanged"
+		item.NeedsClaude = false
+		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "valid", ev.VerificationStatus, ev.VerificationReason, 0, 0, revisionID)
+		return item
+	}
 
 	// If no assertion, can't verify mechanically
 	if ev.AssertionKind == "" || ev.Assertion == "" || ev.Assertion == "{}" {
+		if unchanged {
+			return keepUnchanged("no assertion; the file is unchanged since the row was recorded")
+		}
 		item.Status = "unsupported"
 		item.Reason = "no assertion — needs Claude"
 		item.ActionTaken = "kept_stale"
@@ -173,6 +214,9 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 	// Run verifier
 	vResult, err := reg.Verify(ev.AssertionKind, fileContent, json.RawMessage(ev.Assertion), locatorFromEvidence(ev))
 	if err != nil {
+		if unchanged {
+			return keepUnchanged(err.Error() + "; the file is unchanged since the row was recorded")
+		}
 		item.Status = "unsupported"
 		item.Reason = err.Error()
 		item.ActionTaken = "kept_stale"
@@ -213,11 +257,17 @@ func (g *Graph) verifyOneEvidence(ev store.EvidenceRow, fileContent []byte, reg 
 		item.ActionTaken = "kept_stale"
 
 	case "ambiguous":
+		if unchanged {
+			return keepUnchanged(vResult.Reason + "; the file is unchanged since the row was recorded")
+		}
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", "ambiguous", vResult.Reason, 0, 0, revisionID)
 		item.ActionTaken = "kept_stale"
 		item.NeedsClaude = true
 
 	default: // "unsupported" or other
+		if unchanged {
+			return keepUnchanged(vResult.Reason + "; the file is unchanged since the row was recorded")
+		}
 		_ = g.store.UpdateEvidenceVerification(ev.EvidenceID, "stale", vResult.Status, vResult.Reason, 0, 0, revisionID)
 		item.ActionTaken = "kept_stale"
 		item.NeedsClaude = true
@@ -342,11 +392,17 @@ func (g *Graph) LiveCheckEvidence(evidence []store.EvidenceRow) []LiveCheckItem 
 }
 
 func (g *Graph) recalcAffectedEdges(evidence []store.EvidenceRow) {
-	seen := map[int64]bool{}
+	seen, seenNode := map[int64]bool{}, map[int64]bool{}
 	for _, ev := range evidence {
 		if ev.TargetKind == "edge" && ev.EdgeID > 0 && !seen[ev.EdgeID] {
 			seen[ev.EdgeID] = true
 			g.RecalculateEdgeTrust(ev.EdgeID)
+		}
+		// A node's status follows its rows too: one whose rows the
+		// re-check put back is not left as the stale mark made it.
+		if ev.TargetKind == "node" && ev.NodeID > 0 && !seenNode[ev.NodeID] {
+			seenNode[ev.NodeID] = true
+			g.RecalculateNodeTrust(ev.NodeID)
 		}
 	}
 }
