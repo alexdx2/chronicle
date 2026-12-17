@@ -203,21 +203,26 @@ func Load(s *Snapshot, reg *registry.Registry, opt LoadOptions) (*graph.Graph, f
 
 	g := graph.New(st, reg)
 
-	for _, domain := range s.Header.Domains {
-		if err := g.DeriveFlows(domain, 0); err != nil {
-			closer()
-			return nil, nil, fmt.Errorf("snapshot: Load: derive flows for domain %q: %w", domain, err)
+	// Run DeriveFlows, RecalculateAllTrust, and restoreInactiveEdges inside one
+	// transaction: DeriveFlows alone performs thousands of node/edge/evidence
+	// writes on large snapshots, which would otherwise pay one fsync per write.
+	if err := st.WithTx(func(tx *store.Store) error {
+		tg := graph.New(tx, reg)
+		for _, domain := range s.Header.Domains {
+			if err := tg.DeriveFlows(domain, 0); err != nil {
+				return fmt.Errorf("snapshot: Load: derive flows for domain %q: %w", domain, err)
+			}
 		}
-	}
-
-	if err := g.RecalculateAllTrust(); err != nil {
+		if err := tg.RecalculateAllTrust(); err != nil {
+			return fmt.Errorf("snapshot: Load: recalculate trust: %w", err)
+		}
+		if err := restoreInactiveEdges(tx, s, edgeIDs); err != nil {
+			return fmt.Errorf("snapshot: Load: %w", err)
+		}
+		return nil
+	}); err != nil {
 		closer()
-		return nil, nil, fmt.Errorf("snapshot: Load: recalculate trust: %w", err)
-	}
-
-	if err := restoreInactiveEdges(st, s, edgeIDs); err != nil {
-		closer()
-		return nil, nil, fmt.Errorf("snapshot: Load: %w", err)
+		return nil, nil, err
 	}
 
 	return g, closer, nil

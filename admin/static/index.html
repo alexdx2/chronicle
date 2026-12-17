@@ -1066,11 +1066,28 @@ button,input,select,textarea{font-family:inherit}
     </template>
 
     <!-- View notes (rev3 task 2): the engine explaining an empty or
-         partial answer — one small muted line above the canvas, hidden
-         when there are none. Text only, never HTML. -->
+         partial answer — one compact line above the canvas, expandable
+         when long. Text only, never HTML. -->
     <template x-if="viewActive && viewNotes().length > 0">
-      <div data-testid="view-notes" style="padding:4px 12px;font-size:10px;color:var(--text-muted);background:var(--card);border-bottom:1px solid var(--border)"
-           x-text="viewNotes().join(' · ')"></div>
+      <div data-testid="view-notes" style="display:flex;align-items:flex-start;gap:8px;padding:4px 12px;font-size:10px;color:var(--text-muted);background:var(--card);border-bottom:1px solid var(--border)">
+        <template x-if="!(viewNotesExpanded && viewNotesIsLong())">
+          <span :style="viewNotesIsLong() ? 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' : 'flex:1;min-width:0'"
+                x-text="viewNotesText()"></span>
+        </template>
+        <template x-if="viewNotesExpanded && viewNotesIsLong()">
+          <div style="flex:1;min-width:0;max-height:160px;overflow-y:auto;line-height:1.45;display:flex;flex-direction:column;gap:3px">
+            <template x-for="(note, idx) in viewNotes()" :key="idx">
+              <div x-text="note"></div>
+            </template>
+          </div>
+        </template>
+        <template x-if="viewNotesIsLong()">
+          <button type="button" data-testid="view-notes-toggle"
+                  @click="viewNotesExpanded = !viewNotesExpanded"
+                  style="flex:none;border:1px solid var(--border);background:var(--bg);color:var(--primary);border-radius:4px;padding:1px 6px;font-size:10px;cursor:pointer;line-height:1.3"
+                  x-text="viewNotesExpanded ? 'Hide details' : 'Show details (' + viewNotes().length + ')'"></button>
+        </template>
+      </div>
     </template>
 
     <!-- Main area: canvas + side panel + filter sidebar -->
@@ -2030,6 +2047,7 @@ function dashboard() {
     viewStack: [],          // [{spec, view, title, pristineSpec}] — breadcrumb = this stack
     viewLoading: false,
     viewError: '',
+    viewNotesExpanded: false,
     viewService: '',        // selected service for C3 ('' → C3 of ALL services)
     viewSearch: '',         // name filter (Enter → spec.filter.name)
     viewDomain: '',         // resolved domain for view specs
@@ -3717,6 +3735,7 @@ function dashboard() {
       this.viewLevel = level;
       this.viewActive = true;
       this.viewStack = [];           // level switch resets the spec stack
+      this.viewNotesExpanded = false;
       this.viewPathArmFrom = null;
       this.viewSearch = '';
       // A selected service node/group carries into C3 as the drill target.
@@ -3760,6 +3779,7 @@ function dashboard() {
       this.viewActive = false;
       this.viewLevel = 'all';
       this.viewStack = [];
+      this.viewNotesExpanded = false;
       this.viewPathArmFrom = null;
       this.viewError = '';
       this.viewSearch = '';
@@ -3834,6 +3854,7 @@ function dashboard() {
         entry.origin = o.origin || top.origin || '';
         this.viewStack.splice(this.viewStack.length - 1, 1, entry);
       } else {
+        this.viewNotesExpanded = false;
         this.viewStack.push(entry);
       }
       await this.renderViewMode();
@@ -3845,6 +3866,7 @@ function dashboard() {
       if (i < this.viewStack.length - 1) {
         this.viewStack = this.viewStack.slice(0, i + 1);
       }
+      this.viewNotesExpanded = false;
       this.viewPathArmFrom = null;
       this.selectedNode = null;
       this.nodeEvidence = null;
@@ -4596,6 +4618,14 @@ function dashboard() {
     viewNotes() {
       const top = this.viewStack[this.viewStack.length - 1];
       return (top && top.view.notes) || [];
+    },
+
+    viewNotesText() {
+      return this.viewNotes().join(' · ');
+    },
+
+    viewNotesIsLong() {
+      return this.viewNotesText().length > 160;
     },
 
     // ── Filter chips: mutate the top spec's filter, replace top of stack ──

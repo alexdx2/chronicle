@@ -457,3 +457,93 @@ func TestEvidence_BlobSHARoundTripsThroughJournal(t *testing.T) {
 		t.Errorf("replayed BlobSHA = %q, want %q — blob did not survive journal rebuild", rows[0].BlobSHA, wantBlob)
 	}
 }
+
+func TestAddEvidenceDedupUsesIndexesAndUpdatesExistingRows(t *testing.T) {
+	s := openTestStore(t)
+	revID, n1, n2 := seedNodes(t, s)
+	edgeID, err := s.UpsertEdge(makeEdgeRow("edge:calls:dedup", n1, n2, revID))
+	if err != nil {
+		t.Fatalf("UpsertEdge: %v", err)
+	}
+
+	assertIndex := func(targetKind string, wantIdx string, targetID int64) {
+		t.Helper()
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+addEvidenceDedupLookup(targetKind),
+			targetKind, targetID, "ast", "myrepo", "src/orders.go", 10, "go-calls", "positive")
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN %s: %v", targetKind, err)
+		}
+		defer rows.Close()
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan plan: %v", err)
+			}
+			details = append(details, detail)
+		}
+		plan := strings.Join(details, " | ")
+		if !strings.Contains(plan, wantIdx) {
+			t.Fatalf("%s dedup plan %q does not use %s", targetKind, plan, wantIdx)
+		}
+	}
+	assertIndex("node", "idx_graph_evidence_node", n1)
+	assertIndex("edge", "idx_graph_evidence_edge", edgeID)
+
+	// Node target: positive re-add deduplicates; negative stays distinct.
+	id1, err := s.AddEvidence(makeEvidence("node", n1, 10))
+	if err != nil {
+		t.Fatalf("node add 1: %v", err)
+	}
+	nUpd := makeEvidence("node", n1, 10)
+	nUpd.Confidence = 0.77
+	id2, err := s.AddEvidence(nUpd)
+	if err != nil {
+		t.Fatalf("node add 2: %v", err)
+	}
+	if id2 != id1 {
+		t.Fatalf("node dedup created new id %d != %d", id2, id1)
+	}
+	nNeg := makeEvidence("node", n1, 10)
+	nNeg.EvidencePolarity = "negative"
+	idNeg, err := s.AddEvidence(nNeg)
+	if err != nil {
+		t.Fatalf("node negative add: %v", err)
+	}
+	if idNeg == id1 {
+		t.Fatalf("negative polarity reused positive id %d", id1)
+	}
+	nodeRows, err := s.ListEvidenceByNode(n1)
+	if err != nil || len(nodeRows) != 2 {
+		t.Fatalf("node evidence count = %d (err=%v), want 2", len(nodeRows), err)
+	}
+
+	// Edge target: positive re-add deduplicates; negative stays distinct.
+	eID1, err := s.AddEvidence(makeEvidence("edge", edgeID, 20))
+	if err != nil {
+		t.Fatalf("edge add 1: %v", err)
+	}
+	eUpd := makeEvidence("edge", edgeID, 20)
+	eUpd.Confidence = 0.66
+	eID2, err := s.AddEvidence(eUpd)
+	if err != nil {
+		t.Fatalf("edge add 2: %v", err)
+	}
+	if eID2 != eID1 {
+		t.Fatalf("edge dedup created new id %d != %d", eID2, eID1)
+	}
+	eNeg := makeEvidence("edge", edgeID, 20)
+	eNeg.EvidencePolarity = "negative"
+	eIDNeg, err := s.AddEvidence(eNeg)
+	if err != nil {
+		t.Fatalf("edge negative add: %v", err)
+	}
+	if eIDNeg == eID1 {
+		t.Fatalf("edge negative polarity reused positive id %d", eID1)
+	}
+	edgeRows, err := s.ListEvidenceByEdge(edgeID)
+	if err != nil || len(edgeRows) != 2 {
+		t.Fatalf("edge evidence count = %d (err=%v), want 2", len(edgeRows), err)
+	}
+}

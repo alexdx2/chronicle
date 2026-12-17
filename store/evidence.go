@@ -72,6 +72,27 @@ func metadataModel(metadata string) string {
 	return m.Model
 }
 
+// addEvidenceDedupLookup returns a target-specific dedup SELECT so SQLite
+// uses idx_graph_evidence_node or idx_graph_evidence_edge instead of a full
+// table scan.
+func addEvidenceDedupLookup(targetKind string) string {
+	targetFilter := "target_kind = ? AND edge_id = ? AND (node_id IS NULL OR node_id = 0)"
+	if targetKind == "node" {
+		targetFilter = "target_kind = ? AND node_id = ? AND (edge_id IS NULL OR edge_id = 0)"
+	}
+	return `
+		SELECT evidence_id FROM graph_evidence
+		WHERE ` + targetFilter + `
+		  AND source_kind = ?
+		  AND COALESCE(repo_name,'') = ?
+		  AND COALESCE(file_path,'') = ?
+		  AND COALESCE(line_start,0) = ?
+		  AND extractor_id = ?
+		  AND evidence_polarity = ?
+		LIMIT 1
+	`
+}
+
 // AddEvidence deduplicates by (target_kind, node_id/edge_id, source_kind, repo_name, file_path,
 // line_start, extractor_id). If a match is found, updates observed_at/confidence/commit_sha/
 // extractor_version. Otherwise inserts.
@@ -111,22 +132,15 @@ func (s *Store) AddEvidence(e EvidenceRow) (int64, error) {
 		domain = domainFromEdgeKey(ownerKey)
 	}
 
-	const dedupQ = `
-		SELECT evidence_id FROM graph_evidence
-		WHERE target_kind = ?
-		  AND COALESCE(node_id, 0) = COALESCE(?, 0)
-		  AND COALESCE(edge_id, 0) = COALESCE(?, 0)
-		  AND source_kind = ?
-		  AND COALESCE(repo_name,'') = ?
-		  AND COALESCE(file_path,'') = ?
-		  AND COALESCE(line_start,0) = ?
-		  AND extractor_id = ?
-		  AND evidence_polarity = ?
-		LIMIT 1
-	`
+	// Split node vs edge target predicate so SQLite uses idx_graph_evidence_node
+	// or idx_graph_evidence_edge instead of defeating both with COALESCE().
+	targetID := e.EdgeID
+	if e.TargetKind == "node" {
+		targetID = e.NodeID
+	}
 	var existingID int64
-	err := s.db.QueryRow(dedupQ,
-		e.TargetKind, nodeID, edgeID,
+	err := s.db.QueryRow(addEvidenceDedupLookup(e.TargetKind),
+		e.TargetKind, targetID,
 		e.SourceKind,
 		e.RepoName, e.FilePath, e.LineStart,
 		e.ExtractorID,

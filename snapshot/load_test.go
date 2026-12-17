@@ -719,3 +719,68 @@ func TestLoad_LegacySignalEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_DeriveFlowsBatchedWithExistingFlows(t *testing.T) {
+	reg := testRegistry(t)
+	const nEndpoints = 40
+	snap := &Snapshot{
+		Header: Header{Kind: "header", Format: Format, Version: Version, Domains: []string{"d"}, FactSchema: FactSchema},
+	}
+	ctrlKey := "code:controller:d:ordersctrl"
+	svcKey := "code:provider:d:ordersvc"
+	snap.Nodes = append(snap.Nodes,
+		Node{
+			Kind: "node", ID: ctrlKey, Layer: "code", Type: "controller", Domain: "d", Name: "OrdersCtrl", Status: "active",
+			Evidence: []Evidence{{Source: "ast", File: "src/ctrl.ts", Range: "1-1", Extractor: "chronicle-ast", ExtractorVersion: "1", Status: "valid"}},
+		},
+		Node{
+			Kind: "node", ID: svcKey, Layer: "code", Type: "provider", Domain: "d", Name: "OrderSvc", Status: "active",
+			Evidence: []Evidence{{Source: "ast", File: "src/svc.ts", Range: "1-1", Extractor: "chronicle-ast", ExtractorVersion: "1", Status: "valid"}},
+		},
+	)
+	snap.Edges = append(snap.Edges, Edge{
+		Kind: "edge", ID: ctrlKey + "->" + svcKey + ":INJECTS", Type: "INJECTS", From: ctrlKey, To: svcKey, Derivation: "hard", Active: true,
+		Evidence: []Evidence{{Source: "ast", File: "src/ctrl.ts", Range: "2-2", Extractor: "chronicle-ast", ExtractorVersion: "1", Status: "valid"}},
+	})
+	for i := 0; i < nEndpoints; i++ {
+		epKey := graph.CanonicalNodeKey(fmt.Sprintf("contract:endpoint:d:get_v1_items_%d", i))
+		flowKey := graph.CanonicalNodeKey(fmt.Sprintf("flow:use_case:d:get_v1_items_%d", i))
+		snap.Nodes = append(snap.Nodes,
+			Node{
+				Kind: "node", ID: epKey, Layer: "contract", Type: "endpoint", Domain: "d",
+				Name: fmt.Sprintf("GET /v1/items/%d", i), Status: "active",
+				Evidence: []Evidence{{Source: "ast", File: "src/ctrl.ts", Range: fmt.Sprintf("%d-%d", 10+i, 10+i), Extractor: "chronicle-ast", ExtractorVersion: "1", Status: "valid"}},
+			},
+			Node{
+				Kind: "node", ID: flowKey, Layer: "flow", Type: "use_case", Domain: "d",
+				Name: fmt.Sprintf("%d (GET /v1/items/%d)", i, i), Status: "active",
+			},
+		)
+		snap.Edges = append(snap.Edges, Edge{
+			Kind: "edge", ID: ctrlKey + "->" + epKey + ":EXPOSES_ENDPOINT", Type: "EXPOSES_ENDPOINT", From: ctrlKey, To: epKey, Derivation: "hard", Active: true,
+			Evidence: []Evidence{{Source: "ast", File: "src/ctrl.ts", Range: fmt.Sprintf("%d-%d", 10+i, 10+i), Extractor: "chronicle-ast", ExtractorVersion: "1", Status: "valid"}},
+		})
+	}
+
+	g, closeGraph, err := Load(snap, reg, LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer closeGraph()
+
+	if g.Store().InTx() {
+		t.Fatal("returned graph store is still in tx")
+	}
+	flows, err := g.Store().ListNodes(store.NodeFilter{Domain: "d", Layer: "flow"})
+	if err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	if len(flows) != nEndpoints {
+		t.Fatalf("flow count = %d, want %d", len(flows), nEndpoints)
+	}
+	for _, fn := range flows {
+		if fn.Status != "active" || fn.TrustScore <= 0 {
+			t.Errorf("flow %s status=%q trust=%v, want active with positive trust", fn.NodeKey, fn.Status, fn.TrustScore)
+		}
+	}
+}
