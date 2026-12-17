@@ -71,7 +71,7 @@ matcher = "startup|resume|clear|compact"
 
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = 'echo "Chronicle MCP: for architecture questions prefer the graph tools - start with chronicle_command help. Never call chronicle_scan_ tools directly outside chronicle_command instructions."'
+command = 'echo "Chronicle MCP: call chronicle_node_search / chronicle_impact / chronicle_query_deps directly for architecture questions; use chronicle_command for multi-step workflows, and chronicle_feedback when verifying answers against code. Never call chronicle_scan_ tools directly outside chronicle_command instructions."'
 ` + codexHookSentinelEnd + "\n"
 }
 

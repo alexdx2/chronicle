@@ -85,6 +85,7 @@ func NewRootCmd() *cobra.Command {
 		newDoctorCmd(),
 		newTruthCmd(),
 		newScanConfigCmd(),
+		newTelemetryCmd(),
 	)
 
 	return root

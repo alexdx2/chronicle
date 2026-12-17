@@ -76,6 +76,7 @@ func Tools(g *graph.Graph) []server.ServerTool {
 		{Tool: contextCreateTool(), Handler: contextCreateHandler(g)},
 		{Tool: contextArchiveTool(), Handler: contextArchiveHandler(g)},
 		{Tool: changelogQueryTool(), Handler: changelogQueryHandler(g)},
+		{Tool: feedbackTool(), Handler: feedbackHandler()},
 	}
 }
 

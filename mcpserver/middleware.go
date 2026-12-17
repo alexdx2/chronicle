@@ -9,6 +9,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/telemetry"
 	"github.com/alexdx2/chronicle-core/version"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -38,6 +39,100 @@ When the user reports an error (missing connection, wrong dependency, missing se
 2. If the graph is wrong — fix it with chronicle_import_all (add/correct nodes and edges)
 3. Then rebuild the output (diagram, query result, etc.) from the corrected graph`
 
+type telemetryState struct {
+	logged bool
+}
+
+type telemetryStateKey struct{}
+
+func ensureTelemetryState(ctx context.Context) (context.Context, *telemetryState) {
+	if st, ok := ctx.Value(telemetryStateKey{}).(*telemetryState); ok && st != nil {
+		return ctx, st
+	}
+	st := &telemetryState{}
+	return context.WithValue(ctx, telemetryStateKey{}, st), st
+}
+
+// WrapWithTelemetry records one local telemetry event per MCP tool invocation
+// without writing to a per-repo SQLite store. Place WrapWithTelemetry OUTSIDE
+// WrapWithKnowledge so Freshness is extracted from the appended knowledge line.
+// Stacking with WrapWithLogging in either order guarantees at-most-once
+// telemetry recording via shared context state.
+func WrapWithTelemetry(name string, h server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		ctx, st := ensureTelemetryState(ctx)
+		start := time.Now()
+		var result *mcplib.CallToolResult
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("panic in %s: %v", name, r)
+				}
+			}()
+			result, err = h(ctx, req)
+		}()
+		if !st.logged {
+			st.logged = true
+			durationMs := time.Since(start).Milliseconds()
+			recordMCPTelemetry(name, req.GetArguments(), result, err, durationMs)
+		}
+		return result, err
+	}
+}
+
+func recordMCPTelemetry(toolName string, params map[string]any, result *mcplib.CallToolResult, callErr error, durationMs int64) {
+	rec := telemetry.Default()
+	if rec == nil {
+		return
+	}
+	isErr := callErr != nil || (result != nil && result.IsError)
+	errSummary := ""
+	if callErr != nil {
+		errSummary = callErr.Error()
+	} else if result != nil && result.IsError {
+		errSummary = firstBlockText(result)
+	}
+	// chronicle_feedback writes its own structured KindFeedback event cleanly;
+	// avoid cluttering tool usage counts with a companion mcp_call on success.
+	if toolName == "chronicle_feedback" && !isErr {
+		return
+	}
+
+	firstTxt := firstBlockText(result)
+	kLine := knowledgeBlockText(result)
+	sig := telemetry.InspectMCPResult(toolName, firstTxt, kLine, isErr)
+	rec.Record(telemetry.Event{
+		Kind:         telemetry.KindMCPCall,
+		Client:       ConnectedClient(),
+		Tool:         toolName,
+		Query:        telemetry.ExtractQuery(toolName, params),
+		DurationMs:   durationMs,
+		IsError:      isErr,
+		ErrorSummary: errSummary,
+		ResultCount:  sig.ResultCount,
+		EmptyResult:  sig.EmptyResult,
+		Freshness:    sig.Freshness,
+		Answerable:   sig.Answerable,
+		Incomplete:   sig.Incomplete,
+	})
+	if fb := telemetry.ImplicitFeedback(toolName, params, isErr); fb != nil {
+		fb.Client = ConnectedClient()
+		rec.Record(*fb)
+	}
+}
+
+func knowledgeBlockText(result *mcplib.CallToolResult) string {
+	if result == nil || len(result.Content) == 0 {
+		return ""
+	}
+	tc, ok := result.Content[len(result.Content)-1].(mcplib.TextContent)
+	if ok && strings.HasPrefix(tc.Text, knowledgePrefix) {
+		return tc.Text
+	}
+	return ""
+}
+
 // WrapWithLogging wraps h with the same request logging core's own toolset
 // gets (mcp_request_log row + debug JSONL + post-import auto-discovery).
 // Exported for embedders — chronicle-pro's single-repo superset wraps its own
@@ -48,6 +143,7 @@ func WrapWithLogging(logStore *store.Store, name string, h server.ToolHandlerFun
 
 func loggingWrap(logStore *store.Store, toolName string, next server.ToolHandlerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		ctx, st := ensureTelemetryState(ctx)
 		start := time.Now()
 		var result *mcplib.CallToolResult
 		var err error
@@ -105,6 +201,11 @@ func loggingWrap(logStore *store.Store, toolName string, next server.ToolHandler
 		}
 
 		appendKnowledge(toolName, result, err, entry.ResultJSON)
+
+		if !st.logged {
+			st.logged = true
+			recordMCPTelemetry(toolName, req.GetArguments(), result, err, int64(durationMs))
+		}
 
 		return result, err
 	}

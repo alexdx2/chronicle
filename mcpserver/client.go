@@ -33,6 +33,9 @@ func clientSupportsSubagents() bool {
 	return strings.Contains(strings.ToLower(ConnectedClient()), "claude")
 }
 
+// ClientDetectionHooks captures the client name at initialize time.
+func ClientDetectionHooks() *server.Hooks { return clientDetectionHooks() }
+
 // clientDetectionHooks captures the client name at initialize time.
 func clientDetectionHooks() *server.Hooks {
 	hooks := &server.Hooks{}

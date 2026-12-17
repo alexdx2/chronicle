@@ -44,6 +44,7 @@ instructions exactly.
 | Graph size / last scan | chronicle_query_stats(), chronicle_scan_status() |
 | Can I rely on the graph for this question? | chronicle_check_answerable(domain=..., target=...) |
 | Record a human decision on a fact (label only, not proof) | chronicle_certify(target_kind, target_key, decision="certified" or "rejected") |
+| Report accuracy or usefulness of an answer | chronicle_feedback(verdict="accurate\|inaccurate\|incomplete\|stale\|useful\|not_useful", tool=..., node_key=..., note=...) |
 | Visual dashboard URL | chronicle_admin_url() |
 
 node_key format is layer:type:domain:name — resolve names with chronicle_node_search first.
@@ -62,6 +63,9 @@ steps driven by chronicle_command instructions and calling them cold corrupts sc
 
 ## Gotchas
 
+- Prefer query tools directly for architecture questions; reserve chronicle_command(command="help") for multi-step workflows (such as scan).
+- Search architecture entities (services, endpoints, models, topics, fields), not arbitrary local helper functions.
+- After checking a Chronicle answer against source code, call chronicle_feedback (verdict: accurate/inaccurate/incomplete/stale/useful/not_useful) so quality metrics stay grounded.
 - Empty or surprisingly small query results may mean the graph is incomplete — verify
   in source code, then persist findings with chronicle_evidence_add so the graph improves.
 - Trust/confidence is derived from evidence; never try to set it directly.`
@@ -76,13 +80,16 @@ func GlobalAgentsSection() string {
 Projects containing a .depbot/ directory use Chronicle — an MCP server exposing an
 evidence-backed knowledge graph of the codebase (services, endpoints, models, dependencies).
 
-- Entry point: call chronicle_command(command="help") to list workflows, then follow
-  the returned instructions exactly.
-- Prefer chronicle_node_search / chronicle_query_deps / chronicle_impact /
-  chronicle_query_path over grep for architecture questions.
+- Prefer chronicle_node_search(q=...) / chronicle_query_deps / chronicle_impact /
+  chronicle_query_path directly over grep for architecture questions (search architecture
+  entities like services, endpoints, models, topics — not local helper functions).
+- Multi-step workflows (such as scan): call chronicle_command(command="help") to list
+  workflows, then follow the returned instructions exactly.
 - To build or update the graph, call chronicle_command(command="scan") and follow the
   returned instructions — clients without subagents get a single-agent workflow.
 - Do NOT call chronicle_scan_* or other scan-pipeline tools outside those instructions.
+- When verifying Chronicle answers against code, record quality signals via
+  chronicle_feedback(verdict="accurate|inaccurate|incomplete|stale|useful|not_useful", ...).
 - The project-level AGENTS.md has the full tool matrix.`
 }
 

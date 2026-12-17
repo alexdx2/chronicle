@@ -14,6 +14,7 @@ import (
 	"github.com/alexdx2/chronicle-core/mcpserver"
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/telemetry"
 	"github.com/alexdx2/chronicle-core/version"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
@@ -78,6 +79,12 @@ func newMCPCmd() *cobra.Command {
 			}
 			mcpserver.SetKnowledgeLiner(mcpserver.NewStoreLiner(
 				projectDir, filepath.Base(projectDir), g.Store(), 10*time.Second))
+			telemetry.SetProcessMeta(telemetry.ProcessMeta{
+				Server: "chronicle",
+				Mode:   "single",
+				CWD:    projectDir,
+				Repos:  []string{filepath.Base(projectDir)},
+			})
 
 			liveCheck, _ := cmd.Flags().GetBool("live-check")
 			mcpserver.SetLiveCheck(liveCheck)

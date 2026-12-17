@@ -16,6 +16,7 @@ import (
 	"github.com/alexdx2/chronicle-core/registry"
 	"github.com/alexdx2/chronicle-core/scan"
 	"github.com/alexdx2/chronicle-core/store"
+	"github.com/alexdx2/chronicle-core/telemetry"
 	"github.com/spf13/cobra"
 )
 
@@ -134,14 +135,52 @@ func newHookStatusCmd() *cobra.Command {
 	}
 }
 
+type hookInput struct {
+	SessionID string         `json:"session_id"`
+	ToolName  string         `json:"tool_name"`
+	CWD       string         `json:"cwd"`
+	ToolInput map[string]any `json:"tool_input"`
+}
+
+func readHookInput(r io.Reader) hookInput {
+	data, err := io.ReadAll(io.LimitReader(r, 64<<10))
+	_, _ = io.Copy(io.Discard, r) // drain any excess so callers never get EPIPE
+	if err != nil || len(data) == 0 {
+		return hookInput{}
+	}
+	var in hookInput
+	_ = json.Unmarshal(data, &in)
+	return in
+}
+
 func newHookFireCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:    "fire",
 		Short:  "Emit the PreToolUse advisory (called by the hook; reads stdin, never blocks)",
 		Hidden: true,
 		Run: func(cmd *cobra.Command, args []string) {
-			io.Copy(io.Discard, os.Stdin) // drain hook payload; content is irrelevant
-			ctx := hookAdvisory()
+			in := readHookInput(os.Stdin)
+			ctx, rateLimited, hasGraph := hookAdvisoryDetailed()
+			if hasGraph {
+				cwd := in.CWD
+				if cwd == "" {
+					if abs, err := filepath.Abs(repoDirForGit()); err == nil {
+						cwd = abs
+					}
+				}
+				telemetry.Default().Record(telemetry.Event{
+					Kind:          telemetry.KindHookFire,
+					SessionID:     in.SessionID,
+					Client:        "claude-code",
+					Server:        "chronicle",
+					Mode:          "single",
+					CWD:           cwd,
+					Tool:          in.ToolName,
+					Query:         telemetry.ExtractQuery(in.ToolName, in.ToolInput),
+					HookNudged:    ctx != "",
+					HookRateLimit: rateLimited,
+				})
+			}
 			if ctx != "" {
 				payload := map[string]any{
 					"hookSpecificOutput": map[string]any{
@@ -220,20 +259,25 @@ func removeHookFromSettings(existing []byte, marker string) ([]byte, bool, error
 // any other silent case) must not burn the window, or a real advisory could be
 // suppressed for 10 minutes by an empty-graph check that had nothing to report.
 func hookAdvisory() string {
+	advisory, _, _ := hookAdvisoryDetailed()
+	return advisory
+}
+
+func hookAdvisoryDetailed() (advisory string, rateLimited, hasGraph bool) {
 	resolveWorktreeGraph()
 	resolveDefaults()
 	if _, err := os.Stat(dbPath); err != nil {
-		return "" // no graph in this project
+		return "", false, false // no graph in this project
 	}
 	if withinRateWindow() {
-		return "" // already nudged recently — say nothing, and read nothing
+		return "", true, true // already nudged recently — say nothing, and read nothing
 	}
-	advisory := hookCompute(dbPath, repoDirForGit())
+	advisory = hookCompute(dbPath, repoDirForGit())
 	if advisory == "" {
-		return ""
+		return "", false, true
 	}
 	touchRateMarker()
-	return advisory
+	return advisory, false, true
 }
 
 // hookCompute is the one step that opens the store and runs git. It is a
