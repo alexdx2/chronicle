@@ -871,69 +871,182 @@ func TestDeriveFlows_PreservesStaleTracedFlowWithStaleEvidence(t *testing.T) {
 }
 
 func TestDeriveFlows_RestoresTriggersFlowForActiveTracedFlow(t *testing.T) {
-	g, revID := setupFlowTestGraph(t)
-	domain := "tracedtrig"
-	ctrlKey := "code:controller:" + domain + ":api"
-	epKey := "contract:endpoint:" + domain + ":post:/twilio/incoming"
-	flowKey := "flow:use_case:" + domain + ":post:/twilio/incoming"
-	tracedStepKey := "code:provider:" + domain + ":step"
+	setup := func(t *testing.T) (*Graph, int64, string, string, string, string, int64, int64) {
+		t.Helper()
+		g, revID := setupFlowTestGraph(t)
+		domain := "tracedtrig"
+		ctrlKey := "code:controller:" + domain + ":api"
+		epKey := "contract:endpoint:" + domain + ":post:/twilio/incoming"
+		flowKey := "flow:use_case:" + domain + ":post:/twilio/incoming"
+		tracedStepKey := "code:provider:" + domain + ":step"
 
-	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
-	upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "POST /twilio/incoming")
-	upsertTestNode(t, g, revID, tracedStepKey, "code", "provider", domain, "Step")
-	upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+		upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
+		upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "POST /twilio/incoming")
+		upsertTestNode(t, g, revID, tracedStepKey, "code", "provider", domain, "Step")
+		upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
 
-	flowID, err := g.store.UpsertNode(store.NodeRow{
-		NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
-		Name: "Handle incoming call", FilePath: "src/server.ts", Status: "active",
-		LastSeenRevisionID: revID, Metadata: "{}",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	epID, _ := g.store.GetNodeIDByKey(epKey)
-	stepID, _ := g.store.GetNodeIDByKey(tracedStepKey)
-	if _, err := g.store.UpsertEdge(store.EdgeRow{
-		EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
-		FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
-		DerivationKind: "hard", Active: false, LastSeenRevisionID: revID, Metadata: "{}",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.store.UpsertEdge(store.EdgeRow{
-		EdgeKey: flowKey + "->" + tracedStepKey + ":REQUIRES", FromNodeID: flowID, ToNodeID: stepID,
-		FromNodeKey: flowKey, ToNodeKey: tracedStepKey, EdgeType: "REQUIRES",
-		DerivationKind: "hard", Active: true, LastSeenRevisionID: revID, Metadata: "{}",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	for pass := 1; pass <= 2; pass++ {
-		if err := g.DeriveFlows(domain, revID); err != nil {
-			t.Fatalf("pass %d: %v", pass, err)
-		}
-		flow, err := g.store.GetNodeByKey(flowKey)
+		flowID, err := g.store.UpsertNode(store.NodeRow{
+			NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
+			Name: "Handle incoming call", FilePath: "src/server.ts", Status: "active",
+			LastSeenRevisionID: revID, Metadata: "{}",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if flow.Name != "Handle incoming call" || flow.FilePath != "src/server.ts" {
-			t.Fatalf("pass %d mutated traced flow metadata: %+v", pass, flow)
+		epID, _ := g.store.GetNodeIDByKey(epKey)
+		stepID, _ := g.store.GetNodeIDByKey(tracedStepKey)
+		if _, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: flowKey + "->" + tracedStepKey + ":REQUIRES", FromNodeID: flowID, ToNodeID: stepID,
+			FromNodeKey: flowKey, ToNodeKey: tracedStepKey, EdgeType: "REQUIRES",
+			DerivationKind: "hard", Active: true, LastSeenRevisionID: revID, Metadata: "{}",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return g, revID, domain, epKey, flowKey, tracedStepKey, epID, flowID
+	}
+
+	t.Run("missing edge creates inferred TRIGGERS_FLOW with derive_flows evidence", func(t *testing.T) {
+		g, revID, domain, _, flowKey, tracedStepKey, epID, flowID := setup(t)
+		for pass := 1; pass <= 2; pass++ {
+			if err := g.DeriveFlows(domain, revID); err != nil {
+				t.Fatalf("pass %d: %v", pass, err)
+			}
+			flow, err := g.store.GetNodeByKey(flowKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if flow.Name != "Handle incoming call" || flow.FilePath != "src/server.ts" {
+				t.Fatalf("pass %d mutated traced flow metadata: %+v", pass, flow)
+			}
+			got := listEdgesOfType(t, g, "TRIGGERS_FLOW")
+			if len(got) != 1 || got[0].FromNodeID != epID || got[0].ToNodeID != flowID || got[0].DerivationKind != "inferred" {
+				t.Fatalf("pass %d TRIGGERS_FLOW = %+v, want active inferred edge", pass, got)
+			}
+			evs, err := g.store.ListEvidenceByEdge(got[0].EdgeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(evs) != 1 || evs[0].ExtractorID != "chronicle:derive_flows" {
+				t.Fatalf("pass %d TRIGGERS_FLOW evidence = %+v, want 1 derive_flows row", pass, evs)
+			}
+			if reqs := listEdgesOfType(t, g, "REQUIRES"); len(reqs) != 1 || reqs[0].ToNodeKey != tracedStepKey {
+				t.Fatalf("pass %d traced REQUIRES mutated: %+v", pass, reqs)
+			}
+		}
+	})
+
+	t.Run("inactive hard edge is reactivated preserving fields", func(t *testing.T) {
+		g, revID, domain, epKey, flowKey, tracedStepKey, epID, flowID := setup(t)
+		if _, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+			FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+			DerivationKind: "hard", Active: false, LastSeenRevisionID: revID,
+			Confidence: 0.99, Freshness: 0.95, TrustScore: 0.97, Metadata: `{"custom":1}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for pass := 1; pass <= 2; pass++ {
+			if err := g.DeriveFlows(domain, revID); err != nil {
+				t.Fatalf("pass %d: %v", pass, err)
+			}
+			got := listEdgesOfType(t, g, "TRIGGERS_FLOW")
+			if len(got) != 1 || got[0].DerivationKind != "hard" || got[0].Metadata != `{"custom":1}` || got[0].Confidence != 0.99 {
+				t.Fatalf("pass %d reactivated edge lost fields: %+v", pass, got)
+			}
+			evs, err := g.store.ListEvidenceByEdge(got[0].EdgeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("pass %d unexpectedly added derive_flows evidence to reactivated edge: %+v", pass, evs)
+			}
+			if reqs := listEdgesOfType(t, g, "REQUIRES"); len(reqs) != 1 || reqs[0].ToNodeKey != tracedStepKey {
+				t.Fatalf("pass %d traced REQUIRES mutated: %+v", pass, reqs)
+			}
+		}
+	})
+
+	t.Run("inactive edge with refuting evidence stays inactive", func(t *testing.T) {
+		g, revID, domain, epKey, flowKey, _, epID, flowID := setup(t)
+		edgeKey := epKey + "->" + flowKey + ":TRIGGERS_FLOW"
+		edgeID, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: edgeKey, FromNodeID: epID, ToNodeID: flowID,
+			FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+			DerivationKind: "hard", Active: false, LastSeenRevisionID: revID,
+			Confidence: 0.9, Metadata: "{}",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.store.AddEvidence(store.EvidenceRow{
+			TargetKind: "edge", EdgeID: edgeID, SourceKind: "file", FilePath: "src/server.ts",
+			ExtractorID: "chronicle-scan", EvidenceStatus: "stale", EvidencePolarity: "positive",
+			VerificationStatus: "rejected", Confidence: 0.7,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatal(err)
+		}
+		if got := listEdgesOfType(t, g, "TRIGGERS_FLOW"); len(got) != 0 {
+			t.Fatalf("refuted inactive TRIGGERS_FLOW was revived: %+v", got)
+		}
+	})
+
+	t.Run("inactive versioned edge (valid_from > 0) is reactivated in place", func(t *testing.T) {
+		g, revID, domain, epKey, flowKey, _, epID, flowID := setup(t)
+		if _, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+			FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+			DerivationKind: "hard", Active: false, ValidFromRevisionID: revID, LastSeenRevisionID: revID,
+			Confidence: 0.99, Freshness: 0.95, TrustScore: 0.97, Metadata: `{"custom":1}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatalf("DeriveFlows failed on versioned inactive edge: %v", err)
 		}
 		got := listEdgesOfType(t, g, "TRIGGERS_FLOW")
-		if len(got) != 1 || got[0].FromNodeID != epID || got[0].ToNodeID != flowID {
-			t.Fatalf("pass %d TRIGGERS_FLOW = %+v, want active restored edge", pass, got)
+		if len(got) != 1 || got[0].DerivationKind != "hard" || got[0].Metadata != `{"custom":1}` || got[0].Confidence != 0.99 {
+			t.Fatalf("reactivated versioned edge = %+v", got)
 		}
-		evs, err := g.store.ListEvidenceByEdge(got[0].EdgeID)
+	})
+
+	t.Run("inactive edge with negative polarity evidence stays inactive", func(t *testing.T) {
+		g, revID, domain, epKey, flowKey, _, epID, flowID := setup(t)
+		edgeID, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+			FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+			DerivationKind: "hard", Active: false, LastSeenRevisionID: revID,
+			Confidence: 0.9, Metadata: "{}",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(evs) != 1 || evs[0].ExtractorID != "chronicle:derive_flows" {
-			t.Fatalf("pass %d TRIGGERS_FLOW evidence = %+v, want 1 derive_flows row", pass, evs)
+		if _, err := g.store.AddEvidence(store.EvidenceRow{
+			TargetKind: "edge", EdgeID: edgeID, SourceKind: "file", FilePath: "src/server.ts",
+			ExtractorID: "chronicle-scan", EvidenceStatus: "valid", EvidencePolarity: "negative",
+			Confidence: 0.8,
+		}); err != nil {
+			t.Fatal(err)
 		}
-		if reqs := listEdgesOfType(t, g, "REQUIRES"); len(reqs) != 1 || reqs[0].ToNodeKey != tracedStepKey {
-			t.Fatalf("pass %d traced REQUIRES mutated: %+v", pass, reqs)
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatal(err)
 		}
-	}
+		if got := listEdgesOfType(t, g, "TRIGGERS_FLOW"); len(got) != 0 {
+			t.Fatalf("negative-polarity inactive TRIGGERS_FLOW was revived: %+v", got)
+		}
+	})
+
+	t.Run("closed store propagates error from flowClaimedByTrace", func(t *testing.T) {
+		g, _, _, _, flowKey, _, _, _ := setup(t)
+		if err := g.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.flowClaimedByTrace(flowKey, "other"); err == nil {
+			t.Fatal("expected error from flowClaimedByTrace on closed store, got nil")
+		}
+	})
 }
 
 func TestDeriveFlows_RetiresUnwantedRestoredInferredRequiresButKeepsHard(t *testing.T) {

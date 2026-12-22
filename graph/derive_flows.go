@@ -2,6 +2,7 @@ package graph
 
 import (
 	"encoding/json"
+	"errors"
 	"path"
 	"strings"
 
@@ -289,9 +290,18 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 		// A flow node claimed by traced flow evidence (or renamed by one) carries
 		// richer name, REQUIRES, and steps than the derived closure. Leave them
 		// alone, except restore a missing/inactive TRIGGERS_FLOW edge so an active
-		// endpoint still links to its active traced flow.
-		if claimed, _ := g.flowClaimedByTrace(flowKey, flowName); claimed {
-			if existing, err := g.store.GetNodeByKey(flowKey); err == nil && existing != nil && existing.Status == "active" {
+		// endpoint still links to its active traced flow (preserving any existing
+		// inactive edge's fields and respecting non-superseded refuting evidence).
+		claimed, err := g.flowClaimedByTrace(flowKey, flowName)
+		if err != nil {
+			return err
+		}
+		if claimed {
+			existing, err := g.store.GetNodeByKey(flowKey)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if existing != nil && existing.Status == "active" {
 				activeOnly := true
 				triggers, err := g.store.ListEdges(store.EdgeFilter{
 					FromNodeID: ep.NodeID,
@@ -304,26 +314,56 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 				}
 				if len(triggers) == 0 {
 					triggerEdgeKey := ep.NodeKey + "->" + flowKey + ":TRIGGERS_FLOW"
-					if _, err := g.store.UpsertEdge(store.EdgeRow{
-						EdgeKey:            triggerEdgeKey,
-						FromNodeID:         ep.NodeID,
-						ToNodeID:           existing.NodeID,
-						FromNodeKey:        ep.NodeKey,
-						ToNodeKey:          flowKey,
-						EdgeType:           "TRIGGERS_FLOW",
-						DerivationKind:     "inferred",
-						Active:             true,
-						LastSeenRevisionID: revisionID,
-						Confidence:         0.9,
-						Freshness:          1.0,
-						TrustScore:         0.9,
-						Metadata:           "{}",
-					}); err != nil {
+					existingEdge, err := g.store.GetEdgeByKey(triggerEdgeKey)
+					if err != nil && !errors.Is(err, store.ErrNotFound) {
 						return err
 					}
-					if err := g.addEdgeCreationEvidence(triggerEdgeKey, revisionID, "",
-						"chronicle:derive_flows", "system_generated", ""); err != nil {
-						return err
+					if existingEdge != nil {
+						evs, err := g.store.ListEvidenceByEdge(existingEdge.EdgeID)
+						if err != nil {
+							return err
+						}
+						refuted := false
+						for _, ev := range evs {
+							if ev.EvidenceStatus != "superseded" && (store.VerificationRefutes(ev.VerificationStatus) || ev.EvidencePolarity == "negative") {
+								refuted = true
+								break
+							}
+						}
+						if refuted {
+							continue
+						}
+						restored := *existingEdge
+						// Clear ValidFromRevisionID so UpsertEdge updates the row in place
+						// instead of inserting a duplicate edge_key in versioned mode.
+						restored.ValidFromRevisionID = 0
+						restored.Active = true
+						restored.LastSeenRevisionID = revisionID
+						if _, err := g.store.UpsertEdge(restored); err != nil {
+							return err
+						}
+					} else {
+						if _, err := g.store.UpsertEdge(store.EdgeRow{
+							EdgeKey:            triggerEdgeKey,
+							FromNodeID:         ep.NodeID,
+							ToNodeID:           existing.NodeID,
+							FromNodeKey:        ep.NodeKey,
+							ToNodeKey:          flowKey,
+							EdgeType:           "TRIGGERS_FLOW",
+							DerivationKind:     "inferred",
+							Active:             true,
+							LastSeenRevisionID: revisionID,
+							Confidence:         0.9,
+							Freshness:          1.0,
+							TrustScore:         0.9,
+							Metadata:           "{}",
+						}); err != nil {
+							return err
+						}
+						if err := g.addEdgeCreationEvidence(triggerEdgeKey, revisionID, "",
+							"chronicle:derive_flows", "system_generated", ""); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -468,7 +508,11 @@ func (g *Graph) retireDerivedFlowsOfNonRoutes(domainKey string, revisionID int64
 			continue // a real route
 		}
 		flowKey := flowKeyForEndpoint(domainKey, ep)
-		if claimed, _ := g.flowClaimedByTrace(flowKey, deriveFlowName(ep.Name)); claimed {
+		claimed, err := g.flowClaimedByTrace(flowKey, deriveFlowName(ep.Name))
+		if err != nil {
+			return err
+		}
+		if claimed {
 			continue
 		}
 		flow, err := g.store.GetNodeByKey(flowKey)
@@ -507,13 +551,22 @@ func (g *Graph) retireDerivedFlowsOfNonRoutes(domainKey string, revisionID int64
 // is protected until that evidence is superseded or invalidated.
 func (g *Graph) flowClaimedByTrace(flowKey, derivedName string) (bool, error) {
 	existing, err := g.store.GetNodeByKey(flowKey)
-	if err != nil || existing == nil {
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if existing == nil {
 		return false, nil
 	}
 	if existing.Status == "stale" || existing.Status == "deleted" {
-		return hasUnclosedNonDerivedFlowEvidence(g.store, existing.NodeID), nil
+		return hasUnclosedNonDerivedFlowEvidence(g.store, existing.NodeID)
 	}
-	return existing.Name != derivedName || hasNonDerivedFlowEvidence(g.store, existing.NodeID), nil
+	if existing.Name != derivedName {
+		return true, nil
+	}
+	return hasNonDerivedFlowEvidence(g.store, existing.NodeID)
 }
 
 // syncFlowRequiresMode writes requires_mode/controller_endpoints into the flow
@@ -594,25 +647,25 @@ func isNonDerivedLiveEvidence(ev store.EvidenceRow) bool {
 	return ev.ExtractorID != "chronicle:derive_flows"
 }
 
-func hasNonDerivedFlowEvidence(st *store.Store, nodeID int64) bool {
+func hasNonDerivedFlowEvidence(st *store.Store, nodeID int64) (bool, error) {
 	evs, err := st.ListEvidenceByNode(nodeID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, ev := range evs {
 		if isNonDerivedLiveEvidence(ev) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // hasUnclosedNonDerivedFlowEvidence matches valid, revalidated, and stale
 // positive non-refuted observation rows not written by derive_flows.
-func hasUnclosedNonDerivedFlowEvidence(st *store.Store, nodeID int64) bool {
+func hasUnclosedNonDerivedFlowEvidence(st *store.Store, nodeID int64) (bool, error) {
 	evs, err := st.ListEvidenceByNode(nodeID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, ev := range evs {
 		if !store.IsObservationRow(ev) || store.VerificationRefutes(ev.VerificationStatus) {
@@ -622,10 +675,10 @@ func hasUnclosedNonDerivedFlowEvidence(st *store.Store, nodeID int64) bool {
 			continue
 		}
 		if ev.ExtractorID != "chronicle:derive_flows" {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // endpointPathHasAlpha reports whether the path part of an endpoint name
