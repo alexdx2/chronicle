@@ -36,6 +36,11 @@ type DepsOptions struct {
 }
 
 // WriteDepsExtractionsOpts is WriteDepsExtractions with options.
+//
+// rep must be the complete dependency report for domainKey: any manifest
+// previously recorded under domainKey (via standing rows or unclosed
+// chronicle-deps evidence, including stale rows left by refresh phase 1) that
+// is absent from rep has its chronicle-deps evidence superseded.
 func (g *Graph) WriteDepsExtractionsOpts(domainKey string, revisionID int64, rep deps.Report, opts DepsOptions) (*ResolveExtractionsResult, error) {
 	byFile := map[string][]Fact{}
 	for _, p := range rep.Publishes {
@@ -105,25 +110,37 @@ func (g *Graph) WriteDepsExtractionsOpts(domainKey string, revisionID int64, rep
 		if err != nil {
 			return nil, err
 		}
-		n, err := g.store.SupersedeEvidenceNotIn(file, DepsExtractorID, keep, revisionID)
+		n, err := g.store.SupersedeDomainEvidenceNotIn(domainKey, file, DepsExtractorID, keep, revisionID)
 		if err != nil {
 			return nil, fmt.Errorf("deps: supersede %s: %w", file, err)
 		}
 		superseded += n
 	}
-	// A manifest that left the report (deleted, or no longer yielding facts)
-	// asserts nothing at all.
+	// A restored publication has evidence but no standing extraction rows, and
+	// refresh phase 1 may already have marked changed/deleted manifest rows stale.
+	// Include unclosed evidence paths alongside standing rows so removal still works.
+	live, err := g.store.UnclosedEvidencePathsOfDomain(domainKey, []string{DepsExtractorID})
+	if err != nil {
+		return nil, fmt.Errorf("deps: live manifests: %w", err)
+	}
 	for _, row := range previous {
-		if _, still := byFile[row.FilePath]; still {
+		live = append(live, row.FilePath)
+	}
+	sort.Strings(live)
+	for i, file := range live {
+		if i > 0 && live[i-1] == file {
 			continue
 		}
-		n, err := g.store.SupersedeEvidenceNotIn(row.FilePath, DepsExtractorID, nil, revisionID)
+		if _, still := byFile[file]; still {
+			continue
+		}
+		n, err := g.store.SupersedeDomainEvidenceNotIn(domainKey, file, DepsExtractorID, nil, revisionID)
 		if err != nil {
-			return nil, fmt.Errorf("deps: supersede removed %s: %w", row.FilePath, err)
+			return nil, fmt.Errorf("deps: supersede removed %s: %w", file, err)
 		}
 		superseded += n
-		if err := g.store.DeleteStandingExtraction(domainKey, row.FilePath, store.DepsExtractionRole); err != nil {
-			return nil, fmt.Errorf("deps: forget %s: %w", row.FilePath, err)
+		if err := g.store.DeleteStandingExtraction(domainKey, file, store.DepsExtractionRole); err != nil {
+			return nil, fmt.Errorf("deps: forget %s: %w", file, err)
 		}
 	}
 	if superseded > 0 {

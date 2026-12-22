@@ -700,3 +700,215 @@ func TestWriteDepsExtractions_MavenModulesAreServicesWithParentEdge(t *testing.T
 		t.Errorf("the aggregator must not be a service: %s", svc.NodeKey)
 	}
 }
+
+func TestDepsRestoredManifestRemovedWithoutStandingRow(t *testing.T) {
+	g, st, rev := setupTestGraph(t)
+	const file = "app/package.json"
+	rep := deps.Report{Depends: []deps.Dependency{{
+		Name: "@example/ui", Version: "1.0", Section: "dependencies", Ecosystem: "npm",
+		File: file, Line: 3, Text: `"@example/ui": "1.0"`,
+	}}}
+	if _, err := g.WriteDepsExtractions("testapp", rev, rep); err != nil {
+		t.Fatal(err)
+	}
+	// Published graphs carry evidence, but omit the standing extraction cache.
+	if err := st.DeleteStandingExtraction("testapp", file, store.DepsExtractionRole); err != nil {
+		t.Fatal(err)
+	}
+	active := true
+	check := func(want int) {
+		t.Helper()
+		rows, err := st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"})
+		if err != nil || len(rows) != want {
+			t.Fatalf("active deps=%d want %d, err=%v", len(rows), want, err)
+		}
+	}
+	check(1)
+	for i, domain := range []string{"other", "testapp", "testapp"} {
+		next, err := st.CreateRevision(domain, "", []string{"other1", "removed1", "removed2"}[i], "manual", "full", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions(domain, next, deps.Report{}); err != nil {
+			t.Fatal(err)
+		}
+		if domain == "other" {
+			check(1)
+		} else {
+			check(0)
+		}
+	}
+}
+
+func TestDepsRestoredManifestStaleByPhase1SupersedesRemovedEntries(t *testing.T) {
+	t.Run("modified manifest removes one stale dep and keeps remaining", func(t *testing.T) {
+		g, st, rev := setupTestGraph(t)
+		const file = "app/package.json"
+		rep := deps.Report{Depends: []deps.Dependency{
+			{Name: "@example/keep", Version: "1.0", Section: "dependencies", Ecosystem: "npm", File: file, Line: 3, Text: `"@example/keep": "1.0"`},
+			{Name: "@example/drop", Version: "1.0", Section: "dependencies", Ecosystem: "npm", File: file, Line: 4, Text: `"@example/drop": "1.0"`},
+		}}
+		if _, err := g.WriteDepsExtractions("testapp", rev, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteStandingExtraction("testapp", file, store.DepsExtractionRole); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate refresh phase 1 marking the changed manifest's evidence stale.
+		if _, _, _, err := st.MarkEvidenceStaleByFiles([]string{file}); err != nil {
+			t.Fatal(err)
+		}
+		next, err := st.CreateRevision("testapp", "base", "modified1", "git_hook", "incremental", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := deps.Report{Depends: []deps.Dependency{
+			{Name: "@example/keep", Version: "1.0", Section: "dependencies", Ecosystem: "npm", File: file, Line: 3, Text: `"@example/keep": "1.0"`},
+		}}
+		if _, err := g.WriteDepsExtractions("testapp", next, kept); err != nil {
+			t.Fatal(err)
+		}
+		active := true
+		edges, err := st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(edges) != 1 || !strings.Contains(edges[0].ToNodeKey, "example/keep") {
+			t.Fatalf("active DEPENDS_ON = %+v, want only @example/keep", edges)
+		}
+		unclosed, err := st.UnclosedEvidencePathsOfDomain("testapp", []string{DepsExtractorID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unclosed) != 1 || unclosed[0] != file {
+			t.Fatalf("unclosed paths = %v, want [%s]", unclosed, file)
+		}
+		allEdges, err := st.ListEdges(store.EdgeFilter{EdgeType: "DEPENDS_ON"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range allEdges {
+			evs, err := st.ListEvidenceByEdge(e.EdgeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range evs {
+				if ev.ExtractorID == DepsExtractorID && ev.EvidenceStatus == "stale" {
+					t.Fatalf("stale deps evidence survived replacement: %+v", ev)
+				}
+			}
+			if strings.Contains(e.ToNodeKey, "example/keep") {
+				var live int
+				for _, ev := range evs {
+					if ev.ExtractorID == DepsExtractorID && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
+						live++
+					}
+				}
+				if live != 1 {
+					t.Fatalf("@example/keep live deps evidence = %d, want 1 (%+v)", live, evs)
+				}
+			}
+		}
+		// Second identical call must be idempotent.
+		next2, err := st.CreateRevision("testapp", "modified1", "modified2", "git_hook", "incremental", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions("testapp", next2, kept); err != nil {
+			t.Fatal(err)
+		}
+		if edges2, err := st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"}); err != nil || len(edges2) != 1 || !strings.Contains(edges2[0].ToNodeKey, "example/keep") {
+			t.Fatalf("active DEPENDS_ON after 2nd pass = %+v, err=%v", edges2, err)
+		}
+		if unclosed2, err := st.UnclosedEvidencePathsOfDomain("testapp", []string{DepsExtractorID}); err != nil || len(unclosed2) != 1 || unclosed2[0] != file {
+			t.Fatalf("unclosed paths after 2nd pass = %v, err=%v", unclosed2, err)
+		}
+	})
+
+	t.Run("deleted manifest supersedes stale deps only in owning domain", func(t *testing.T) {
+		g, st, rev := setupTestGraph(t)
+		const file = "app/package.json"
+		rep := deps.Report{Depends: []deps.Dependency{
+			{Name: "@example/ui", Version: "1.0", Section: "dependencies", Ecosystem: "npm", File: file, Line: 3, Text: `"@example/ui": "1.0"`},
+		}}
+		if _, err := g.WriteDepsExtractions("testapp", rev, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteStandingExtraction("testapp", file, store.DepsExtractionRole); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := st.MarkEvidenceStaleByFiles([]string{file}); err != nil {
+			t.Fatal(err)
+		}
+		otherRev, err := st.CreateRevision("other", "", "other1", "manual", "full", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions("other", otherRev, deps.Report{}); err != nil {
+			t.Fatal(err)
+		}
+		active := true
+		edges, err := st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"})
+		if err != nil || len(edges) != 1 {
+			t.Fatalf("other domain must not remove testapp edge: len=%d err=%v", len(edges), err)
+		}
+		next, err := st.CreateRevision("testapp", "base", "deleted1", "git_hook", "incremental", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions("testapp", next, deps.Report{}); err != nil {
+			t.Fatal(err)
+		}
+		edges, err = st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"})
+		if err != nil || len(edges) != 0 {
+			t.Fatalf("deleted manifest stale deps must be deactivated: edges=%+v err=%v", edges, err)
+		}
+	})
+
+	t.Run("two domains sharing manifest path close only updated domain", func(t *testing.T) {
+		g, st, revA := setupTestGraph(t)
+		revB, err := st.CreateRevision("domb", "", "baseb", "manual", "full", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const file = "shared/package.json"
+		rep := deps.Report{Depends: []deps.Dependency{
+			{Name: "@example/ui", Version: "1.0", Section: "dependencies", Ecosystem: "npm", File: file, Line: 3, Text: `"@example/ui": "1.0"`},
+		}}
+		if _, err := g.WriteDepsExtractions("testapp", revA, rep); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions("domb", revB, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteStandingExtraction("testapp", file, store.DepsExtractionRole); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteStandingExtraction("domb", file, store.DepsExtractionRole); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := st.MarkEvidenceStaleByFiles([]string{file}); err != nil {
+			t.Fatal(err)
+		}
+		nextA, err := st.CreateRevision("testapp", "base", "updatea", "git_hook", "incremental", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.WriteDepsExtractions("testapp", nextA, deps.Report{}); err != nil {
+			t.Fatal(err)
+		}
+		unclosedA, err := st.UnclosedEvidencePathsOfDomain("testapp", []string{DepsExtractorID})
+		if err != nil || len(unclosedA) != 0 {
+			t.Fatalf("testapp unclosed = %v, err=%v; want empty", unclosedA, err)
+		}
+		unclosedB, err := st.UnclosedEvidencePathsOfDomain("domb", []string{DepsExtractorID})
+		if err != nil || len(unclosedB) != 1 || unclosedB[0] != file {
+			t.Fatalf("domb unclosed = %v, err=%v; want [%s]", unclosedB, err, file)
+		}
+		active := true
+		edges, err := st.ListEdges(store.EdgeFilter{Active: &active, EdgeType: "DEPENDS_ON"})
+		if err != nil || len(edges) != 1 || !strings.Contains(edges[0].FromNodeKey, ":domb:") {
+			t.Fatalf("active DEPENDS_ON = %+v, err=%v; want only domb edge", edges, err)
+		}
+	})
+}
