@@ -84,6 +84,23 @@ func (s *Store) EvidenceCoverageReport(domainKey string) (*CoverageReport, error
 // on an active edge whose source node is in the domain. A retired fact's rows
 // are withdrawn, so its file is not listed for it.
 func (s *Store) BackingFilePaths(domainKey string) (map[string]bool, error) {
+	return s.BackingFilePathsExcept(domainKey)
+}
+
+// BackingFilePathsExcept is BackingFilePaths without the evidence rows of the named extractors: a file
+// that only those extractors stand behind is not listed. (A node's own file is always listed.)
+func (s *Store) BackingFilePathsExcept(domainKey string, extractorIDs ...string) (map[string]bool, error) {
+	skip, skipArgs := "", []any(nil)
+	if len(extractorIDs) > 0 {
+		skip = ` AND e.extractor_id NOT IN (` + placeholderList(len(extractorIDs)) + `)`
+		for _, id := range extractorIDs {
+			skipArgs = append(skipArgs, id)
+		}
+	}
+	args := []any{domainKey, domainKey}
+	args = append(args, skipArgs...)
+	args = append(args, domainKey)
+	args = append(args, skipArgs...)
 	rows, err := s.db.Query(`
 		SELECT n.file_path FROM graph_nodes n
 		WHERE n.domain_key = ? AND n.status = 'active' AND COALESCE(n.file_path,'') <> ''
@@ -91,14 +108,14 @@ func (s *Store) BackingFilePaths(domainKey string) (map[string]bool, error) {
 		SELECT e.file_path FROM graph_evidence e
 		JOIN graph_nodes n ON n.node_id = e.node_id
 		WHERE n.domain_key = ? AND n.status IN ('active','stale') AND COALESCE(e.file_path,'') <> ''
-		  AND e.evidence_status IN ('valid','revalidated','stale') AND `+notCertifiedSQL("e")+`
+		  AND e.evidence_status IN ('valid','revalidated','stale') AND `+notCertifiedSQL("e")+skip+`
 		UNION
 		SELECT e.file_path FROM graph_evidence e
 		JOIN graph_edges ed ON ed.edge_id = e.edge_id
 		JOIN graph_nodes n ON n.node_id = ed.from_node_id
 		WHERE n.domain_key = ? AND ed.active = 1 AND COALESCE(e.file_path,'') <> ''
-		  AND e.evidence_status IN ('valid','revalidated','stale') AND `+notCertifiedSQL("e"),
-		domainKey, domainKey, domainKey)
+		  AND e.evidence_status IN ('valid','revalidated','stale') AND `+notCertifiedSQL("e")+skip,
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("BackingFilePaths: %w", err)
 	}

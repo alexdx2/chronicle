@@ -29,21 +29,22 @@ import (
 
 // Fact represents a single extracted observation from a source file.
 type Fact struct {
-	Kind       string   `json:"kind"`                 // import, call, decorator, http_call, dependency, model, enum, model_relation, endpoint, produces, consumes, flow, declares, parent
-	FromFile   string   `json:"from_file,omitempty"`  // source file (usually implicit from extraction context)
-	From       string   `json:"from,omitempty"`       // source entity name/identifier
-	FromType   string   `json:"from_type,omitempty"`  // node type of source: controller, provider, module, repository, service
-	To         string   `json:"to"`                   // target module/service/entity
-	ToType     string   `json:"to_type,omitempty"`    // node type of target: controller, provider, module, model, enum, topic, endpoint
-	Symbols    []string `json:"symbols,omitempty"`    // imported symbols
-	Method     string   `json:"method,omitempty"`     // HTTP method or called method name
-	Object     string   `json:"object,omitempty"`     // callee object
-	Decorator  string   `json:"decorator,omitempty"`  // decorator name
-	Target     string   `json:"target,omitempty"`     // URL or target identifier
-	Transport  string   `json:"transport,omitempty"`  // transport mechanism: "queue", "local", "kafka", etc.
-	Confidence float64  `json:"confidence,omitempty"` // agent confidence [0,1]
-	Origin     string   `json:"origin,omitempty"`     // fact provenance: "ast", "ast+llm", or "" (llm default) — set by unionFacts
-	Note       string   `json:"note,omitempty"`       // agent uncertainty/note
+	ProducerCandidate bool     `json:"producer_candidate,omitempty"`
+	Kind              string   `json:"kind"`                 // import, call, decorator, http_call, dependency, model, enum, model_relation, endpoint, produces, consumes, flow, declares, parent
+	FromFile          string   `json:"from_file,omitempty"`  // source file (usually implicit from extraction context)
+	From              string   `json:"from,omitempty"`       // source entity name/identifier
+	FromType          string   `json:"from_type,omitempty"`  // node type of source: controller, provider, module, repository, service
+	To                string   `json:"to"`                   // target module/service/entity
+	ToType            string   `json:"to_type,omitempty"`    // node type of target: controller, provider, module, model, enum, topic, endpoint
+	Symbols           []string `json:"symbols,omitempty"`    // imported symbols
+	Method            string   `json:"method,omitempty"`     // HTTP method or called method name
+	Object            string   `json:"object,omitempty"`     // callee object
+	Decorator         string   `json:"decorator,omitempty"`  // decorator name
+	Target            string   `json:"target,omitempty"`     // URL or target identifier
+	Transport         string   `json:"transport,omitempty"`  // transport mechanism: "queue", "local", "kafka", etc.
+	Confidence        float64  `json:"confidence,omitempty"` // agent confidence [0,1]
+	Origin            string   `json:"origin,omitempty"`     // fact provenance: "ast", "ast+llm", or "" (llm default) — set by unionFacts
+	Note              string   `json:"note,omitempty"`       // agent uncertainty/note
 	// ConfigSymbol is, for a config-use fact, the symbol the config table
 	// resolves when the anchor text is not that symbol itself
 	// (`CreateClient("billing")` is the anchor, Configuration["Services:BillingApi"] the symbol).
@@ -154,6 +155,16 @@ type ResolveOptions struct {
 	// Unscoped, a deterministic resolve would build the graph out of an
 	// agent's facts it never read and then mark that agent's rows resolved.
 	ExtractionRole string `json:"extraction_role,omitempty"`
+
+	// RepairFileNodes runs the source file identity repair (repairFileNodes)
+	// before the facts resolve. It probes the checked-out commit for the path
+	// of every code node, so only the resolves that judge the whole domain ask
+	// for it: the plain full resolve (ResolveExtractions), a structural sweep,
+	// the resolve of `scan --full` (headless.RunInput.FullScan) and the one that
+	// closes an MCP full scan (the active scan run in phase2_resolve). Not the
+	// other resolves of a scan, a refresh, `chronicle extract`, an MCP update or
+	// an incremental snapshot build.
+	RepairFileNodes bool `json:"repair_file_nodes,omitempty"`
 
 	// DerivedPasses controls the post-resolve passes that derive knowledge
 	// from the whole GRAPH rather than from the files just read — service
@@ -597,6 +608,9 @@ func matchesLinkedRoute(callKey, routeKey string) bool {
 // When allowDegraded is true, open obligations for files that already have extractions
 // are marked skipped so interactive scans can proceed to resolve.
 func (g *Graph) finalizeObligationsBeforeResolve(domainKey string, revisionID int64, allowDegraded bool) ([]string, error) {
+	// An obligation claimed five times is not owed any more (the sweep every claim and peek runs): it is not what
+	// keeps the gate closed.
+	g.store.SkipExhaustedObligations(revisionID, "")
 	openObligations, err := g.store.ListOpenObligations(revisionID)
 	if err != nil {
 		return nil, fmt.Errorf("finalize obligations: %w", err)
@@ -654,7 +668,7 @@ func (g *Graph) finalizeObligationsBeforeResolve(domainKey string, revisionID in
 // ResolveExtractions takes all pending extractions and builds the graph.
 // Creates nodes, edges, and evidence from the collected facts.
 func (g *Graph) ResolveExtractions(domainKey string, revisionID int64) (*ResolveExtractionsResult, error) {
-	return g.ResolveExtractionsWithOptions(domainKey, revisionID, ResolveOptions{})
+	return g.ResolveExtractionsWithOptions(domainKey, revisionID, ResolveOptions{RepairFileNodes: true})
 }
 
 // tryBeginResolve acquires the per-revision resolve guard. On success it
@@ -866,6 +880,19 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 	// for the file's own facts. Both ask fileNodeType, so both give one key.
 	g.scanFileIndex = g.buildScanFileIndex(allScanned)
 	defer func() { g.scanFileIndex = scanFileIndex{} }()
+	if opts.ExtractionRole == "" || opts.ExtractionRole == store.StructuralExtractionRole {
+		// The repair probes the checkout for every file node, so it runs only
+		// where the whole domain is judged (see ResolveOptions.RepairFileNodes),
+		// not on each resolve of a model scan or a refresh.
+		if opts.RepairFileNodes {
+			if err := g.repairFileNodes(domainKey, revisionID); err != nil {
+				return nil, fmt.Errorf("%s: repair source file identities: %w", CodeFileNodeFold, err)
+			}
+		}
+		if err := g.loadFoldedFileKeys(); err != nil {
+			return nil, fmt.Errorf("%s: load folded file keys: %w", CodeFileNodeRedirect, err)
+		}
+	}
 	g.scannedPaths = g.scannedPaths[:0]
 	for _, row := range allScanned {
 		g.scannedPaths = append(g.scannedPaths, row.FilePath)
@@ -1037,6 +1064,9 @@ func (g *Graph) resolveExtractionsInTx(domainKey string, revisionID int64, opts 
 		return nil, err
 	}
 	if err := g.reconcileFactNodes(domainKey, revisionID); err != nil {
+		return nil, err
+	}
+	if err := g.retireOrphanReferencedEntities(domainKey, revisionID); err != nil {
 		return nil, err
 	}
 	if err := g.applyBindings(domainKey, revisionID, result); err != nil {
@@ -1303,16 +1333,12 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 				resolvedPath = filepath.Join(resolvedPath, "index")
 			}
 			resolvedPath = strings.ReplaceAll(resolvedPath, "\\", "/")
-			// Strip known extensions so the key matches path-keyed nodes.
-			for _, ext := range []string{".ts", ".tsx", ".js", ".jsx"} {
-				resolvedPath = strings.TrimSuffix(resolvedPath, ext)
-			}
 			// Which real file is behind the specifier. An import names a module,
 			// not a file: "./x.service" is x.service.ts, .tsx, .js or .jsx, and
 			// only the index knows which of them the graph has actually read.
 			// A file this resolve did not read is still a file the graph may
 			// know: by a stored reading, or by the node that stands for it.
-			targetFile := g.knownFile(domainKey, resolvedPath)
+			keyPath, targetFile := g.importReferencePath(domainKey, resolvedPath)
 			if directory && targetFile == "" {
 				return g.skipCode(counts, CodeUnresolved, "directory import has no known index")
 			}
@@ -1324,7 +1350,7 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			if len(fact.Symbols) > 0 {
 				suggested = inferNodeTypeFromClassName(fact.Symbols[0])
 			}
-			toNodeKey = g.fileKey(domainKey, resolvedPath, suggested)
+			toNodeKey = g.fileKey(domainKey, keyPath, suggested)
 
 			// The KEY drops the extension by convention; the node's file_path
 			// must not. resolvedPath was passed as both, so an import target
@@ -2645,9 +2671,39 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 
 	case "produces":
 		// Produces to topic/queue.
-		// transport=local means in-process EventEmitter calls — no broker node, no graph edge.
-		if strings.ToLower(fact.Transport) == "local" {
-			return g.skip(counts, "")
+		code, detail := "", ""
+		if isTestDoubleFile(filePath) {
+			// A producer stated by a test or mock file is not architecture, whatever states it: the
+			// parser, the model, both or the structural phase. The structural phase's domain-wide re-judge
+			// of standing rows (rejudgeTestPathProducers) holds the same ruling, so a restored graph and a
+			// fresh scan agree.
+			code, detail = CodeProducerTestPath, "the producer call is in a test or mock file"
+		} else if judgedProducer(filePath, fact) {
+			_, code, detail = g.producerGate(filePath, fact)
+		}
+		if code != "" {
+			if g.rc != nil {
+				g.rc.noted = true
+			}
+			// Only a parser-only fact is stamped as the parser's: a pure model or ast+llm producer dropped for
+			// its path keeps the origin that stated it, so the ledger says who stated what was dropped.
+			if g.parserOnlyProducer(fact) {
+				if g.rc != nil {
+					g.rc.fact.Origin = OriginAST
+				}
+				fact.Origin = OriginAST
+			}
+			stage := StagePrecision
+			if code == CodeProducesLocalSkipped {
+				stage = StageResolve
+			}
+			g.noteFact(stage, filePath, fact, OutcomeDropped, code, detail)
+			return counts, nil, nil
+		}
+		// A local transport word on the fact (websocket, SignalR, socket.io, in-process) and a C# SignalR push
+		// fan out to clients without creating topics: the one rule of judgeFactChannel (channel_class.go).
+		if v := judgeFactChannel(fact, filePath, g.channelFileImports(), false); v.LocalPush != "" {
+			return g.skipCode(counts, CodeProducesLocalSkipped, v.LocalPush)
 		}
 		// A decorator whose argument is an imported constant — @Processor(MAIL_QUEUE)
 		// rather than @Processor('mail') — yields a fact with no target. Carrying
@@ -2663,11 +2719,6 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 		}
 		if g.isFunctionNameTarget(filePath, fact.To) {
 			return counts, g.detNoteUnresolved(filePath, "produces", fact.To, nil), nil
-		}
-		// WebSocket pushes (SignalR Clients.*.SendAsync, socket.io emit) are
-		// client fan-out, not broker topics — no topic node.
-		if strings.ToLower(fact.Transport) == "websocket" || strings.EqualFold(fact.Method, "SendAsync") {
-			return g.skip(counts, "")
 		}
 		fromNodeKey := g.ownFileKey(domainKey, filePath, fact.FromType)
 		fromID := g.ensureNodeID(domainKey, revisionID, fromNodeKey, inferNameFromPath(filePath), filePath)
@@ -2720,9 +2771,8 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 
 	case "consumes":
 		// Consumes from topic/queue.
-		// transport=local means in-process EventEmitter calls — no broker node, no graph edge.
 		if strings.ToLower(fact.Transport) == "local" {
-			return g.skip(counts, "")
+			return g.skipCode(counts, CodeConsumesLocalSkipped, "transport local")
 		}
 		// A decorator whose argument is an imported constant — @Processor(MAIL_QUEUE)
 		// rather than @Processor('mail') — yields a fact with no target. Carrying
@@ -3550,14 +3600,14 @@ func (g *Graph) findNodeByNameInDomain(domainKey, name string) *store.NodeRow {
 
 	// Exact case-insensitive match first
 	for _, n := range nodes {
-		if strings.ToLower(n.Name) == lower {
+		if n.Status != "deleted" && strings.ToLower(n.Name) == lower {
 			return &n
 		}
 	}
 
 	// Normalized match: strip separators, or compare as words.
 	for _, n := range nodes {
-		if sameNameLoosely(n.Name, name) {
+		if n.Status != "deleted" && sameNameLoosely(n.Name, name) {
 			return &n
 		}
 	}
@@ -3881,6 +3931,18 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 		return 0
 	}
 
+	if keeper := g.foldedFileNode(nodeKey, filePath); keeper != nil {
+		key, err := g.ensureFoldedFileNode(domainKey, revisionID, nodeKey, filePath, keeper)
+		if err != nil {
+			g.noteEvidenceErr(fmt.Errorf("%s: %w", CodeFileNodeRedirect, err))
+			return 0
+		}
+		nodeKey = key
+		if filePath != "" {
+			filePath = keeper.FilePath
+		}
+	}
+
 	g.touchEndpoint(nodeKey)
 
 	id, err := g.store.GetNodeIDByKey(nodeKey)
@@ -3953,6 +4015,7 @@ func (g *Graph) ensureNodeIDInner(domainKey string, revisionID int64, nodeKey, n
 				filePath = existing.FilePath
 			}
 			g.noteEvidenceErr(g.store.RekeyNode(existing.NodeID, existing.NodeKey, nodeKey, filePath, revisionID))
+			g.noteEvidenceErr(g.recordFileNodeRekey(existing.NodeID, existing.NodeKey, nodeKey, filePath))
 			g.detResetNameIndex()
 			g.retypeImportEdges(existing.NodeID, revisionID)
 			// The moved node needs its existence re-asserted under the new key
@@ -4145,6 +4208,9 @@ func (g *Graph) addCreationEvidence(nodeKey string, revisionID int64, name, file
 // verification (see addEdgeCreationEvidenceAs); "" leaves an existing row's
 // verification as it is.
 func (g *Graph) addCreationEvidenceAs(nodeKey string, revisionID int64, name, filePath, extractorID, assertionKind, verification, verificationReason string) error {
+	if n := g.foldedFileNode(nodeKey, filePath); n != nil {
+		nodeKey = n.NodeKey
+	}
 	id, err := g.store.GetNodeIDByKey(nodeKey)
 	if err != nil {
 		return nil
@@ -4225,6 +4291,7 @@ func (g *Graph) addEdgeCreationEvidence(edgeKey string, revisionID int64, filePa
 // was missing, the text was gone) is not said of it. "" leaves the
 // verification of an existing row as it is.
 func (g *Graph) addEdgeCreationEvidenceAs(edgeKey string, revisionID int64, filePath, extractorID, assertionKind, assertion, verification, verificationReason string) error {
+	edgeKey = g.redirectFoldedEdgeKey(edgeKey)
 	edge, err := g.store.GetEdgeByKey(edgeKey)
 	if err != nil {
 		return nil
@@ -4447,7 +4514,7 @@ func (g *Graph) mergeExternalSystemsIntoServices(domainKey string) {
 
 // foldEdgeInto merges dup, an edge on an external_system placeholder, into the
 // edge of the same type that already exists on the service svc: dup's live
-// positive evidence is restated on that edge (which is switched on again if it
+// evidence is restated on that edge (which is switched on again if it
 // was retired) and dup is deactivated. toSide says which end of dup is the
 // placeholder.
 func (g *Graph) foldEdgeInto(dup store.EdgeRow, svc store.NodeRow, toSide bool) error {
@@ -6007,7 +6074,7 @@ func (g *Graph) registerClassNameAliases(nodeID int64, fileStem string) {
 
 // buildFileImportMap builds a symbol → resolved file path map from the import facts of a file.
 // The resolved path is the module file's directory joined with the relative import specifier
-// (extension stripped), e.g.:
+// as written, e.g.:
 //
 //	moduleFile: "svc-a/src/tom/tom.module.ts"
 //	import symbols=["TomController"] to="./tom.controller"
@@ -6026,10 +6093,6 @@ func buildFileImportMap(moduleFilePath string, facts []Fact) map[string]string {
 		}
 		// Resolve the relative path from the module file's directory.
 		resolved := filepath.Join(moduleDir, f.To)
-		// Strip known TS/JS extensions so keys match path-keyed node keys.
-		for _, ext := range []string{".ts", ".tsx", ".js", ".jsx"} {
-			resolved = strings.TrimSuffix(resolved, ext)
-		}
 		// Normalize path separators.
 		resolved = strings.ReplaceAll(resolved, "\\", "/")
 		// Index each symbol imported from this path.
@@ -6058,17 +6121,14 @@ func (g *Graph) resolveViaImportMapThenClassName(domainKey string, revisionID in
 		if resolvedPath, ok := importMap[symbol]; ok {
 			// The node of the file the specifier names, whatever its type
 			// (file_node.go); the class name suggests one only as a last resort.
-			nodeKey := canonicalNodeKey(g.fileKey(domainKey, resolvedPath, inferNodeTypeFromClassName(symbol)))
+			keyPath, targetFile := g.importReferencePath(domainKey, resolvedPath)
+			nodeKey := canonicalNodeKey(g.fileKey(domainKey, keyPath, inferNodeTypeFromClassName(symbol)))
 			// Try to get existing node first.
-			if id, err := g.store.GetNodeIDByKey(nodeKey); err == nil {
-				return nodeKey, id
+			if n, err := g.store.GetNodeByKey(nodeKey); err == nil && n.Status != "deleted" {
+				return nodeKey, n.NodeID
 			}
 			// Node may not exist yet if this file hasn't been processed; ensure
 			// it, under the real file when the graph knows which one it is.
-			targetFile := g.knownFile(domainKey, resolvedPath)
-			if targetFile == "" {
-				targetFile = resolvedPath
-			}
 			id := g.ensureNodeID(domainKey, revisionID, nodeKey, inferNameFromPath(resolvedPath), targetFile)
 			if id != 0 {
 				return nodeKey, id
@@ -6262,7 +6322,7 @@ func (g *Graph) restateFileNodes(domainKey string, revisionID int64) {
 	for _, path := range paths {
 		key := canonicalNodeKey(g.fileKey(domainKey, path, g.scanFileIndex.byPath[path]))
 		id, err := g.store.GetNodeIDByKey(key)
-		if err != nil {
+		if err != nil || g.foldedFileNode(key, path) != nil {
 			// The reading states a type the file's node does not have yet, and
 			// has no fact that would ask for the node: it moves here.
 			if n := g.codeNodeOfFile(domainKey, path); n != nil && n.FilePath != "" {
@@ -6334,6 +6394,9 @@ func (g *Graph) lookupClassNameTarget(domainKey string, revisionID int64, classN
 	for _, nodeType := range []string{"provider", "controller", "module"} {
 		nodes, _ := g.store.ListNodes(store.NodeFilter{Domain: domainKey, NodeType: nodeType})
 		for _, n := range nodes {
+			if n.Status == "deleted" {
+				continue
+			}
 			if flattenName(n.Name) == flat {
 				return n.NodeKey, n.NodeID
 			}
@@ -6357,12 +6420,12 @@ func (g *Graph) lookupClassNameTarget(domainKey string, revisionID int64, classN
 	}
 	for _, c := range candidates {
 		key := canonicalNodeKey(prefix + c)
-		if id, err := g.store.GetNodeIDByKey(key); err == nil {
-			return key, id
+		if n := g.fileReferenceNode(key, ""); n != nil {
+			return n.NodeKey, n.NodeID
 		}
 		key = canonicalNodeKey("code:controller:" + domainKey + ":" + c)
-		if id, err := g.store.GetNodeIDByKey(key); err == nil {
-			return key, id
+		if n := g.fileReferenceNode(key, ""); n != nil {
+			return n.NodeKey, n.NodeID
 		}
 	}
 
@@ -7093,7 +7156,7 @@ func (g *Graph) activeCodeNodeForFile(domainKey, nodeKey, filePath string) *stor
 	}
 	var best *store.NodeRow
 	for i := range nodes {
-		if nodes[i].FilePath != filePath {
+		if nodes[i].FilePath != filePath || !isFileCodeType(nodes[i].NodeType) {
 			continue
 		}
 		if best == nil || nodes[i].NodeKey < best.NodeKey {
@@ -7807,23 +7870,28 @@ func (g *Graph) hostIsOwn(name string) bool {
 	return g.domainOwnHosts[n] || g.domainOwnHosts[flattenName(n)]
 }
 
-// endpointHasOwner says whether something other than a caller points at the
-// endpoint node: a controller, a handler, a service that exposes it.
-//
-// With host != "" the owner must also be named by the host (the exposing node's
-// key carries the service's name: "orders-api/src/orders.controller").
+// A caller or retired declaration cannot establish ownership. When the
+// host is known, match a whole service/path component of the exposing node.
+// A shorter host can be a different deployment (e.g. orders vs orders-api).
 func (g *Graph) endpointHasOwner(epID int64, host string) bool {
-	want := flattenName(strings.ToLower(host))
-	edges, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: epID})
+	active := true
+	edges, err := g.store.ListEdges(store.EdgeFilter{ToNodeID: epID, EdgeType: "EXPOSES_ENDPOINT", Active: &active})
 	if err != nil {
 		return false
 	}
+	want := flattenName(host)
 	for _, e := range edges {
-		if e.EdgeType == "CALLS_ENDPOINT" {
+		if host == "" {
+			return true
+		}
+		parts := strings.SplitN(e.FromNodeKey, ":", 4)
+		if len(parts) != 4 || want == "" {
 			continue
 		}
-		if want == "" || strings.Contains(flattenName(strings.ToLower(e.FromNodeKey)), want) {
-			return true
+		for _, component := range strings.Split(filepath.ToSlash(parts[3]), "/") {
+			if flattenName(component) == want {
+				return true
+			}
 		}
 	}
 	return false
@@ -8489,9 +8557,18 @@ func (g *Graph) reconcileFactNodes(domainKey string, revisionID int64) error {
 		if err != nil {
 			return err
 		}
-		live := false // an active edge, in or out, that the verifier did not reject
+		live := false // an active edge, in or out, that the verifier did not reject and evidence still stands behind
 		for _, e := range append(append([]store.EdgeRow{}, in...), out...) {
-			if e.Active && !edgeEvidenceAllRejected(g.store, e.EdgeID) {
+			if !e.Active || edgeEvidenceAllRejected(g.store, e.EdgeID) {
+				continue
+			}
+			// the same test retireOrphanReferencedEntities makes, so the two never
+			// retire and revive one node in turn
+			ok, err := g.store.EdgeHasLiveEvidence(e.EdgeID)
+			if err != nil {
+				return err
+			}
+			if ok {
 				live = true
 				break
 			}

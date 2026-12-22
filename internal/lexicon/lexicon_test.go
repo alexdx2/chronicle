@@ -336,3 +336,117 @@ func TestLanguageWordRows(t *testing.T) {
 }
 
 func regexpMatches(p, s string) bool { return regexp.MustCompile(p).MatchString(s) }
+
+func TestSkipEditorHistory(t *testing.T) {
+	if !Default().InSkippedDir("svc/.history/src/repairs.controller_2025.ts") {
+		t.Fatal("editor history is eligible for scanning")
+	}
+}
+
+func TestSkippedDirIsExactCaseAndTargetIsCompiledOnly(t *testing.T) {
+	lx := Default()
+	for _, p := range []string{
+		"src/target/goal.controller.ts", "src/Build/assembly.controller.ts", "app/Dist/x.ts",
+		"svc/src/Vendor/x.go", "svc/.History/a.ts", "node_modules_extra/a.ts",
+	} {
+		if lx.InSkippedDir(p) {
+			t.Errorf("%s is source, not output", p)
+		}
+	}
+	for _, p := range []string{
+		"pkg/target/target.go", "internal/target/x.go", "mypkg/target/__init__.py", "lib/target/index.js",
+		"module/src/main/java/com/acme/target/A.java",
+	} {
+		if lx.InSkippedDir(p) {
+			t.Errorf("%s is a package named target, source", p)
+		}
+	}
+	for _, p := range []string{
+		"module/target/classes/Order.java", "target/release/x.rs", "module/target/classes/application.properties",
+		"svc/target/classes/Order.class", "svc/target/generated/Order.java", "crate/target/debug/x.rs",
+		"svc/.history/a.ts", "web/node_modules/a/b.js", "web/.next/server/a.js", "py/venv/lib/a.py",
+		"py/.venv/lib/a.py", "py/lib/site-packages/a.py", "svc/build/a.ts", "svc/dist/a.js", "svc/vendor/a.go",
+	} {
+		if !lx.InSkippedDir(p) {
+			t.Errorf("%s is output or vendored", p)
+		}
+	}
+}
+
+func TestIsTestPathDirectorySuffixes(t *testing.T) {
+	lx := Default()
+	for _, p := range []string{"contests/a.ts", "src/latests/a.ts", "svc/protests/x.go"} {
+		if lx.IsTestPath(p) {
+			t.Errorf("%s is not a test directory", p)
+		}
+	}
+	for _, p := range []string{"src/IntegrationTests/a.cs", "svc/api-tests/a.ts", "svc/api_tests/a.py", "svc/api.tests/a.ts", "svc/tests/a.ts", "svc/LoginTest/a.java"} {
+		if !lx.IsTestPath(p) {
+			t.Errorf("%s is a test directory", p)
+		}
+	}
+}
+
+func TestCompoundTestDirectories(t *testing.T) {
+	lx := Default()
+	for _, dir := range []string{"unittests", "e2etests", "integrationtests", "functests", "contests",
+		"acceptancetests", "systemtests", "smoketests", "functionaltests", "apitests", "uitests", "loadtests", "protests", "latests"} {
+		want := dir != "contests" && dir != "protests" && dir != "latests"
+		if got := lx.IsTestPath("module/" + dir + "/publisher.ts"); got != want {
+			t.Errorf("IsTestPath under %s = %t, want %t", dir, got, want)
+		}
+	}
+}
+
+// SkipDirectory is the directory-level reading of the same rule: whole
+// directories the scan prunes, never one an extension-limited row only
+// partly covers, never a `target` package under a source root.
+func TestSkipDirectoryIsTheDirectoryLevelOfTheRule(t *testing.T) {
+	lx := Default()
+	for dir, want := range map[string]bool{
+		"node_modules": true, "web/.next": true, "svc/vendor/lib": true, "svc/dist": true, "svc/build": true,
+		// target/ is limited to compiled-output extensions: decided per file, never pruned whole
+		"module/target": false, "module/target/classes": false, "docs/.history": true,
+		"pkg/target": false, "lib/target": false,
+		"module/src/main/java/com/acme/target": false, "svc/src/target": false,
+		"module/obj": false, "svc/bin": false, // .NET output only, decided per file
+		"svc/src/Build": false, "svc/Dist": false,
+	} {
+		if got := lx.SkipDirectory(dir); got != want {
+			t.Errorf("SkipDirectory(%q) = %t, want %t", dir, got, want)
+		}
+	}
+	for file, want := range map[string]bool{
+		"module/obj/Gen.cs": true, "module/obj/notes.txt": false, "svc/bin/order.CS": true, "svc/bin/launch.py": false,
+	} {
+		if got := lx.InSkippedDir(file); got != want {
+			t.Errorf("InSkippedDir(%q) = %t, want %t", file, got, want)
+		}
+	}
+}
+
+// A package or chart directory named target holds source and documents; the copied-resource extensions are output
+// only under the Maven/Gradle output subdirectories (item 39).
+func TestTargetDocumentsAreOutputOnlyUnderBuildOutputDirectories(t *testing.T) {
+	lx := Default()
+	for _, p := range []string{
+		"packages/target/package.json", "packages/target/tsconfig.json", "charts/target/values.yaml",
+		"apps/target/index.html", "docs/target/notes.txt", "db/target/schema.sql", "src/main/java/com/acme/target/A.java",
+		"module/src/main/resources/target/application.yml",
+	} {
+		if lx.InSkippedDir(p) {
+			t.Errorf("%s is source or a document, not build output", p)
+		}
+	}
+	for _, p := range []string{
+		"module/target/classes/application.yml", "module/target/classes/Order.class", "module/target/test-classes/t.properties",
+		"module/target/generated-sources/annotations/Gen.java", "module/target/generated-test-sources/x.xml",
+	} {
+		if !lx.InSkippedDir(p) {
+			t.Errorf("%s is build output", p)
+		}
+	}
+	if lx.SkipDirectory("module/target/classes") || lx.SkipDirectory("packages/target") {
+		t.Error("an extension-limited row prunes no directory whole")
+	}
+}

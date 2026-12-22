@@ -285,16 +285,16 @@ func (mv *mountVerifier) repoTextFiles() []string {
 	}
 	mv.textFiles = []string{}
 	seen := map[string]bool{}
+	lx := mv.g.lex()
 	if mv.c.Code != nil {
 		for _, f := range mv.c.Code.Files {
-			if !seen[f] {
+			if !seen[f] && !lx.InSkippedDir(f) {
 				seen[f] = true
 				mv.textFiles = append(mv.textFiles, f)
 			}
 		}
 	}
 	root := mv.root()
-	lx := mv.g.lex()
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || len(mv.textFiles) >= maxRepoTextFiles {
 			return fs.SkipDir
@@ -305,12 +305,12 @@ func (mv *mountVerifier) repoTextFiles() []string {
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if rel != "." && (strings.HasPrefix(d.Name(), ".") || lx.InSkippedDir(rel+"/x")) {
+			if rel != "." && (strings.HasPrefix(d.Name(), ".") || lx.SkipDirectory(rel)) {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() || seen[rel] || lx.NonCodeExt(rel) && !manifestkind.IsPackage(rel) && !manifestkind.IsDeploy(rel) {
+		if !d.Type().IsRegular() || lx.InSkippedDir(rel) || seen[rel] || lx.NonCodeExt(rel) && !manifestkind.IsPackage(rel) && !manifestkind.IsDeploy(rel) {
 			return nil
 		}
 		seen[rel] = true

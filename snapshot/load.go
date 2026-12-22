@@ -436,12 +436,18 @@ func loadAliasesTermsCoverage(st *store.Store, s *Snapshot, nodeIDs map[string]i
 	var fileDomain map[string]string
 	if len(s.Header.Domains) > 1 {
 		fileDomain = make(map[string]string, len(s.Nodes))
+		// A node that is still active outranks a retired one: the domain that dropped a file keeps its retired
+		// nodes in the snapshot, and the domain that includes the file now owns its coverage.
+		activeDomain := make(map[string]bool, len(s.Nodes))
 		for _, n := range s.Nodes {
 			if n.File == "" || n.Domain == "" {
 				continue
 			}
-			if prev, ok := fileDomain[n.File]; !ok || n.Domain < prev {
+			active := n.Status == "active"
+			prev, ok := fileDomain[n.File]
+			if !ok || active && !activeDomain[n.File] || active == activeDomain[n.File] && n.Domain < prev {
 				fileDomain[n.File] = n.Domain // deterministic when a file spans domains
+				activeDomain[n.File] = active
 			}
 		}
 	}

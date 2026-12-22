@@ -102,7 +102,7 @@ func buildProfileStage(ctx context.Context, in BuildInput, wt, domainKey string,
 	}
 	st.inv = inv
 	in.stage("dependencies")
-	if st.deps, err = deps.ScanWithOptions(wt, inv.Manifests, deps.Options{RepoName: domainKey, AllFiles: inv.Paths()}); err != nil {
+	if st.deps, err = deps.ScanWithOptions(wt, inv.Manifests, deps.Options{RepoName: domainKey, AllFiles: inv.DepsFiles()}); err != nil {
 		return nil, err
 	}
 	in.stage("profile")

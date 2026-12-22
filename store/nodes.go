@@ -465,8 +465,8 @@ func (s *Store) SearchNodesByName(name string) ([]NodeRow, error) {
 }
 
 // DeleteNode sets the status of the node to 'deleted' (tombstone) and
-// supersedes its valid evidence — see SetNodeStatus for why deleted facts
-// must not keep valid existence evidence.
+// supersedes its valid and stale evidence. A subsequent verification must
+// not revalidate a withdrawn claim on a deleted identity.
 func (s *Store) DeleteNode(key string) error {
 	nodeID, err := s.GetNodeIDByKey(key)
 	if err != nil {
@@ -488,7 +488,7 @@ func (s *Store) DeleteNode(key string) error {
 	}); err != nil {
 		return err
 	}
-	return s.markEvidenceStatusForOwner("node", nodeID, key, "superseded")
+	return s.withdrawNodeEvidence(nodeID, key)
 }
 
 // RekeyNode re-keys a node to a new node_key (stem-merge: an import fact minted
@@ -566,17 +566,26 @@ func (s *Store) rekeyNode(nodeID int64, oldKey, newKey, filePath string, revisio
 	// search, the C4 views — answers about the type rather than the key.
 	// Rekeying a node and leaving its type behind is how one node came to be
 	// two different things depending on which column you asked.
-	layer, nodeType := layerAndTypeOf(newKey)
-	if _, err := s.db.Exec(
-		`UPDATE graph_nodes SET node_key = ?, file_path = ?, last_seen_revision_id = ?,
+	var left []EdgeRow
+	if oldKey == newKey {
+		if _, err := s.db.Exec(`UPDATE graph_nodes SET file_path = ?, last_seen_revision_id = ? WHERE node_id = ?`,
+			nullableStr(filePath), revisionID, nodeID); err != nil {
+			return fmt.Errorf("RekeyNode file path update: %w", err)
+		}
+	} else {
+		layer, nodeType := layerAndTypeOf(newKey)
+		if _, err := s.db.Exec(
+			`UPDATE graph_nodes SET node_key = ?, file_path = ?, last_seen_revision_id = ?,
 		        layer = COALESCE(NULLIF(?,''), layer), node_type = COALESCE(NULLIF(?,''), node_type)
 		 WHERE node_id = ?`,
-		newKey, nullableStr(filePath), revisionID, layer, nodeType, nodeID); err != nil {
-		return fmt.Errorf("RekeyNode node update: %w", err)
-	}
-	left, err := s.rekeyNodeEdges(nodeID, newKey)
-	if err != nil {
-		return fmt.Errorf("RekeyNode: %w", err)
+			newKey, nullableStr(filePath), revisionID, layer, nodeType, nodeID); err != nil {
+			return fmt.Errorf("RekeyNode node update: %w", err)
+		}
+		var err error
+		left, err = s.rekeyNodeEdges(nodeID, newKey)
+		if err != nil {
+			return fmt.Errorf("RekeyNode: %w", err)
+		}
 	}
 	if err := s.appendEvent(journalEvent{
 		DomainKey:  DomainFromNodeKey(oldKey),

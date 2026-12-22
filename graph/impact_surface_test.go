@@ -101,7 +101,10 @@ func TestImpact_AffectedSurfaceOverAllImpactsIsBatched(t *testing.T) {
 	}
 	sv, _ := g.store.GetNodeByKey(svc)
 	idsDone := time.Now()
-	s2 := g.collectAffectedSurface(sv.NodeID, all.Impacts, ids)
+	s2, err := g.collectAffectedSurface(sv.NodeID, all.Impacts, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("collectAffectedSurface alone over %d impacts: %v (id lookup for the test: %v)", n, time.Since(idsDone), idsDone.Sub(surfaceStart))
 	batched := time.Since(idsDone)
 	if len(s2.Endpoints) != n {
@@ -192,5 +195,15 @@ func BenchmarkImpact_AffectedSurface3000(b *testing.B) {
 		if _, err := g.QueryImpact(svc, ImpactOptions{MaxDepth: 1, TopK: 5}); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestImpactSurfaceReturnsStoreFailure(t *testing.T) {
+	g, _ := setupFlowTestGraph(t)
+	if err := g.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.collectAffectedSurface(1, nil, nil); err == nil {
+		t.Fatal("closed database produced an empty successful surface")
 	}
 }

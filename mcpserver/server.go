@@ -1262,7 +1262,31 @@ func resolveExtractionsHandler(g *graph.Graph) server.ToolHandlerFunc {
 			}
 		}
 
-		result, err := g.ResolveExtractionsWithOptions(domain, revisionID, graph.ResolveOptions{AllowDegraded: allowDegraded, IncludeDevDeps: includeDevDeps})
+		// The twin fold judges the whole domain, so it runs once, on the resolve that closes an MCP full scan:
+		// the domain's active scan run in phase2_resolve, on this revision. The revision's mode does not decide
+		// it (a commit an incremental writer claimed first keeps that mode at equal rank), and neither does
+		// any earlier resolve of the scan (phase1_resolve, endpoint_reconcile). The two ways a run closes with
+		// no resolve (no flow trigger files, "skip flows") repair the identities where they complete the run.
+		// An update (incremental) workflow has no scan run, so it never folds.
+		//
+		// The documented phase-2 sequence (mcpserver/stages.go) makes that resolve while the run is still in
+		// phase2_extract: the AfterAgents order is resolve, then scan_next_file (done=true), then snapshot_create,
+		// and scan_next_file moves the run to phase2_resolve only when it is asked. A resolve made in
+		// phase2_extract with no trace_flow obligation left open is the closing one: the run moves to
+		// phase2_resolve here, then closes below.
+		fullScan := false
+		if run, _ := g.Store().GetActiveScanRun(domain); run != nil && run.Phase == "phase2_extract" && run.RevisionID == revisionID {
+			g.Store().SkipExhaustedObligations(revisionID, "trace_flow") // the sweep every claim and peek runs
+			if pending, err := g.Store().CountPendingObligations(revisionID, "trace_flow"); err == nil && pending == 0 {
+				if err := g.Store().TransitionScanRun(run.RunID, "phase2_resolve", 0); err != nil {
+					return errorResult(fmt.Errorf("transition to phase2_resolve: %w", err)), nil
+				}
+			}
+		}
+		if run, _ := g.Store().GetActiveScanRun(domain); run != nil && run.Phase == "phase2_resolve" && run.RevisionID == revisionID {
+			fullScan = true
+		}
+		result, err := g.ResolveExtractionsWithOptions(domain, revisionID, graph.ResolveOptions{AllowDegraded: allowDegraded, IncludeDevDeps: includeDevDeps, RepairFileNodes: fullScan})
 		if err != nil {
 			return errorResult(err), nil
 		}

@@ -1118,3 +1118,38 @@ func TestRun_SanitizesWithProjectPackRules(t *testing.T) {
 		t.Fatalf("project pack rule must drop the Widget fact in a real run: dropped %d", res.Files[0].Dropped)
 	}
 }
+
+// A full scan's resolve folds twin nodes of one source file; an incremental run (extract) leaves them to
+// the sweep (item 29).
+func TestRunFoldsTwinNodesOnlyWhenItIsAFullScan(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		e := newRunEnv(t)
+		rev, err := e.g.Store().CreateRevision("d", "", e.head, "manual", "full", "{}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, typ := range []string{"module", "provider"} {
+			n := store.NodeRow{NodeKey: "code:" + typ + ":d:src/arr", Layer: "code", NodeType: typ, DomainKey: "d",
+				Name: "arr", FilePath: "src/arr.ts", Status: "active", LastSeenRevisionID: rev, Metadata: "{}"}
+			if _, err := e.g.Store().UpsertNode(n); err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, n.NodeKey)
+		}
+		in := e.input(llm.NewFake("testdata/fake"), "src/a.ts")
+		in.FullScan = full
+		if _, err := Run(context.Background(), in); err != nil {
+			t.Fatal(err)
+		}
+		folded := 0
+		for _, k := range keys {
+			if n, err := e.g.Store().GetNodeByKey(k); err == nil && n.Status == "deleted" {
+				folded++
+			}
+		}
+		if full && folded != 1 || !full && folded != 0 {
+			t.Errorf("FullScan=%t: %d twins folded", full, folded)
+		}
+	}
+}

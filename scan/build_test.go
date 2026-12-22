@@ -727,7 +727,7 @@ func TestBuild_ProfileRecordsUnsupportedChannels(t *testing.T) {
 	files["src/f1.ts"] = "client.on('ghost-events', handler)\nclient.on('orders', handler)\nimport { client } from 'bus-sdk';\n"
 	files["src/f2.ts"] = "client.once('ghost-events', handler)\nnc.subscribe('orders')\nimport { client, nc } from 'bus-sdk';\n"
 	files["src/f3.ts"] = "realtime.publish(supportChannel(id), payload)\nimport { realtime } from 'bus-sdk';\n"
-	files["src/f4.ts"] = "emitter.emit('ast-event', payload)\nimport { emitter } from 'bus-sdk';\n"
+	files["src/f4.ts"] = "producer.publish('ast-event', payload)\nimport { producer } from 'kafkajs';\n"
 	root, head := newCodeRepoT(t, files)
 	model := allAnswers(files, emptyAnswer)
 	model.answers["src/f1.ts"] = `[

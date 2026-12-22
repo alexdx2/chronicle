@@ -60,6 +60,12 @@ type Graph struct {
 	// importIndex is the import index of a resolve that has no config table (the structural phase): the files of
 	// the commit it scans, so an aliased import names a file there as it does in a full scan.
 	importIndex *CodeIndex
+	// generatedScope says the scan scope in the project's manifest was written by the profile of this run, not
+	// stated by the repository: it then excludes nothing the repository meant to exclude (see inDomainScope in routes.go).
+	generatedScope bool
+	// domainScope, when set (the structural phase), is the domain's scan scope: the evidence path repair closes the
+	// legacy rows of a file the scope excludes without a reading. Nil: every file is in scope.
+	domainScope func(path string) bool
 	// commitBlobs, when set (the structural phase), gives the blob id a file has in the commit being scanned.
 	commitBlobs func(path string) (string, bool)
 	// verifyReader, when set (a refresh pinned to a commit), reads the file the evidence is verified against.
@@ -648,6 +654,11 @@ func (g *Graph) verifyAssertionAtCreation(filePath, assertionKind, assertion str
 		}
 	}
 }
+
+// SetGeneratedScope marks the project's manifest as written by this run's profile (a snapshot build of a
+// repository with no committed manifest). A route the engine composed in a file such a scope dropped is still
+// added (W9-ADD-OUT-OF-SCOPE); only a manifest exclude the repository states itself withholds it.
+func (g *Graph) SetGeneratedScope(generated bool) { g.generatedScope = generated }
 
 // SetConfigHosts installs the config table of a domain; the resolver uses it to
 // give a host to http calls whose target is only a symbol or a path.

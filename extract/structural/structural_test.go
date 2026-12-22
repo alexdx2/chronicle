@@ -220,8 +220,8 @@ func TestResultCarriesCandidatesJSON(t *testing.T) {
 // unchanged files back in the queue, so the constant has to exist and be read
 // from one place.
 func TestPackVersion(t *testing.T) {
-	if rules.PackVersion != "1" {
-		t.Errorf("rules.PackVersion = %q, want 1", rules.PackVersion)
+	if rules.PackVersion != "2" {
+		t.Errorf("rules.PackVersion = %q, want 2", rules.PackVersion)
 	}
 }
 

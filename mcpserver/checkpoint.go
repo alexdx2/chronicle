@@ -85,6 +85,12 @@ func applyCheckpointAnswer(g *graph.Graph, runID int64, checkpointID, answer str
 		answerLower := strings.ToLower(answer)
 		// "skip" MUST be checked before the yes/ok/confirm/proceed block — order matters.
 		if strings.Contains(answerLower, "skip") {
+			// This run closes with no further resolve: the twin fold of a full scan runs here.
+			if run, err := g.Store().GetScanRun(runID); err == nil {
+				if err := g.RepairFileIdentities(run.DomainKey, run.RevisionID, nil); err != nil {
+					return nil, err
+				}
+			}
 			if err := g.Store().CompleteScanRun(runID); err != nil {
 				return nil, fmt.Errorf("complete scan run: %w", err)
 			}

@@ -354,6 +354,8 @@ func BuildSnapshot(ctx context.Context, in BuildInput) (*BuildResult, error) {
 	// The journal is for the live working copy; this database is a build artifact.
 	g.Store().SetJournaling(false)
 	res.Ledger = g.Ledger()
+	g.SetGeneratedScope(manifestGenerated)
+	g.Ledger().SetPersisted() // the snapshot build hands the ledger to its caller, which writes ledger.jsonl
 
 	// The build state is saved after each wave and once more on the way out,
 	// whatever the outcome. This defer runs before the database is closed and
@@ -759,8 +761,27 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	r.noteDomain(d.Key)
 
 	if !r.o.planOnly {
+		// What a restored graph holds at an extension-less path goes to its file first, once, before the
+		// structural phase that reads the file.
+		modes, err := commitModes(r.o.RepoRoot, r.head)
+		if err != nil {
+			return err
+		}
+		repairScope := d.Scan
+		if err := repairEvidencePathsOfTracked(r.g, d.Key, r.head, modes, &repairScope); err != nil {
+			return err
+		}
 		if _, _, _, err := r.env.VerifyPhase(r.g, d.Key, baseSha, r.head, false); err != nil {
 			return fmt.Errorf("scan: verify domain %s: %w", d.Key, err)
+		}
+		// A live code-reader row on a path the commit does not carry and no coverage names (the file was deleted
+		// before the base snapshot's commit) is a deleted file like any other.
+		unlisted, err := r.g.UnlistedCodeReaderPaths(d.Key, trackedBlobOf(modes))
+		if err != nil {
+			return err
+		}
+		if err := r.retireGoneFiles(d, &dr, unlisted); err != nil {
+			return err
 		}
 		sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, false)
 		dr.Structural = sr
@@ -802,7 +823,7 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	// that has since become a symlink must not lead the read out of the clone).
 	forced := map[string]bool{} // valid retry paths: extracted even when covered
 	if len(retry) > 0 {
-		modes, err := trackedModes(r.o.RepoRoot)
+		modes, err := commitModes(r.o.RepoRoot, r.head)
 		if err != nil {
 			return err
 		}
@@ -847,6 +868,11 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	}
 	if !r.o.planOnly {
 		if err := r.invalidateDropped(d, multi); err != nil {
+			return err
+		}
+		// Files of skipped directories state nothing: what an earlier build read
+		// from them leaves the graph, as it does in a full scan.
+		if err := r.retireSkippedDirs(d, &dr); err != nil {
 			return err
 		}
 	}
@@ -911,7 +937,7 @@ func (r *fullRun) incrementalDomain(ctx context.Context, d manifest.DomainEntry,
 	}
 	if len(todo) > 0 || len(r.pendingReadings(d)) > 0 {
 		r.extracted = nil
-		if err := r.extract(ctx, d, todo, &dr, guide); err != nil {
+		if err := r.extract(ctx, d, todo, &dr, guide, false); err != nil {
 			return err
 		}
 		gone := r.extracted
@@ -971,73 +997,75 @@ func (r *fullRun) invalidateDropped(d manifest.DomainEntry, multi bool) error {
 	if r.prevM == nil {
 		return nil
 	}
-	prev, ok := r.prevM.ScanConfigFor(d.DomainKey())
-	if !ok {
-		return nil
-	}
-	now := d.Scan
-	modes, err := trackedModes(r.o.RepoRoot)
+	st := r.g.Store()
+	modes, err := commitModes(r.o.RepoRoot, r.head)
 	if err != nil {
 		return err
 	}
-	var dropped []string
-	for p := range modes {
-		if graph.InScope(p, prev) && !graph.InScope(p, &now) {
-			if multi && r.m.DomainForFile(p) != d.Key {
-				continue
-			}
-			dropped = append(dropped, p)
+	// The same retirement a full build and a sweep make, for this domain alone: the paths the domain read as
+	// code (its own code-reader coverage rows, kept by the restored base) that its scope now leaves out. The
+	// decision is the domain's own scope, never DomainForFile, so a file another domain includes, or one that
+	// no domain maps to any more, is retired for the domain that dropped it.
+	// A restored base lands the coverage of a file no domain includes under the empty domain key, so the rows
+	// of that key count for every domain (they stay in the build database; the export omits them).
+	all, err := st.ListCoverage("")
+	if err != nil {
+		return fmt.Errorf("scan: list coverage: %w", err)
+	}
+	var cov []store.CoverageRow
+	for _, c := range all {
+		if c.DomainKey == d.Key || c.DomainKey == "" {
+			cov = append(cov, c)
 		}
 	}
+	now := d.Scan
+	dropped := outOfScopeOfCoverage(cov, func(p string) bool { _, ok := modes[p]; return ok }, &now)
 	if len(dropped) == 0 {
 		return nil
 	}
-	sort.Strings(dropped)
 	if r.rep.droppedScope == nil {
 		r.rep.droppedScope = map[string]bool{}
 	}
+	// The snapshot omits a path's coverage records (they carry no domain) only when NO domain of the current
+	// manifest includes the path: a file another domain now includes keeps its coverage, or that domain
+	// would send it to the model again.
 	for _, p := range dropped {
-		r.rep.droppedScope[p] = true
-	}
-	// Stale-mark directly: InvalidateChanged would also re-verify each path
-	// against the process cwd and could mark an unchanged file valid again.
-	// No verify step, no obligations; trust is recomputed for the owners.
-	_, edgeIDs, nodeIDs, err := r.g.Store().MarkEvidenceStaleByFiles(dropped)
-	if err != nil {
-		return fmt.Errorf("scan: stale-mark dropped files: %w", err)
-	}
-	// The coverage row must not claim the file is still observed: if the scope
-	// admits it again, its stale evidence has to be re-extracted.
-	for _, p := range dropped {
-		for _, dk := range []string{d.Key, ""} {
-			if err := r.g.Store().ClearCoverageBlob(dk, p); err != nil {
-				return fmt.Errorf("scan: clear coverage of dropped %s: %w", p, err)
+		included := false
+		for i := range r.m.Domains {
+			if graph.InScope(p, &r.m.Domains[i].Scan) {
+				included = true
+				break
 			}
 		}
-	}
-	for _, id := range edgeIDs {
-		if err := r.g.RecalculateEdgeTrust(id); err != nil {
-			return fmt.Errorf("scan: edge trust %d: %w", id, err)
+		if !included {
+			r.rep.droppedScope[p] = true
 		}
 	}
-	for _, id := range nodeIDs {
-		if err := r.g.RecalculateNodeTrust(id); err != nil {
-			return fmt.Errorf("scan: node trust %d: %w", id, err)
-		}
+	rev, _, err := st.ClaimRevision(store.RevisionClaim{
+		DomainKey: d.Key, AfterSHA: r.head, TriggerKind: "manual", Mode: "incremental",
+		Metadata: `{"kind":"scan"}`,
+	})
+	if err != nil {
+		return fmt.Errorf("scan: claim revision to retire out-of-scope files: %w", err)
 	}
-	return r.retireVanished(d, dropped)
+	_, err = r.g.RetireOutOfScopeFilesAt(d.Key, rev, dropped)
+	return err
 }
 
-// trackedModes maps every path tracked at HEAD of root to its git file mode
-// (100644/100755 regular, 120000 symlink, 160000 submodule).
-func trackedModes(root string) (map[string]string, error) {
-	files, err := trackedIndex(root)
+// commitModes includes symlinks and submodules. Staged changes must not affect
+// which files are considered deleted at the revision being scanned.
+func commitModes(root, rev string) (map[string]string, error) {
+	raw, err := gitutil.RunRaw(root, "ls-tree", "-r", "-z", rev)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scan: list tree at %s: %w", rev, err)
 	}
-	modes := make(map[string]string, len(files))
-	for p, entry := range files {
-		modes[p] = entry.mode
+	modes := map[string]string{}
+	for _, record := range strings.Split(raw, "\x00") {
+		meta, path, ok := strings.Cut(record, "\t")
+		if ok {
+			mode, _, _ := strings.Cut(meta, " ")
+			modes[path] = mode
+		}
 	}
 	return modes, nil
 }

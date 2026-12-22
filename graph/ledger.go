@@ -75,10 +75,34 @@ type Ledger struct {
 	rows     []Disposition
 	overflow int
 	once     map[string]bool
+	// persisted: the caller writes this ledger to a file when the run ends (--ledger-out, the snapshot
+	// build, extract --usage-out). A row that is stated once across runs (W7-FILE-PATH-MISSING) consumes its
+	// once-only marker only then; a ledger nobody keeps would lose the row and its one chance.
+	persisted bool
 }
 
 // NewLedger returns an empty ledger.
 func NewLedger() *Ledger { return &Ledger{} }
+
+// SetPersisted says the run's ledger is written to a file by its caller. A nil ledger ignores it.
+func (l *Ledger) SetPersisted() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.persisted = true
+	l.mu.Unlock()
+}
+
+// Persisted reports whether the caller writes this ledger to a file.
+func (l *Ledger) Persisted() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.persisted
+}
 
 // Add appends d. A nil ledger ignores it.
 func (l *Ledger) Add(d Disposition) {

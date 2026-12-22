@@ -39,12 +39,20 @@ func TestModuleImports_PerFamily(t *testing.T) {
 }
 
 func TestChannelClass_UnknownTransportStringFallsThrough(t *testing.T) {
-	for _, tr := range []string{"unknown", "none", "http", "grpc", "sse", "memory", "internal", "in_process", "event_emitter", "socketio"} {
+	for _, tr := range []string{"unknown", "none", "http", "grpc", "sse", "memory", "internal"} {
 		if got := ClassifyChannel(tr, nil, false); got != ChannelUnknown {
 			t.Errorf("%s: %s", tr, got)
 		}
 		if got := ClassifyChannel(tr, []string{"kafkajs"}, false); got != ChannelBroker {
 			t.Errorf("%s with kafkajs: %s", tr, got)
+		}
+	}
+}
+
+func TestChannelClass_LocalSpellingsAreNormalized(t *testing.T) {
+	for _, tr := range []string{"in_process", "event_emitter", "socketio", "socket.io"} {
+		if got := ClassifyChannel(tr, []string{"kafkajs"}, false); got != ChannelLocal {
+			t.Errorf("%s: %s", tr, got)
 		}
 	}
 }

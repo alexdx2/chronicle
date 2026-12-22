@@ -7,6 +7,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/store"
 	"github.com/alexdx2/chronicle-core/validate"
 )
@@ -478,6 +479,19 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 
 	// sites no claim covers
 	byFile := map[string]int{}
+	// the domain's manifest scan scope, read once and only when a site needs it
+	var scopeCfg *manifest.ScanConfig
+	scopeRead := false
+	inDomainScope := func(file string) bool {
+		if g.generatedScope {
+			// the manifest is the profile's own scope, not the repository's: a file it dropped is added
+			return true
+		}
+		if !scopeRead {
+			scopeCfg, scopeRead = domainScanScope(ProjectRoot(), domainKey), true
+		}
+		return InScope(file, scopeCfg)
+	}
 	for si := range m.Sites {
 		s := m.Sites[si]
 		if s.Client || len(s.Verbs) == 0 && !s.FS {
@@ -524,6 +538,11 @@ func (g *Graph) applyRouteModel(files []fileFacts, idx map[string]int, seen map[
 					if !scanned[anchor.File] {
 						if scanned[s.File] {
 							anchor = PrefixSite{File: s.File, Line: s.Line, Text: s.Text}
+						} else if !inDomainScope(s.File) {
+							// the manifest's scan scope excludes the file: its routes are not the domain's, however
+							// the engine reached them (a retirement of the file stays retired, and a fresh scan under
+							// the same manifest agrees, spec W9 R4)
+							continue
 						} else if !outOfScope[s.File] {
 							// a site the engine composed and reached is a fact of the code, also in a file the profile
 							// scope dropped or whose extraction failed (spec W9 R4): added, with one row per file

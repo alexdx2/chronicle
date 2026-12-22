@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/extract/ast"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/internal/lexis"
 )
 
@@ -45,6 +46,9 @@ func moduleImports(path string, src []byte) []string {
 		return ast.ModuleSpecifiers(src, false)
 	case ".go":
 		return goModuleImports(src)
+	}
+	if lexicon.Default().IsRazorFile(path) {
+		return razorModuleImports(src)
 	}
 	lines := commentFreeLines(path, src)
 	switch ext {
@@ -236,6 +240,23 @@ func jvmModuleImports(lines []string) []string {
 	for _, ln := range lines {
 		if m := jvmRe.FindStringSubmatch(ln); m != nil {
 			out = append(out, strings.TrimRight(m[1], "."))
+		}
+	}
+	return out
+}
+
+var (
+	razorCommentRe = regexp.MustCompile(`(?s)@\*.*?\*@`)
+	razorUsingRe   = regexp.MustCompile(`^\s*@using\s+(?:static\s+)?(?:\w+\s*=\s*)?([A-Za-z_][\w.]*)\s*;?\s*$`)
+)
+
+// razorModuleImports reads the `@using X` lines of a Razor file (a Blazor component, a Razor view) outside its
+// @* comments *@: they are the imports a C# file states with `using X;`.
+func razorModuleImports(src []byte) []string {
+	var out []string
+	for _, ln := range strings.Split(razorCommentRe.ReplaceAllString(string(src), ""), "\n") {
+		if m := razorUsingRe.FindStringSubmatch(strings.TrimRight(ln, "\r")); m != nil {
+			out = append(out, m[1])
 		}
 	}
 	return out

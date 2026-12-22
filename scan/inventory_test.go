@@ -167,3 +167,35 @@ func TestDroppedRootFiles_ReAddsAFileTheRouteModelReaches(t *testing.T) {
 		t.Errorf("re-added = %q, want only deep/handlers/a.ts", got)
 	}
 }
+
+// The dependency pass and the retirement of skipped directories share one rule:
+// a manifest under a skipped directory is never stated, so it is never retired
+// and recreated by the next full scan.
+func TestBuildInventory_ManifestInSkippedDirIsNotStated(t *testing.T) {
+	root, _ := newCodeRepoT(t, map[string]string{
+		"package.json":                   `{"name":"app","dependencies":{"left-pad":"1.0.0"}}`,
+		"node_modules/dep/package.json":  `{"name":"dep","version":"1.0.0"}`,
+		"svc/.history/package_2025.json": `{}`,
+		"svc/.history/package.json":      `{"name":"old"}`,
+		"src/target/package.json":        `{"name":"tgt","version":"1.0.0"}`,
+		"svc/vendor/lib/Dockerfile":      "FROM scratch",
+	})
+	inv, err := BuildInventory(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"package.json": true, "src/target/package.json": true}
+	if len(inv.Manifests) != len(want) {
+		t.Fatalf("manifests = %v", inv.Manifests)
+	}
+	for _, m := range inv.Manifests {
+		if !want[m] {
+			t.Errorf("manifest %s lies in a skipped directory", m)
+		}
+	}
+	for _, p := range inv.DepsFiles() {
+		if strings.Contains(p, "node_modules/") || strings.Contains(p, ".history/") || strings.Contains(p, "vendor/") {
+			t.Errorf("deps file %s lies in a skipped directory", p)
+		}
+	}
+}

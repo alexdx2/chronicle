@@ -353,7 +353,7 @@ func FullScan(ctx context.Context, g *graph.Graph, o FullOptions) (*FullReport, 
 				return rep, err
 			}
 		}
-		dr, err := deps.ScanWithOptions(o.RepoRoot, inv.Manifests, deps.Options{RepoName: boot.Domain, AllFiles: inv.Paths()})
+		dr, err := deps.ScanWithOptions(o.RepoRoot, inv.Manifests, deps.Options{RepoName: boot.Domain, AllFiles: inv.DepsFiles()})
 		if err != nil {
 			return rep, err
 		}
@@ -474,6 +474,16 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 	r.noteDomain(d.Key)
 
 	if !r.o.planOnly {
+		// Legacy structural rows at an extension-less path are closed once, before the structural phase: it reads
+		// their real files in scope whatever their hash says, and ends by retiring what only the closed rows backed.
+		modes, err := commitModes(r.o.RepoRoot, r.head)
+		if err != nil {
+			return err
+		}
+		repairCfg, _ := r.m.ScanConfigFor(d.DomainKey())
+		if err := repairEvidencePathsOfTracked(r.g, d.Key, r.head, modes, repairCfg); err != nil {
+			return err
+		}
 		// Structural pass: no model, no previous scan needed. A failure here is not
 		// fatal — extraction does not depend on it — but the scan is then incomplete.
 		sr, serr := r.env.StructuralPhase(r.g, d.Key, r.head, -1, true)
@@ -555,13 +565,13 @@ func (r *fullRun) scanDomain(ctx context.Context, d manifest.DomainEntry, multi 
 		// Readings an interrupted run left unresolved are resolved (and what
 		// they no longer state retired) although nothing is left to send.
 		if len(pending) > 0 {
-			if err := r.extract(ctx, d, nil, &dr, guide); err != nil {
+			if err := r.extract(ctx, d, nil, &dr, guide, true); err != nil {
 				return err
 			}
 		}
 		r.addExtra("nothing to extract: every in-scope file already covered at its current blob")
 	default:
-		if err := r.extract(ctx, d, todo, &dr, guide); err != nil {
+		if err := r.extract(ctx, d, todo, &dr, guide, true); err != nil {
 			return err
 		}
 	}
@@ -648,25 +658,98 @@ func (r *fullRun) retireDeleted(d manifest.DomainEntry, dr *DomainReport) error 
 	if err != nil {
 		return fmt.Errorf("scan: list coverage: %w", err)
 	}
-	if len(cov) == 0 {
-		return nil
-	}
-	tracked, err := trackedModes(r.o.RepoRoot)
+	backing, err := st.BackingFilePaths(d.Key)
 	if err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	var gone []string
+	tracked, err := commitModes(r.o.RepoRoot, r.head)
+	if err != nil {
+		return err
+	}
+	lx := lexicon.Default()
+	goneSet := map[string]bool{}
+	// A live code-reader row on a path the commit does not carry and no coverage names (the file was deleted
+	// before the snapshot's commit) is a deleted file like any other.
+	unlisted, err := r.g.UnlistedCodeReaderPaths(d.Key, trackedBlobOf(tracked))
+	if err != nil {
+		return err
+	}
+	for _, p := range unlisted {
+		goneSet[p] = true
+	}
 	for _, c := range cov {
-		if _, ok := tracked[c.FilePath]; !ok && !seen[c.FilePath] {
-			seen[c.FilePath] = true
-			gone = append(gone, c.FilePath)
+		if _, ok := tracked[c.FilePath]; !ok || lx.InSkippedDir(c.FilePath) {
+			goneSet[c.FilePath] = true
 		}
 	}
+	for p := range backing {
+		if lx.InSkippedDir(p) {
+			goneSet[p] = true
+		}
+	}
+	// What the domain's manifest no longer includes is not deleted (the file is in the commit and another
+	// domain may scan it): this domain's own facts on it are retired, the way a refresh --sweep does.
+	scanCfg, _ := r.m.ScanConfigFor(d.DomainKey())
+	outOfScope := outOfScopeOfCoverage(cov, func(p string) bool { _, ok := tracked[p]; return ok }, scanCfg)
+	if len(outOfScope) > 0 {
+		rev, _, err := st.ClaimRevision(store.RevisionClaim{
+			DomainKey: d.Key, AfterSHA: r.head, TriggerKind: "manual", Mode: "incremental",
+			Metadata: `{"kind":"scan"}`,
+		})
+		if err != nil {
+			return fmt.Errorf("scan: claim revision to retire out-of-scope files: %w", err)
+		}
+		if _, err := r.g.RetireOutOfScopeFilesAt(d.Key, rev, outOfScope); err != nil {
+			return err
+		}
+	}
+	return r.retireGoneFiles(d, dr, sortedMapKeys(goneSet))
+}
+
+// skippedDirPaths are the files of the domain that a scan once read or that back
+// a fact and that lie under a skipped directory: output or vendored code states
+// nothing, whatever an earlier scan read.
+func skippedDirPaths(st *store.Store, domainKey string) ([]string, error) {
+	cov, err := st.ListCoverage(domainKey)
+	if err != nil {
+		return nil, fmt.Errorf("scan: list coverage: %w", err)
+	}
+	backing, err := st.BackingFilePaths(domainKey)
+	if err != nil {
+		return nil, err
+	}
+	lx := lexicon.Default()
+	set := map[string]bool{}
+	for _, c := range cov {
+		if lx.InSkippedDir(c.FilePath) {
+			set[c.FilePath] = true
+		}
+	}
+	for p := range backing {
+		if lx.InSkippedDir(p) {
+			set[p] = true
+		}
+	}
+	return sortedMapKeys(set), nil
+}
+
+// retireSkippedDirs retires what files of skipped directories vouched for. The
+// full scan does it through retireDeleted; an incremental build calls it alone.
+func (r *fullRun) retireSkippedDirs(d manifest.DomainEntry, dr *DomainReport) error {
+	gone, err := skippedDirPaths(r.g.Store(), d.Key)
+	if err != nil {
+		return err
+	}
+	return r.retireGoneFiles(d, dr, gone)
+}
+
+// retireGoneFiles: the evidence of the files goes stale, the facts nothing else
+// backs are retired, and the coverage rows are dropped.
+func (r *fullRun) retireGoneFiles(d manifest.DomainEntry, dr *DomainReport, gone []string) error {
+	st := r.g.Store()
 	if len(gone) == 0 {
 		return nil
 	}
-	sort.Strings(gone)
 	if _, _, _, err := st.MarkEvidenceStaleByFiles(gone); err != nil {
 		return fmt.Errorf("scan: mark deleted files' evidence stale: %w", err)
 	}
@@ -802,7 +885,7 @@ func reopenObligations(st *store.Store, domainKey, head string, done []string) e
 // inScopeFiles lists tracked files inside the domain's scan scope (and, with
 // several domains, owned by this one), in git's order.
 func (r *fullRun) inScopeFiles(d manifest.DomainEntry, cfg *manifest.ScanConfig, multi bool) ([]string, error) {
-	out, err := gitutil.RunRaw(r.o.RepoRoot, "-c", "core.quotePath=false", "ls-files", "-z")
+	out, err := gitutil.RunRaw(r.o.RepoRoot, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", r.head)
 	if err != nil {
 		return nil, fmt.Errorf("scan: list tracked files: %w", err)
 	}
@@ -853,11 +936,15 @@ func (r *fullRun) skipIrregular(p string) bool {
 
 // extract runs the headless pipeline over todo and folds the per-file outcomes
 // into the report. A cancelled or failed run still contributes what it did.
-func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []string, dr *DomainReport, guide *headless.GuideSet) error {
+//
+// full says the run is a full scan of the domain (scan --full, scanDomain): only then does the resolve fold the
+// twin nodes of a source file (graph.ResolveOptions.RepairFileNodes). The incremental snapshot build
+// (incrementalDomain) reads the files of one change and leaves the identities as they stand.
+func (r *fullRun) extract(ctx context.Context, d manifest.DomainEntry, todo []string, dr *DomainReport, guide *headless.GuideSet, full bool) error {
 	model := r.o.Backend.Name() + ":" + r.o.Backend.Model()
 	res, runErr := headless.Run(ctx, headless.RunInput{
 		G: r.g, RepoRoot: r.o.RepoRoot, ChronicleDir: paths.DirAt(r.o.RepoRoot), Domain: d.Key, Manifest: r.m,
-		HeadSHA: r.head, Files: todo, Backend: r.o.Backend, Concurrency: r.o.Concurrency,
+		HeadSHA: r.head, Files: todo, FullScan: full, Backend: r.o.Backend, Concurrency: r.o.Concurrency,
 		ContextWindow: r.o.ContextWindow, FileTimeout: r.o.FileTimeout,
 		OnFileDone: r.o.OnFileDone, OnLayer: r.o.OnStage, Guide: guide, VersionFor: versionFrom(guide, r.o.RepoRoot), IsTest: r.isTest(d),
 		Note: r.configNote(d.Key),

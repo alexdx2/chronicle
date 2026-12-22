@@ -191,6 +191,10 @@ func (s *Store) applyJournalEvent(ev flushedEvent) error {
 			return fmt.Errorf("node_rekey %s: %w", ev.Key, err)
 		}
 		newKey := str("new_key")
+		if newKey == ev.Key {
+			_, err := s.db.Exec(`UPDATE graph_nodes SET file_path = ? WHERE node_id = ?`, nullableStr(str("file_path")), nodeID)
+			return err
+		}
 		if to := str("displace_to"); to != "" {
 			if err := s.displaceNode(nodeID, newKey, to); err != nil {
 				return fmt.Errorf("node_rekey %s: %w", ev.Key, err)

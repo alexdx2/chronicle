@@ -2,6 +2,10 @@ package graph
 
 import (
 	"fmt"
+	"os"
+	"slices"
+
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 
 	"github.com/alexdx2/chronicle-core/store"
 )
@@ -77,11 +81,28 @@ func (g *Graph) RefreshFromDiff(domainKey, headSHA string, changedFiles, deleted
 // it, and the verification judges the evidence against that, not against a working tree that may carry a
 // local edit (an import HEAD removed, put back by hand, is not an import of the commit).
 func (g *Graph) RefreshFromDiffAt(domainKey, headSHA string, changedFiles, deletedFiles []string, read func(path string) ([]byte, error)) (*RefreshResult, error) {
-	if read != nil {
-		prev := g.verifyReader
-		g.verifyReader = read
-		defer func() { g.verifyReader = prev }()
+	prev := g.verifyReader
+	defer func() { g.verifyReader = prev }()
+	if read == nil {
+		read = prev
 	}
+	if len(deletedFiles) > 0 {
+		deleted := make(map[string]bool, len(deletedFiles))
+		for _, file := range deletedFiles {
+			deleted[file] = true
+		}
+		fallback := read
+		if fallback == nil {
+			fallback = func(file string) ([]byte, error) { return os.ReadFile(signalPath(ProjectRoot(), file)) }
+		}
+		read = func(file string) ([]byte, error) {
+			if deleted[file] {
+				return nil, os.ErrNotExist
+			}
+			return fallback(file)
+		}
+	}
+	g.verifyReader = read
 	res := &RefreshResult{
 		HeadSHA:      headSHA,
 		ChangedFiles: len(changedFiles),
@@ -118,7 +139,7 @@ func (g *Graph) RefreshFromDiffAt(domainKey, headSHA string, changedFiles, delet
 		return nil, fmt.Errorf("RefreshFromDiff: invalidate: %w", err)
 	}
 	res.Invalidated = inv
-	res.PendingSemantic = inv.NeedsClaude
+	res.PendingSemantic = slices.DeleteFunc(slices.Clone(inv.NeedsClaude), lexicon.Default().InSkippedDir)
 
 	// A deleted file states nothing any more and no later step reads it again
 	// (`chronicle extract` plans from files that exist), so what only it
@@ -131,6 +152,12 @@ func (g *Graph) RefreshFromDiffAt(domainKey, headSHA string, changedFiles, delet
 		if _, err = g.SettleStemKeysOfDeleted(domainKey, deletedFiles, revID); err != nil {
 			return nil, fmt.Errorf("RefreshFromDiff: settle the keys of files that shared a stem with a deleted one: %w", err)
 		}
+	}
+
+	// What the retirements above left behind: an endpoint or a topic that only
+	// its creation row and edges without live evidence stand behind.
+	if err := g.retireOrphanReferencedEntities(domainKey, revID); err != nil {
+		return nil, fmt.Errorf("RefreshFromDiff: retire orphan referenced entities: %w", err)
 	}
 
 	// Snapshot so the dashboard and changelog record the refresh point.

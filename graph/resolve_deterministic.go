@@ -412,6 +412,7 @@ func (g *Graph) detUniqueTarget(domainKey, name, layer string, nodeTypes []strin
 // being resolved.
 
 func (g *Graph) resolverEdgeEvidence(edgeKey string, in validate.EvidenceInput) (int64, error) {
+	edgeKey = g.redirectFoldedEdgeKey(edgeKey)
 	in.SourceKind, in.ExtractorID, in.ExtractorVersion, in.Metadata =
 		g.detStampEvidence(in.SourceKind, in.ExtractorID, in.ExtractorVersion, in.Metadata)
 	id, err := g.AddEdgeEvidence(edgeKey, in)
@@ -420,6 +421,9 @@ func (g *Graph) resolverEdgeEvidence(edgeKey string, in validate.EvidenceInput) 
 }
 
 func (g *Graph) resolverNodeEvidence(nodeKey string, in validate.EvidenceInput) (int64, error) {
+	if n := g.foldedFileNode(nodeKey, ""); n != nil {
+		nodeKey = n.NodeKey
+	}
 	in.SourceKind, in.ExtractorID, in.ExtractorVersion, in.Metadata =
 		g.detStampEvidence(in.SourceKind, in.ExtractorID, in.ExtractorVersion, in.Metadata)
 	id, err := g.AddNodeEvidence(nodeKey, in)
@@ -456,13 +460,14 @@ func (g *Graph) detImportMapTarget(domainKey, symbol string, importMap map[strin
 		return "", 0
 	}
 	// One file is one node, whatever type it is keyed as.
+	resolvedPath, _ = g.importReferencePath(domainKey, resolvedPath)
 	if n := g.codeNodeOfFile(domainKey, resolvedPath); n != nil {
 		return n.NodeKey, n.NodeID
 	}
 	for _, nodeType := range []string{"provider", "controller", "module"} {
 		key := g.typedFileKey(domainKey, resolvedPath, nodeType)
-		if id, err := g.store.GetNodeIDByKey(key); err == nil && id > 0 {
-			return key, id
+		if n := g.fileReferenceNode(key, resolvedPath); n != nil {
+			return n.NodeKey, n.NodeID
 		}
 	}
 	return "", 0

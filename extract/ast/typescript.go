@@ -30,23 +30,23 @@ type RawFact struct {
 // Candidate is an ambiguous code anchor that needs LLM classification.
 // AST finds the code location, LLM decides what it means architecturally.
 type Candidate struct {
-	ID             string `json:"id"`                        // stable: filepath:kind:code_hash
-	Kind           string `json:"kind"`                     // call, member_call, fetch_call, emit_call, env_access
-	Code           string `json:"code"`                     // source text of the expression
-	CodeHash       string `json:"code_hash"`                // sha1 of normalized code
-	Line           int    `json:"line"`
-	Receiver       string `json:"receiver,omitempty"`       // object being called
-	Method         string `json:"method,omitempty"`         // method name
-	Context        string `json:"context,omitempty"`        // surrounding class/function name
-	ResolvedType   string `json:"resolved_type,omitempty"`  // PascalCase type from constructor params
-	ReceiverOrigin string `json:"receiver_origin,omitempty"` // "constructor_param", "import", "local"
-	IsArchitectural bool  `json:"is_architectural,omitempty"` // true if receiver is a known DI dependency
+	ID              string `json:"id"`        // stable: filepath:kind:code_hash
+	Kind            string `json:"kind"`      // call, member_call, fetch_call, emit_call, env_access
+	Code            string `json:"code"`      // source text of the expression
+	CodeHash        string `json:"code_hash"` // sha1 of normalized code
+	Line            int    `json:"line"`
+	Receiver        string `json:"receiver,omitempty"`         // object being called
+	Method          string `json:"method,omitempty"`           // method name
+	Context         string `json:"context,omitempty"`          // surrounding class/function name
+	ResolvedType    string `json:"resolved_type,omitempty"`    // PascalCase type from constructor params
+	ReceiverOrigin  string `json:"receiver_origin,omitempty"`  // "constructor_param", "import", "local"
+	IsArchitectural bool   `json:"is_architectural,omitempty"` // true if receiver is a known DI dependency
 }
 
 // RawResult holds raw extraction results for one file.
 type RawResult struct {
-	Facts       []RawFact         `json:"facts"`
-	Candidates  []Candidate       `json:"candidates,omitempty"`
+	Facts        []RawFact         `json:"facts"`
+	Candidates   []Candidate       `json:"candidates,omitempty"`
 	StringConsts map[string]string `json:"string_consts,omitempty"` // module-level const NAME = 'value' bindings
 }
 
@@ -224,7 +224,7 @@ func extractRawDecorators(root *sitter.Node, src []byte, lang *sitter.Language) 
 			}
 		}
 
-		// Determine what the decorator is on (class or method)
+		// Determine what the decorator is on.
 		targetKind, targetName := findDecoratorTarget(decoratorNode, src)
 
 		target := extractStringArg(args)
@@ -252,36 +252,41 @@ func findDecoratorTarget(decoratorNode *sitter.Node, src []byte) (kind string, n
 	if decoratorNode == nil {
 		return "", ""
 	}
+	if parent := decoratorNode.Parent(); parent != nil {
+		switch parent.Kind() {
+		case "class_declaration", "abstract_class_declaration", "class", "public_field_definition", "method_definition":
+			return decoratorTarget(parent, src)
+		case "required_parameter", "optional_parameter":
+			return "parameter", ""
+		}
+	}
 	// Walk past stacked decorator siblings to find the actual target. A comment in the
 	// stack is not code: it never ends the stack.
-	next := decoratorNode.NextSibling()
+	next := decoratorNode.NextNamedSibling()
 	for next != nil && (next.Kind() == "decorator" || next.Kind() == "comment") {
-		next = next.NextSibling()
+		next = next.NextNamedSibling()
 	}
-	if next == nil {
+	return decoratorTarget(next, src)
+}
+
+func decoratorTarget(node *sitter.Node, src []byte) (kind string, name string) {
+	if node == nil {
 		return "", ""
 	}
-	switch next.Kind() {
+	switch node.Kind() {
 	case "method_definition":
-		nameNode := next.ChildByFieldName("name")
-		if nameNode != nil {
-			return "method", nameNode.Utf8Text(src)
-		}
-		return "method", ""
+		kind = "method"
 	case "public_field_definition":
-		nameNode := next.ChildByFieldName("name")
-		if nameNode != nil {
-			return "field", nameNode.Utf8Text(src)
-		}
-		return "field", ""
-	case "class_declaration":
-		nameNode := next.ChildByFieldName("name")
-		if nameNode != nil {
-			return "class", nameNode.Utf8Text(src)
-		}
-		return "class", ""
+		kind = "field"
+	case "class_declaration", "abstract_class_declaration", "class":
+		kind = "class"
+	default:
+		return "", ""
 	}
-	return "", ""
+	if target := node.ChildByFieldName("name"); target != nil {
+		name = target.Utf8Text(src)
+	}
+	return kind, name
 }
 
 // --- @Module member lists ---
@@ -354,7 +359,7 @@ func extractModuleMembers(root *sitter.Node, src []byte, lang *sitter.Language) 
 			}
 			facts = append(facts, RawFact{
 				Kind: "module_member",
-				From: key,   // "controllers" or "providers"
+				From: key,    // "controllers" or "providers"
 				To:   member, // e.g. "ArenaController"
 			})
 		}
@@ -515,7 +520,7 @@ func extractProducerCandidates(root *sitter.Node, src []byte, lang *sitter.Langu
 				)
 				property: (property_identifier) @method
 			)
-			arguments: (arguments (string (string_fragment) @topic))
+			arguments: (arguments . (comment)* . (string (string_fragment) @topic))
 		)
 	`)
 	if err != nil {
@@ -555,7 +560,7 @@ func extractProducerCandidates(root *sitter.Node, src []byte, lang *sitter.Langu
 			function: (member_expression
 				property: (property_identifier) @method
 			)
-			arguments: (arguments (string (string_fragment) @topic))
+			arguments: (arguments . (comment)* . (string (string_fragment) @topic))
 		)
 	`)
 	if err != nil {

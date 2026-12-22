@@ -977,3 +977,28 @@ func (s *Store) ModelStatedFact(domainKey, extractorID string) (stated bool, uns
 	}
 	return false, unstored, nil
 }
+
+// ScanFactsForEvidence returns scan readings of an evidence row's source blob.
+// For older rows without a blob, only the revisions recorded on the evidence
+// may supply a reading. Structural readings and model votes are separate.
+func (s *Store) ScanFactsForEvidence(domain, file string, ev EdgeEvidenceOfFile) ([]string, error) {
+	rows, err := s.db.Query(`SELECT facts_json FROM scan_extractions
+		WHERE domain_key = ? AND file_path = ? AND status IN ('extracted','resolved')
+		  AND COALESCE(extraction_role,'single') NOT IN ('`+StructuralExtractionRole+`', '`+DepsExtractionRole+`', 'flow', 'llm_vote')
+		  AND CASE WHEN ? <> '' THEN blob_sha = ?
+		           ELSE COALESCE(blob_sha,'') = '' AND revision_id IN (?, ?) END
+		ORDER BY extraction_id`, domain, file, ev.BlobSHA, ev.BlobSHA, ev.ValidFromRevisionID, ev.LastVerifiedRevisionID)
+	if err != nil {
+		return nil, fmt.Errorf("ScanFactsForEvidence: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var facts string
+		if err := rows.Scan(&facts); err != nil {
+			return nil, fmt.Errorf("ScanFactsForEvidence scan: %w", err)
+		}
+		out = append(out, facts)
+	}
+	return out, rows.Err()
+}

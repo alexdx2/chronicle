@@ -7,20 +7,20 @@ package rules
 var NestJS = Ruleset{
 	Name: "nestjs",
 	Decorators: map[string]DecoratorRule{
-		"Controller":       {SetsFromType: "controller", CapturesPrefix: true},
-		"Module":           {SetsFromType: "module"},
-		"Injectable":       {SetsFromType: "provider"},
-		"Get":              {EmitsKind: "endpoint", EmitsMethod: "GET", TargetFrom: "first_string_arg"},
-		"Post":             {EmitsKind: "endpoint", EmitsMethod: "POST", TargetFrom: "first_string_arg"},
-		"Put":              {EmitsKind: "endpoint", EmitsMethod: "PUT", TargetFrom: "first_string_arg"},
-		"Delete":           {EmitsKind: "endpoint", EmitsMethod: "DELETE", TargetFrom: "first_string_arg"},
-		"Patch":            {EmitsKind: "endpoint", EmitsMethod: "PATCH", TargetFrom: "first_string_arg"},
-		"SubscribeMessage": {EmitsKind: "endpoint", EmitsMethod: "WS", TargetFrom: "first_string_arg"},
+		"Controller":       {TargetKinds: []string{"class"}, SetsFromType: "controller", CapturesPrefix: true},
+		"Module":           {TargetKinds: []string{"class"}, SetsFromType: "module"},
+		"Injectable":       {TargetKinds: []string{"class"}, SetsFromType: "provider"},
+		"Get":              {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "GET", TargetFrom: "first_string_arg"},
+		"Post":             {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "POST", TargetFrom: "first_string_arg"},
+		"Put":              {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "PUT", TargetFrom: "first_string_arg"},
+		"Delete":           {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "DELETE", TargetFrom: "first_string_arg"},
+		"Patch":            {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "PATCH", TargetFrom: "first_string_arg"},
+		"SubscribeMessage": {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "WS", TargetFrom: "first_string_arg"},
 		// @OnEvent (EventEmitter2) is in-process: transport=local suppresses broker topic nodes.
 		// @EventPattern (@nestjs/microservices) is a Kafka/broker consumer: no local tag,
 		// so the resolver creates a real CONSUMES_TOPIC edge to the broker topic node.
-		"EventPattern": {EmitsKind: "consumes", TargetFrom: "first_string_arg"},
-		"OnEvent":      {EmitsKind: "consumes", TargetFrom: "first_string_arg", TransportTag: "local"},
+		"EventPattern": {TargetKinds: []string{"method"}, EmitsKind: "consumes", TargetFrom: "first_string_arg"},
+		"OnEvent":      {TargetKinds: []string{"method"}, EmitsKind: "consumes", TargetFrom: "first_string_arg", TransportTag: "local"},
 		// @Process('jobname') — job-name handlers are NOT separate topics; skip emission.
 		// (Handled by the Bull ruleset instead via @Processor on the class.)
 	},
@@ -34,8 +34,8 @@ var NestJS = Ruleset{
 var Bull = Ruleset{
 	Name: "bull",
 	Decorators: map[string]DecoratorRule{
-		"Processor":   {EmitsKind: "consumes", TargetFrom: "first_string_arg", TransportTag: "queue", ResolveIdent: true},
-		"InjectQueue": {EmitsKind: "produces", TargetFrom: "first_string_arg", TransportTag: "queue", ResolveIdent: true},
+		"Processor":   {TargetKinds: []string{"class"}, EmitsKind: "consumes", TargetFrom: "first_string_arg", TransportTag: "queue", ResolveIdent: true},
+		"InjectQueue": {TargetKinds: []string{"parameter", "field"}, EmitsKind: "produces", TargetFrom: "first_string_arg", TransportTag: "queue", ResolveIdent: true},
 	},
 }
 
@@ -43,11 +43,11 @@ var Bull = Ruleset{
 var GraphQL = Ruleset{
 	Name: "graphql",
 	Decorators: map[string]DecoratorRule{
-		"Resolver":     {SetsFromType: "controller"},
-		"Query":        {EmitsKind: "endpoint", EmitsMethod: "Query", TargetFrom: "method_name_if_no_string_arg"},
-		"Mutation":     {EmitsKind: "endpoint", EmitsMethod: "Mutation", TargetFrom: "method_name_if_no_string_arg"},
-		"Subscription": {EmitsKind: "endpoint", EmitsMethod: "Subscription", TargetFrom: "method_name_if_no_string_arg"},
-		"ResolveField": {EmitsKind: "endpoint", EmitsMethod: "ResolveField", TargetFrom: "method_name_if_no_string_arg"},
+		"Resolver":     {TargetKinds: []string{"class"}, SetsFromType: "controller"},
+		"Query":        {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "Query", TargetFrom: "method_name_if_no_string_arg"},
+		"Mutation":     {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "Mutation", TargetFrom: "method_name_if_no_string_arg"},
+		"Subscription": {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "Subscription", TargetFrom: "method_name_if_no_string_arg"},
+		"ResolveField": {TargetKinds: []string{"method"}, EmitsKind: "endpoint", EmitsMethod: "ResolveField", TargetFrom: "method_name_if_no_string_arg"},
 	},
 }
 
@@ -59,7 +59,7 @@ var GraphQL = Ruleset{
 var WebSocket = Ruleset{
 	Name: "websocket",
 	Decorators: map[string]DecoratorRule{
-		"WebSocketGateway": {SetsFromType: "provider"},
+		"WebSocketGateway": {TargetKinds: []string{"class"}, SetsFromType: "provider"},
 	},
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/llm"
+	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/store"
 )
@@ -1487,5 +1488,77 @@ func TestFullScan_CleanerDropsReachTheMetric(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no metric for src/f1.ts")
+	}
+}
+
+func TestFullScanRetiresEditorHistory(t *testing.T) {
+	const history = "src/.history/repairs.ts"
+	const current = "src/repairs.ts"
+	files := fiveFiles()
+	files[history] = "route('GET', '/old', old)\n"
+	files[current] = "route('GET', '/current', current)\n"
+	e := newScanRepoT(t, files, true)
+	rev, err := e.s.CreateRevision("d", "", gitT(t, e.root, "rev-parse", "HEAD"), "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, target := range map[string]string{history: "/old", current: "/current"} {
+		facts := `[{"kind":"endpoint","method":"GET","target":"` + target + `","from_type":"controller"}]`
+		if _, err := e.g.SaveFileExtraction(rev, "d", file, "extracted", "controller", facts, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 2 || len(edges) != 2 {
+		t.Fatalf("seed endpoints: %v %v", nodes, edges)
+	}
+	b := &answerBackend{answers: map[string]string{current: ctrlAnswer("/current")}}
+	if _, err := FullScan(context.Background(), e.g, fullOpts(e, b)); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 1 || len(edges) != 1 || !strings.Contains(nodes[0], "current") {
+		t.Fatalf("remaining endpoints: %v %v", nodes, edges)
+	}
+}
+
+// The incremental snapshot build (incrementalDomain) retires what a skipped
+// directory's files vouched for, as a full scan does: a base written before the
+// directory was skipped still holds their facts.
+func TestIncrementalBuildRetiresSkippedDirectoryFacts(t *testing.T) {
+	const history = "src/.history/repairs.ts"
+	const current = "src/repairs.ts"
+	files := fiveFiles()
+	files[history] = "route('GET', '/old', old)\n"
+	files[current] = "route('GET', '/current', current)\n"
+	e := newScanRepoT(t, files, true)
+	head := gitT(t, e.root, "rev-parse", "HEAD")
+	rev, err := e.s.CreateRevision("d", "", head, "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, target := range map[string]string{history: "/old", current: "/current"} {
+		facts := `[{"kind":"endpoint","method":"GET","target":"` + target + `","from_type":"controller"}]`
+		if _, err := e.g.SaveFileExtraction(rev, "d", file, "extracted", "controller", facts, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 2 || len(edges) != 2 {
+		t.Fatalf("seed endpoints: %v %v", nodes, edges)
+	}
+	run := &fullRun{g: e.g, head: head}
+	dr := &DomainReport{}
+	if err := run.retireSkippedDirs(manifest.DomainEntry{Key: "d"}, dr); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, edges := activeEndpoints(t, e); len(nodes) != 1 || len(edges) != 1 || !strings.Contains(nodes[0], "current") {
+		t.Fatalf("remaining endpoints: %v %v", nodes, edges)
+	}
+	if dr.Retired == 0 {
+		t.Errorf("the report counts no retirement: %+v", dr)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -361,5 +362,41 @@ func TestBuildPlan_MergeBaseFailureIsAnError(t *testing.T) {
 	root := newRepo(t)
 	if _, err := BuildPlan(PlanInput{G: newGraph(t), RepoRoot: root, Domain: "d", Scan: scan(), Base: "no-such-ref", Head: "HEAD"}); err == nil {
 		t.Fatal("an unresolvable base must be an error, not a silent fallback")
+	}
+}
+
+func TestBuildPlanSkipsEditorHistory(t *testing.T) {
+	root := newRepo(t)
+	write(t, root, "src/.history/repairs.ts", "export const repairs = 1")
+	write(t, root, "src/repairs.ts", "export const repairs = 2")
+	commitAll(t, root, "editor history")
+	plan, err := BuildPlan(PlanInput{G: newGraph(t), RepoRoot: root, Domain: "d", Base: "HEAD^", Head: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Paths(); !reflect.DeepEqual(got, []string{"src/repairs.ts"}) {
+		t.Fatalf("plan paths = %v", got)
+	}
+}
+
+// One rule decides what lies outside the scan: build output of a module is
+// not planned, a Java package that happens to be named target is.
+func TestBuildPlanOutputDirectoriesFollowTheLexicon(t *testing.T) {
+	root := newRepo(t)
+	write(t, root, "module/target/classes/Order.java", "class Order {}")
+	write(t, root, "module/src/main/java/com/acme/target/Parcel.java", "class Parcel {}")
+	write(t, root, "svc/bin/order.cs", "class Order {}")
+	write(t, root, "svc/obj/gen.cs", "class Gen {}")
+	write(t, root, "svc/bin/launch.py", "print(1)")
+	commitAll(t, root, "outputs")
+	plan, err := BuildPlan(PlanInput{G: newGraph(t), RepoRoot: root, Domain: "d", Base: "HEAD^", Head: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := plan.Paths()
+	sort.Strings(got)
+	want := []string{"module/src/main/java/com/acme/target/Parcel.java", "svc/bin/launch.py"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("plan paths = %v, want %v", got, want)
 	}
 }

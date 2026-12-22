@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/alexdx2/chronicle-core/deps"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 )
 
 // Extraction layers: files leave for the model in this order so each layer
@@ -18,7 +19,7 @@ const (
 
 var (
 	testSegments        = map[string]bool{"test": true, "tests": true, "__tests__": true, "spec": true, "specs": true}
-	testNameParts       = []string{".spec.", ".test.", "_test.go", "tests.cs", "test.cs"}
+	testNameParts       = []string{".spec.", ".test.", "_test.go"}
 	contractExts        = map[string]bool{".prisma": true, ".graphql": true, ".gql": true, ".proto": true, ".avsc": true, ".avro": true}
 	integrationSegments = map[string]bool{"clients": true, "consumers": true, "producers": true, "publishers": true, "subscribers": true,
 		"messaging": true, "kafka": true, "sqs": true, "sns": true, "eventbridge": true, "integrations": true, "sdk": true, "adapters": true, "webhooks": true}
@@ -32,6 +33,9 @@ func LayerOf(path string) int {
 	p := filepath.ToSlash(path)
 	low := strings.ToLower(p)
 	base := strings.ToLower(filepath.Base(p))
+	if lexicon.Default().IsTestPath(p) {
+		return LayerTests
+	}
 	for _, seg := range strings.Split(low, "/") {
 		if testSegments[seg] {
 			return LayerTests

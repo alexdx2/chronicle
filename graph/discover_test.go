@@ -389,3 +389,41 @@ func TestDiscoverFilesOpts_FilesAreExactPaths(t *testing.T) {
 		t.Fatalf("Files = %v; want exactly the bracket path", res.Files)
 	}
 }
+
+// Discovery excludes what HEAD excluded plus the directories that are never
+// source; it must not newly exclude a folder a project writes source in.
+func TestInScope_SkippedDirectories(t *testing.T) {
+	for _, p := range []string{
+		"svc/src/target/goal.controller.ts", "svc/src/Build/assembly.controller.ts",
+		"svc/src/main/java/com/acme/target/Parcel.java", "svc/src/Vendor/x.ts", "svc/src/Dist/x.ts",
+	} {
+		if !InScope(p, nil) {
+			t.Errorf("%s was in scope at HEAD and is source", p)
+		}
+	}
+	for _, p := range []string{
+		"svc/target/classes/Order.java", "svc/bin/order.cs", "svc/obj/order.cs",
+		"svc/.history/a_2025.ts", "svc/node_modules/a/b.ts", "web/.next/server/a.js", "py/venv/x.py",
+		"py/.venv/x.py", "py/lib/site-packages/x.py", "svc/build/a.ts", "svc/dist/a.js", "svc/vendor/a.go",
+	} {
+		if InScope(p, nil) {
+			t.Errorf("%s must stay out of scope", p)
+		}
+	}
+}
+
+func TestMountVerifierSkipsOutputDirectories(t *testing.T) {
+	st := newFileNodeStand(t, map[string]string{
+		"module/target/generated/Parcel.java":     "",
+		"module/target/classes/package.json":      "",
+		"module/obj/Generated.cs":                 "",
+		"module/src/main/java/target/Parcel.java": "",
+		"module/bin/launch.py":                    "",
+	})
+	mv := mountVerifier{g: st.g, c: &ConfigHosts{Root: ProjectRoot()}}
+	got := strings.Join(mv.repoTextFiles(), "\n")
+	want := "module/bin/launch.py\nmodule/src/main/java/target/Parcel.java"
+	if got != want {
+		t.Fatalf("repository files = %q, want %q", got, want)
+	}
+}

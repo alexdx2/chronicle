@@ -599,6 +599,10 @@ func (g *Graph) phase2SelectAction(run *store.ScanRunRow) (*ScanAction, error) {
 		if skippedNoFilePath > 0 {
 			reason = fmt.Sprintf("Phase 2 skipped: found %d EXPOSES_ENDPOINT/CONSUMES_TOPIC edges but all source nodes have empty file_path. This usually means the controller/consumer nodes were created by import facts before endpoint facts could set the file path.", skippedNoFilePath)
 		}
+		// This run closes with no further resolve: the twin fold of a full scan runs here.
+		if err := g.RepairFileIdentities(run.DomainKey, run.RevisionID, nil); err != nil {
+			return nil, err
+		}
 		g.store.CompleteScanRun(run.RunID)
 		return &ScanAction{
 			ScanRunID: run.RunID,
@@ -648,16 +652,19 @@ func (g *Graph) phase2SelectAction(run *store.ScanRunRow) (*ScanAction, error) {
 	}, nil
 }
 
-// phase2ExtractAction claims ONE trigger file, builds enriched per-file context.
+// phase2ExtractAction names ONE trigger file and builds its enriched context. It does not claim the file: the
+// documented sequence takes trace_flow work with chronicle_scan_checkout_batch (which claims, with a lease), and a
+// claim made here would leave one obligation that no checkout can hand out, so the run could never move to
+// phase2_resolve. An agent that traces the named file itself commits its outbox artifact, which satisfies the
+// obligation like any other.
 func (g *Graph) phase2ExtractAction(run *store.ScanRunRow) (*ScanAction, error) {
-	// Claim 1 trigger file (not a batch — flow tracing needs focus)
-	claimed, err := g.store.ClaimObligations(run.RevisionID, "trace_flow", 1)
+	next, err := g.store.PeekObligation(run.RevisionID, "trace_flow")
 	if err != nil {
 		return nil, err
 	}
 
-	if len(claimed) > 0 {
-		triggerFile := claimed[0].TargetKey
+	if next != nil {
+		triggerFile := next.TargetKey
 		flowCtx := g.buildFlowContext(run.DomainKey, triggerFile)
 		pending, _ := g.store.CountPendingObligations(run.RevisionID, "trace_flow")
 

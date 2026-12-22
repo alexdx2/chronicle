@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/manifest"
 )
 
@@ -78,6 +79,11 @@ func GroupFilesByDirectory(rootDir string) ([]DirectoryGroup, int, error) {
 // surface in chronicle_file_groups output, the same safety net discover
 // already applies to scan obligations.
 func isAlwaysExcludedPath(filePath string) bool {
+	// The skipped directories (node_modules, dist, build, vendor, target, ...)
+	// are the lexicon's: the one rule discovery and retirement apply too.
+	if lexicon.Default().InSkippedDir(filePath) {
+		return true
+	}
 	for _, pattern := range alwaysExclude {
 		if manifest.MatchGlob(filePath, pattern) {
 			return true

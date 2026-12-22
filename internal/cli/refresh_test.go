@@ -1305,3 +1305,54 @@ func TestRefreshLeavesDependenciesWhenTheManifestDiffersFromTheCommit(t *testing
 		t.Errorf("the output does not say why the dependency pass did not run:\n%s", out)
 	}
 }
+
+func TestRefreshSweepRetiresEditorHistory(t *testing.T) {
+	dir, _ := structuralRepo(t)
+	const history = "src/.history/a.controller_2025.ts"
+	const normal = "src/b.controller.ts"
+	const old = "@Controller('clinics') class OldClinics { @Get('old') find() {} }"
+	const current = "@Controller('clinics') class Clinics { @Get('current') find() {} }"
+	writeCommit(t, dir, history, old, "history copy")
+	head := writeCommit(t, dir, normal, current, "current controller")
+	s := openRepoStore(t, dir)
+	reg, err := registry.LoadDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New(s, reg)
+	rev, err := s.CreateRevision("d", "", head, "manual", "full", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, route := range map[string]string{history: "old", normal: "current"} {
+		facts := `[{"kind":"endpoint","method":"GET","target":"` + route + `","from_type":"controller"}]`
+		if _, err := g.SaveFileExtraction(rev, "d", file, "extracted", "controller", facts, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.ResolveExtractions("d", rev); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.ListEdges(store.EdgeFilter{EdgeType: "EXPOSES_ENDPOINT"})
+	if err != nil || len(edges) != 2 {
+		t.Fatalf("seed edges: %v, %v", edges, err)
+	}
+	s.Close()
+	runRefreshIn(t, dir, "--sweep", "--structural-batch=-1")
+	s = openRepoStore(t, dir)
+	defer s.Close()
+	for _, seeded := range edges {
+		node, err := s.GetNodeByKey(seeded.FromNodeKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge, err := s.GetEdgeByKey(seeded.EdgeKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantActive := node.FilePath == normal
+		if edge.Active != wantActive || (node.Status == "active") != wantActive {
+			t.Errorf("%s: edge active = %t, node status = %s, want active = %t", node.FilePath, edge.Active, node.Status, wantActive)
+		}
+	}
+}

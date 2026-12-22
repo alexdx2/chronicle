@@ -235,11 +235,22 @@ func (m *Manifest) UnmarshalYAML(value *yaml.Node) error {
 			Infrastructure   []InfraEntry `yaml:"infrastructure,omitempty"`
 			InstructionPacks []string     `yaml:"instruction_packs,omitempty"`
 		}
-		domainMap := map[string]domainValue{}
-		if err := raw.Domains.Decode(&domainMap); err != nil {
-			return fmt.Errorf("decoding domains map: %w", err)
-		}
-		for key, dv := range domainMap {
+		// In the order the file writes them: DomainForFile's first match must not depend on a map.
+		content := raw.Domains.Content
+		seenKeys := map[string]bool{}
+		for i := 0; i+1 < len(content); i += 2 {
+			var key string
+			var dv domainValue
+			if err := content[i].Decode(&key); err != nil {
+				return fmt.Errorf("decoding domains map key: %w", err)
+			}
+			if seenKeys[key] {
+				return fmt.Errorf("decoding domains map: domain %q is defined twice", key)
+			}
+			seenKeys[key] = true
+			if err := content[i+1].Decode(&dv); err != nil {
+				return fmt.Errorf("decoding domains map: %w", err)
+			}
 			name := dv.Name
 			if name == "" {
 				name = key

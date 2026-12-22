@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/manifest"
 	"github.com/alexdx2/chronicle-core/paths"
 	"github.com/alexdx2/chronicle-core/registry"
@@ -366,16 +367,10 @@ func gitTrackedFiles(rootDir string) ([]string, error) {
 // alwaysExclude are patterns that are ALWAYS excluded regardless of manifest.
 // These are directories that never contain scannable architecture.
 var alwaysExclude = []string{
-	"**/node_modules/**",
-	"**/.history/**",
 	"**/.git/**",
-	"**/dist/**",
-	"**/build/**",
 	"**/@generated/**",
 	"**/generated/**",
 	"**/__pycache__/**",
-	"**/.venv/**",
-	"**/vendor/**",
 	"**/*.min.js",
 	"**/*.map",
 	"**/*.lock",
@@ -395,6 +390,9 @@ func InScope(filePath string, cfg *manifest.ScanConfig) bool {
 // If exclude patterns exist → file must NOT match any.
 // alwaysExclude patterns are applied regardless of config.
 func shouldInclude(filePath string, cfg *manifest.ScanConfig) bool {
+	if lexicon.Default().InSkippedDir(filePath) {
+		return false
+	}
 	// Always-exclude patterns (safety net)
 	for _, pattern := range alwaysExclude {
 		if manifest.MatchGlob(filePath, pattern) {

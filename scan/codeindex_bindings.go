@@ -115,9 +115,14 @@ func collectBindings(t *graph.ConfigHosts, root string, files []string) {
 	c.nameTables()
 }
 
-// skipDeployPath: CI, template sources, dependencies and tests hold no deploy document.
+// skipDeployPath: CI, template sources, dependencies and tests hold no deploy document, and neither
+// does a path outside the scan (output, vendored code, editor history): the full scan states nothing
+// from there and a refresh retires what was stated, so a binding read from it would flip on every run.
 func skipDeployPath(p string) bool {
 	lx := lexicon.Default()
+	if lx.InSkippedDir(p) {
+		return true
+	}
 	for _, seg := range strings.Split(path.Dir(p), "/") {
 		if lx.DeployWord("skip_dirs", seg) {
 			return true

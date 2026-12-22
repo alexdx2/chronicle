@@ -110,6 +110,9 @@ func runExtract(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot, chro
 	}
 
 	xo.Backend = backend
+	if opts.UsageOut != "" {
+		g.Ledger().SetPersisted() // ledger.jsonl is written beside the usage file below
+	}
 	res, runErr := scan.Extract(ctx, g, xo, planned)
 	if res != nil {
 		cost := "unknown"

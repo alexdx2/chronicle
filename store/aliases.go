@@ -90,6 +90,18 @@ func (s *Store) ListAliasesAll() ([]AliasRow, error) {
 	return scanAliases(rows)
 }
 
+// ListAliasesByKind returns aliases of one kind in stable order.
+func (s *Store) ListAliasesByKind(kind string) ([]AliasRow, error) {
+	rows, err := s.db.Query(`
+		SELECT alias_id, node_id, alias, normalized_alias, alias_kind, confidence
+		FROM node_aliases WHERE alias_kind = ? ORDER BY node_id, normalized_alias`, kind)
+	if err != nil {
+		return nil, fmt.Errorf("ListAliasesByKind: %w", err)
+	}
+	defer rows.Close()
+	return scanAliases(rows)
+}
+
 // ListAliasesByNormalized returns aliases matching a normalized value and kind.
 func (s *Store) ListAliasesByNormalized(normalized, kind string) ([]AliasRow, error) {
 	rows, err := s.db.Query(`

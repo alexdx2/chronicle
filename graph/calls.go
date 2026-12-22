@@ -2,6 +2,7 @@ package graph
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -148,7 +149,9 @@ var (
 type kv struct{ Key, Val string }
 
 // kvPairs reads `{k: v, 'k2': v2}`, `['k' => v]`, `{"k": v}`, `(k = v)`.
-func kvPairs(text string) []kv {
+func kvPairs(text string) []kv { return objectPairs(text, nil) }
+
+func objectPairs(text string, shorthand []string) []kv {
 	t := strings.TrimSpace(text)
 	if len(t) < 2 || !strings.ContainsAny(t[:1], "{[(") {
 		return nil
@@ -167,6 +170,9 @@ func kvPairs(text string) []kv {
 			}
 		}
 		if at < 0 {
+			if strings.TrimSpace(text)[0] == '{' && slices.Contains(shorthand, part) {
+				out = append(out, kv{part, part})
+			}
 			continue
 		}
 		key := strings.Trim(strings.TrimSpace(part[:at]), "\"'`")
@@ -585,13 +591,18 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 			continue
 		}
 		if isObjectLiteral(a.Text) {
-			for _, p := range kvPairs(a.Text) {
+			// A shorthand property forwards the parameter. Later properties override it.
+			var objectMethod string
+			for _, p := range objectPairs(a.Text, site.Params) {
 				switch {
 				case lx.CallWord("url_keys", p.Key) && urlExpr == "":
 					urlExpr = p.Val
-				case lx.CallWord("method_keys", p.Key) && methodExpr == "":
-					methodExpr = p.Val
+				case lx.CallWord("method_keys", p.Key):
+					objectMethod = p.Val
 				}
+			}
+			if methodExpr == "" {
+				methodExpr = objectMethod
 			}
 			continue
 		}

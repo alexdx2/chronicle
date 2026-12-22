@@ -285,3 +285,42 @@ func TestBootstrapManifest_InfrastructureFromDeps(t *testing.T) {
 		t.Errorf("tech = %v, want kafka from go.mod/pyproject", res.Tech)
 	}
 }
+
+func TestSeedScopeSkipsEditorHistory(t *testing.T) {
+	paths := []string{"svc/repairs.ts", "svc/.history/ledger.py", "svc/.history/package.json"}
+	includes, _, _ := classifyPaths(paths, func(p string) string {
+		t.Fatalf("unexpected read of %s", p)
+		return ""
+	})
+	if !reflect.DeepEqual(includes, []string{"**/*.ts"}) {
+		t.Fatalf("include = %v", includes)
+	}
+}
+
+// A dependency manifest of an editor-history copy names infrastructure nobody
+// uses: the loop that reads other manifests skips skipped directories too.
+func TestBootstrapDependencyManifestsSkipEditorHistory(t *testing.T) {
+	files := []string{"svc/main.go", "svc/go.mod", "svc/.history/go.mod", "svc/.history/pyproject.toml"}
+	read := func(p string) string {
+		switch p {
+		case "svc/go.mod":
+			return "module svc\n"
+		default:
+			return "require github.com/segmentio/kafka-go v0.4.0\nkafka-python\n"
+		}
+	}
+	_, tech, infra := classifyPaths(files, read)
+	for _, x := range tech {
+		if x == "kafka" {
+			t.Errorf("tech = %v: kafka comes from a skipped directory", tech)
+		}
+	}
+	if len(infra) != 0 {
+		t.Errorf("infra = %+v, want none", infra)
+	}
+	// the same manifest outside the skipped directory is read
+	_, tech, infra = classifyPaths([]string{"svc/main.go", "svc/go.mod"}, func(string) string { return "require github.com/segmentio/kafka-go v0.4.0\n" })
+	if len(infra) != 1 || infra[0].Name != "kafka" {
+		t.Errorf("control: infra = %+v, tech = %v, want kafka", infra, tech)
+	}
+}

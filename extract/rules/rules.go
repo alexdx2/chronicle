@@ -6,6 +6,7 @@ package rules
 
 import (
 	"encoding/json"
+	"slices"
 
 	"github.com/alexdx2/chronicle-core/extract/ast"
 )
@@ -22,19 +23,20 @@ import (
 // "older than" would silently stop draining the backlog at the first two-digit
 // pack. Callers that need oldest-first ordering cast to integer
 // (store.FilesWithStructuralHashNotOnPack does).
-const PackVersion = "1"
+const PackVersion = "2"
 
 // SemanticFact is a framework-interpreted fact ready for the graph resolver.
 type SemanticFact struct {
-	Kind       string   `json:"kind"`
-	To         string   `json:"to,omitempty"`
-	ToType     string   `json:"to_type,omitempty"`  // node type of target (controller, provider, etc.)
-	From       string   `json:"from,omitempty"`
-	Symbols    []string `json:"symbols,omitempty"`
-	Method     string   `json:"method,omitempty"`
-	Target     string   `json:"target,omitempty"`
-	Transport  string   `json:"transport,omitempty"` // "queue", "local", "kafka", etc.
-	Confidence float64  `json:"confidence,omitempty"`
+	ProducerCandidate bool     `json:"producer_candidate,omitempty"`
+	Kind              string   `json:"kind"`
+	To                string   `json:"to,omitempty"`
+	ToType            string   `json:"to_type,omitempty"` // node type of target (controller, provider, etc.)
+	From              string   `json:"from,omitempty"`
+	Symbols           []string `json:"symbols,omitempty"`
+	Method            string   `json:"method,omitempty"`
+	Target            string   `json:"target,omitempty"`
+	Transport         string   `json:"transport,omitempty"` // "queue", "local", "kafka", etc.
+	Confidence        float64  `json:"confidence,omitempty"`
 }
 
 // ApplyResult holds the result of applying rulesets to raw AST facts.
@@ -45,13 +47,25 @@ type ApplyResult struct {
 
 // DecoratorRule defines how a decorator maps to semantic meaning.
 type DecoratorRule struct {
-	SetsFromType    string // "controller", "module", "provider"
-	CapturesPrefix  bool   // decorator arg becomes endpoint prefix
-	EmitsKind       string // "endpoint", "consumes", "produces", "" (nothing)
-	EmitsMethod     string // "GET", "POST", "Query", etc.
-	TargetFrom      string // "first_string_arg", "method_name", "method_name_if_no_string_arg"
-	TransportTag    string // transport value to attach to emitted fact ("queue", "local", etc.)
-	ResolveIdent    bool   // if true, resolve TargetIdent via StringConsts when Target is empty
+	TargetKinds    []string // declaration kinds the rule applies to: class, method, field, parameter ("" = any)
+	SetsFromType   string   // "controller", "module", "provider"
+	CapturesPrefix bool     // decorator arg becomes endpoint prefix
+	EmitsKind      string   // "endpoint", "consumes", "produces", "" (nothing)
+	EmitsMethod    string   // "GET", "POST", "Query", etc.
+	TargetFrom     string   // "first_string_arg", "method_name", "method_name_if_no_string_arg"
+	TransportTag   string   // transport value to attach to emitted fact ("queue", "local", etc.)
+	ResolveIdent   bool     // if true, resolve TargetIdent via StringConsts when Target is empty
+}
+
+// accepts says the rule applies to a decorator on a declaration of this kind.
+// A rule with no kinds applies everywhere, and so does any rule to a decorator
+// whose declaration kind could not be determined (the behaviour of every earlier
+// pack): an undetermined target is never a reason to drop a fact.
+func (r DecoratorRule) accepts(kind string) bool {
+	if kind == "" || len(r.TargetKinds) == 0 {
+		return true
+	}
+	return slices.Contains(r.TargetKinds, kind)
 }
 
 // Ruleset is a named collection of decorator rules for a framework.
@@ -125,7 +139,7 @@ func (r *Registry) Apply(raw *ast.RawResult) *ApplyResult {
 	// tagged transport=local regardless of receiver name (the receiver IS the WS server).
 	hasWebSocketServer := false
 	for _, f := range raw.Facts {
-		if f.Kind == "decorator" && f.Name == "WebSocketServer" {
+		if f.Kind == "decorator" && f.Name == "WebSocketServer" && f.TargetKind == "field" {
 			hasWebSocketServer = true
 			break
 		}
@@ -140,22 +154,22 @@ func (r *Registry) Apply(raw *ast.RawResult) *ApplyResult {
 
 		case "decorator":
 			rule, ok := r.decorators[f.Name]
-			if !ok {
-				continue // unknown decorator — skip
+			if !ok || !rule.accepts(f.TargetKind) {
+				continue
 			}
 
 			// Set from_type
-			if rule.SetsFromType != "" {
+			if f.TargetKind != "parameter" && rule.SetsFromType != "" {
 				result.FromType = rule.SetsFromType
 			}
 
 			// Capture prefix
-			if rule.CapturesPrefix && f.Target != "" {
+			if f.TargetKind != "parameter" && rule.CapturesPrefix && f.Target != "" {
 				controllerPrefix = f.Target
 			}
 
 			// Emit semantic fact
-			if rule.EmitsKind != "" {
+			if rule.EmitsKind != "" && (f.TargetKind != "parameter" || (slices.Contains(rule.TargetKinds, "parameter") && rule.EmitsKind != "endpoint")) {
 				// Resolve identifier arg via StringConsts when no string literal was captured.
 				resolvedFact := f
 				if rule.ResolveIdent && resolvedFact.Target == "" && resolvedFact.TargetIdent != "" {
@@ -205,13 +219,12 @@ func (r *Registry) Apply(raw *ast.RawResult) *ApplyResult {
 				transport = "local"
 			}
 			// If the file declares a @WebSocketServer field, all emit() calls are
-			// socket.io client pushes — not message broker publications. Tag as local
-			// so the resolver does not mint a contract:topic node for them.
+			// socket.io client pushes carry a local channel class.
 			if hasWebSocketServer && f.Method == "emit" {
 				transport = "local"
 			}
 			result.Facts = append(result.Facts, SemanticFact{
-				Kind: "produces", To: f.To, Method: f.Method, Transport: transport, Confidence: 0.95,
+				Kind: "produces", ProducerCandidate: true, To: f.To, Method: f.Method, Transport: transport, Confidence: 0.95,
 			})
 
 		case "module_member":

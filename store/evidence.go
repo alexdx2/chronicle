@@ -1682,6 +1682,33 @@ func (s *Store) EvidenceIDsCreatedIn(filePath, extractorID string, revisionID in
 	return out, nil
 }
 
+// EvidenceIDsCreatedInOnPack is EvidenceIDsCreatedIn restricted to rows stamped
+// with extractor_version = version. A row written by an older pack in a revision
+// that the current pass reuses (the same commit) is not re-asserted by being in
+// that revision: nothing in the new reading restated it, and keeping it would
+// make a fact of the old rules permanent. A row the new reading re-observes is
+// re-stamped with the new version (AddEvidence's dedup path), so it passes.
+func (s *Store) EvidenceIDsCreatedInOnPack(filePath, extractorID string, revisionID int64, version string) ([]int64, error) {
+	rows, err := s.db.Query(`
+		SELECT evidence_id FROM graph_evidence
+		WHERE file_path = ? AND extractor_id = ? AND extractor_version = ?
+		  AND (valid_from_revision_id = ? OR last_verified_revision_id = ?)
+		ORDER BY evidence_id`, filePath, extractorID, version, revisionID, revisionID)
+	if err != nil {
+		return nil, fmt.Errorf("EvidenceIDsCreatedInOnPack: %w", err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("EvidenceIDsCreatedInOnPack scan: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // SupersedeEvidenceNotIn closes the part of (filePath, extractorID)'s previous
 // contribution that the latest extraction did not re-assert: every currently
 // valid/revalidated row whose evidence_id is not in keep becomes 'superseded'
@@ -1693,16 +1720,164 @@ func (s *Store) EvidenceIDsCreatedIn(filePath, extractorID string, revisionID in
 // claim and are left alone. An empty keep is meaningful: a file that now yields
 // no facts loses its whole structural contribution.
 func (s *Store) SupersedeEvidenceNotIn(filePath, extractorID string, keep []int64, revisionID int64) (int64, error) {
-	// Select the transitioning rows first — journaling is transition-only, and
-	// the same predicate drives both statements.
-	where := `e.file_path = ? AND e.extractor_id = ? AND e.evidence_status IN ('valid','revalidated')`
+	return s.supersedeEvidenceNotIn("", filePath, extractorID, keep, revisionID, false)
+}
+
+// SupersedeDomainEvidenceNotIn limits replacement to facts owned by this
+// domain, including edges leaving its nodes, and also closes stale rows left
+// by refresh phase 1. Other domains can share a path.
+func (s *Store) SupersedeDomainEvidenceNotIn(domainKey, filePath, extractorID string, keep []int64, revisionID int64) (int64, error) {
+	if domainKey == "" {
+		return 0, fmt.Errorf("domain required for evidence replacement")
+	}
+	return s.supersedeEvidenceNotIn(domainKey, filePath, extractorID, keep, revisionID, true)
+}
+
+func (s *Store) supersedeEvidenceNotIn(domainKey, filePath, extractorID string, keep []int64, revisionID int64, includeStale bool) (int64, error) {
+	statuses := `'valid','revalidated'`
+	if includeStale {
+		statuses = `'valid','revalidated','stale'`
+	}
+	where := `e.file_path = ? AND e.extractor_id = ? AND e.evidence_status IN (` + statuses + `)`
 	args := []any{filePath, extractorID}
+	if domainKey != "" {
+		where += " AND " + domainEvidenceOwner
+		args = append(args, domainKey, domainKey)
+	}
 	if len(keep) > 0 {
 		where += ` AND e.evidence_id NOT IN (` + placeholderList(len(keep)) + `)`
 		for _, id := range keep {
 			args = append(args, id)
 		}
 	}
+	return s.supersedeEvidenceWhere(where, args, filePath, revisionID, "not re-asserted by structural extraction")
+}
+
+// SupersedeEvidenceOfDomainFile closes every live row one extractor holds on one
+// file for the facts of ONE domain: a node of the domain, or an edge that leaves a
+// node of the domain. A file another domain's scope still includes keeps that
+// domain's rows; this is the retirement of a file the domain's scan scope excludes.
+//
+// Only rows the file's own reading stated go. A configuration-value row
+// (ConfigValueRule: the line that holds a route prefix or a host) is written by the
+// reading of ANOTHER file and merely cites this one; the fact it describes is that
+// other file's, which is still in scope, so the row stays.
+func (s *Store) SupersedeEvidenceOfDomainFile(domainKey, filePath, extractorID string, revisionID int64, reason string) (int64, error) {
+	where := `e.file_path = ? AND e.extractor_id = ? AND e.evidence_status IN ('valid','revalidated','stale')
+		AND COALESCE(e.ast_rule,'') <> '` + ConfigValueRule + `'
+		AND (e.node_id IN (SELECT node_id FROM graph_nodes WHERE domain_key = ?)
+		  OR e.edge_id IN (SELECT de.edge_id FROM graph_edges de JOIN graph_nodes dn ON dn.node_id = de.from_node_id WHERE dn.domain_key = ?))`
+	return s.supersedeEvidenceWhere(where, []any{filePath, extractorID, domainKey, domainKey}, filePath, revisionID, reason)
+}
+
+// SupersedeResolverRowsOfDomainFile closes the resolver's own rows (`chronicle:resolve:*`, the
+// ensure-node creation row above all) that stand on nodes of ONE domain and are anchored at
+// filePath: the row that says "the reading of this file made this node". A node the model
+// created for a file the domain's scope no longer holds keeps that row as its only node-level
+// backing, so it has to close with the file's readings.
+func (s *Store) SupersedeResolverRowsOfDomainFile(domainKey, filePath string, revisionID int64, reason string) (int64, error) {
+	where := `e.file_path = ? AND e.extractor_id LIKE 'chronicle:resolve:%' AND e.evidence_status IN ('valid','revalidated','stale')
+		AND COALESCE(e.ast_rule,'') <> '` + ConfigValueRule + `'
+		AND e.node_id IN (SELECT node_id FROM graph_nodes WHERE domain_key = ?)`
+	return s.supersedeEvidenceWhere(where, []any{filePath, domainKey}, filePath, revisionID, reason)
+}
+
+// EdgeEvidenceOfFile is one live evidence row of an edge, with the end of the
+// edge it points at.
+type EdgeEvidenceOfFile struct {
+	EvidenceID             int64
+	FilePath               string // set by LiveEdgeEvidenceOfDomain
+	EdgeKey                string
+	EdgeMetadata           string // set by LiveEdgeEvidenceOfDomain: the edge's own metadata JSON
+	ToNodeKey              string
+	ToNodeName             string
+	Assertion              string
+	ExtractorID            string
+	BlobSHA                string
+	ValidFromRevisionID    int64
+	LastVerifiedRevisionID int64
+}
+
+// LiveEdgeEvidenceOfFile lists the live rows (valid, revalidated or awaiting verification, positive)
+// of one extractor on one file that stand on edges of one type.
+func (s *Store) LiveEdgeEvidenceOfFile(filePath, extractorID, edgeType string) ([]EdgeEvidenceOfFile, error) {
+	rows, err := s.db.Query(`
+		SELECT e.evidence_id, ed.edge_key, COALESCE(tn.node_key,''), COALESCE(tn.name,''), COALESCE(e.assertion,''), e.extractor_id, COALESCE(e.blob_sha,''),
+		       COALESCE(e.valid_from_revision_id, 0), COALESCE(e.last_verified_revision_id, 0)
+		FROM graph_evidence e
+		JOIN graph_edges ed ON e.edge_id = ed.edge_id
+		LEFT JOIN graph_nodes tn ON tn.node_id = ed.to_node_id
+		WHERE e.file_path = ? AND e.extractor_id = ? AND ed.edge_type = ?
+		  AND e.evidence_status IN ('valid','revalidated','stale') AND e.evidence_polarity = 'positive'
+		ORDER BY e.evidence_id`, filePath, extractorID, edgeType)
+	if err != nil {
+		return nil, fmt.Errorf("LiveEdgeEvidenceOfFile: %w", err)
+	}
+	defer rows.Close()
+	var out []EdgeEvidenceOfFile
+	for rows.Next() {
+		var r EdgeEvidenceOfFile
+		if err := rows.Scan(&r.EvidenceID, &r.EdgeKey, &r.ToNodeKey, &r.ToNodeName, &r.Assertion, &r.ExtractorID, &r.BlobSHA, &r.ValidFromRevisionID, &r.LastVerifiedRevisionID); err != nil {
+			return nil, fmt.Errorf("LiveEdgeEvidenceOfFile scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LiveEdgeEvidenceOfDomain lists the live rows (valid, revalidated or awaiting verification, positive) of the
+// named extractors that stand on edges of one type leaving a node of the domain, whatever their file.
+func (s *Store) LiveEdgeEvidenceOfDomain(domainKey, edgeType string, extractorIDs ...string) ([]EdgeEvidenceOfFile, error) {
+	if len(extractorIDs) == 0 {
+		return nil, nil
+	}
+	args := []any{domainKey, edgeType}
+	for _, id := range extractorIDs {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`
+		SELECT e.evidence_id, COALESCE(e.file_path,''), ed.edge_key, COALESCE(tn.node_key,''), COALESCE(tn.name,''), COALESCE(e.assertion,''), e.extractor_id, COALESCE(e.blob_sha,''),
+		       COALESCE(e.valid_from_revision_id, 0), COALESCE(e.last_verified_revision_id, 0), COALESCE(ed.metadata,'')
+		FROM graph_evidence e
+		JOIN graph_edges ed ON e.edge_id = ed.edge_id
+		JOIN graph_nodes fn ON fn.node_id = ed.from_node_id
+		LEFT JOIN graph_nodes tn ON tn.node_id = ed.to_node_id
+		WHERE fn.domain_key = ? AND ed.edge_type = ? AND e.extractor_id IN (`+placeholderList(len(extractorIDs))+`)
+		  AND e.evidence_status IN ('valid','revalidated','stale') AND e.evidence_polarity = 'positive'
+		  AND COALESCE(e.file_path,'') <> ''
+		ORDER BY e.evidence_id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("LiveEdgeEvidenceOfDomain: %w", err)
+	}
+	defer rows.Close()
+	var out []EdgeEvidenceOfFile
+	for rows.Next() {
+		var r EdgeEvidenceOfFile
+		if err := rows.Scan(&r.EvidenceID, &r.FilePath, &r.EdgeKey, &r.ToNodeKey, &r.ToNodeName, &r.Assertion, &r.ExtractorID, &r.BlobSHA, &r.ValidFromRevisionID, &r.LastVerifiedRevisionID, &r.EdgeMetadata); err != nil {
+			return nil, fmt.Errorf("LiveEdgeEvidenceOfDomain scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SupersedeEvidenceIDs closes the named live or stale rows of one file
+// with a reason, journaled like SupersedeEvidenceNotIn.
+func (s *Store) SupersedeEvidenceIDs(filePath string, ids []int64, revisionID int64, reason string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	args := []any{filePath}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	where := `e.file_path = ? AND e.evidence_status IN ('valid','revalidated','stale') AND e.evidence_id IN (` + placeholderList(len(ids)) + `)`
+	return s.supersedeEvidenceWhere(where, args, filePath, revisionID, reason)
+}
+
+func (s *Store) supersedeEvidenceWhere(where string, args []any, filePath string, revisionID int64, reason string) (int64, error) {
+	// Select the transitioning rows first — journaling is transition-only, and
+	// the same predicate drives both statements.
 
 	type subject struct {
 		id          int64
@@ -1754,9 +1929,9 @@ func (s *Store) SupersedeEvidenceNotIn(filePath, extractorID string, keep []int6
 		UPDATE graph_evidence
 		SET evidence_status = 'superseded',
 		    invalidated_by_revision_id = ?,
-		    invalidated_reason = 'not re-asserted by structural extraction'
+		    invalidated_reason = ?
 		WHERE evidence_id IN (`+placeholderList(len(ids))+`)`,
-		append([]any{revisionID}, ids...)...)
+		append([]any{revisionID, reason}, ids...)...)
 	if err != nil {
 		return 0, fmt.Errorf("SupersedeEvidenceNotIn update: %w", err)
 	}
@@ -2172,6 +2347,45 @@ func (s *Store) SupersedeStaleReadings(domain string, files []string, revisionID
 		}
 	}
 	return s.supersedeEvidenceByIDs(ids, revisionID, "not restated by the new reading", "'stale'")
+}
+
+// reopenEvidenceAsStale puts one closed row (superseded, invalidated) back to stale: the claim it states is
+// waiting for verification again. A journaled status change, like every other.
+func (s *Store) reopenEvidenceAsStale(evidenceID int64) error {
+	var uid, targetKind, ownerKey, sourceKind, repoName, file, ext, polarity string
+	var line int
+	err := s.db.QueryRow(`
+		SELECT COALESCE(e.evidence_uid,''), e.target_kind, COALESCE(n.node_key, ed.edge_key, ''),
+		       e.source_kind, COALESCE(e.repo_name,''), COALESCE(e.file_path,''), COALESCE(e.line_start,0),
+		       e.extractor_id, e.evidence_polarity
+		FROM graph_evidence e
+		LEFT JOIN graph_nodes n ON e.node_id = n.node_id
+		LEFT JOIN graph_edges ed ON e.edge_id = ed.edge_id
+		WHERE e.evidence_id = ? AND e.evidence_status IN ('superseded','invalidated')`, evidenceID).
+		Scan(&uid, &targetKind, &ownerKey, &sourceKind, &repoName, &file, &line, &ext, &polarity)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reopenEvidenceAsStale select: %w", err)
+	}
+	if _, err := s.db.Exec(`UPDATE graph_evidence SET evidence_status = 'stale' WHERE evidence_id = ?`, evidenceID); err != nil {
+		return fmt.Errorf("reopenEvidenceAsStale update: %w", err)
+	}
+	if uid == "" {
+		uid = EvidenceKey(targetKind, ownerKey, sourceKind, repoName, file, line, ext, polarity)
+		if _, err := s.db.Exec(`UPDATE graph_evidence SET evidence_uid = ? WHERE evidence_id = ?`, uid, evidenceID); err != nil {
+			return fmt.Errorf("reopenEvidenceAsStale uid backfill: %w", err)
+		}
+	}
+	domain := DomainFromNodeKey(ownerKey)
+	if targetKind == "edge" {
+		domain = domainFromEdgeKey(ownerKey)
+	}
+	return s.appendEvent(journalEvent{
+		DomainKey: domain, Kind: EvEvidenceStatus, Key: uid, OwnerKey: ownerKey,
+		Fields: map[string]any{"status": "stale"},
+	})
 }
 
 func (s *Store) supersedeEvidenceByIDs(ids []int64, revisionID int64, reason, fromStatuses string) (int64, error) {

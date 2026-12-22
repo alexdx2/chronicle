@@ -55,9 +55,14 @@ type RunInput struct {
 	Manifest     *manifest.Manifest
 	HeadSHA      string
 	Files        []string
-	Backend      llm.Backend
-	Concurrency  int // 0 -> 4
-	MaxTokens    int // 0 -> 8192
+	// FullScan says the run is a full scan of the domain (scan --full), not the files of one change: its
+	// resolve is the one that judges the whole domain, so it also folds twin nodes of one source file
+	// (graph.ResolveOptions.RepairFileNodes). An incremental run (`chronicle extract`) leaves that to
+	// the sweep.
+	FullScan    bool
+	Backend     llm.Backend
+	Concurrency int // 0 -> 4
+	MaxTokens   int // 0 -> 8192
 	// MaxFileBytes caps the size of a file sent to the model (0 -> 262144).
 	// Larger files, and files with a NUL byte in their first 8 KiB, become
 	// "skipped" artifacts without an LLM call.
@@ -538,7 +543,7 @@ func Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if _, _, _, err := st.MarkEvidenceStaleByFilesKeeping(reread, []string{graph.DepsExtractorID}, standing); err != nil {
 		return nil, fmt.Errorf("headless: mark previous evidence stale: %w", err)
 	}
-	if res.Resolve, err = g.ResolveExtractionsWithOptions(in.Domain, rev, graph.ResolveOptions{AllowDegraded: true, IncludeDevDeps: includeDev}); err != nil {
+	if res.Resolve, err = g.ResolveExtractionsWithOptions(in.Domain, rev, graph.ResolveOptions{AllowDegraded: true, IncludeDevDeps: includeDev, RepairFileNodes: in.FullScan}); err != nil {
 		return nil, fmt.Errorf("headless: resolve: %w", err)
 	}
 	if len(reread) > 0 {

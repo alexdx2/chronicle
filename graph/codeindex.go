@@ -161,11 +161,6 @@ func (x *CodeIndex) ImportsOf(file string) []CodeImport {
 	return out
 }
 
-// importExts are the extensions an import specifier may omit, in the order a
-// module system tries them.
-var importExts = []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".php", ".go", ".kt", ".java", ".cs", ".rs",
-	"/index.ts", "/index.tsx", "/index.js", "/__init__.py", "/mod.rs"}
-
 // pathTails maps every "/"-suffix of key (the key itself included) to val.
 func pathTails(m map[string][]string, key, val string) {
 	m[key] = append(m[key], val)
@@ -187,7 +182,7 @@ func (x *CodeIndex) buildImportIndexes() {
 		x.filesByDir = map[string][]string{}
 		x.dirNames = map[string]bool{}
 		for _, f := range x.Files {
-			for _, e := range importExts {
+			for _, e := range lexicon.Default().Imports.PathSuffixes {
 				if strings.HasSuffix(f, e) {
 					pathTails(x.byTail, strings.TrimSuffix(f, e), f)
 				}
@@ -315,7 +310,7 @@ func (x *CodeIndex) resolveImport(from, spec string, rule lexicon.ImportRule, gr
 			stem = strings.TrimSuffix(c, e)
 		}
 		for _, base := range []string{c, stem} {
-			for _, e := range importExts {
+			for _, e := range lexicon.Default().Imports.PathSuffixes {
 				if f := base + e; x.fileSet[f] {
 					add(f)
 				}

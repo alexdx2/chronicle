@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -119,17 +120,93 @@ func structuralBacklogPredicate(domain string) (string, []any) {
 		[]any{len(prefix), prefix}
 }
 
+// structuralCoverageExtractorID is the extractor id of the structural phase's
+// file_coverage rows.
+const structuralCoverageExtractorID = "chronicle-structural"
+
+// structuralBacklog is the files whose structural reading is not on pack, with
+// the pack each one is on. Two records say it. The content record of the file
+// (project_settings) names a pack other than the current one. And a restored
+// graph has no content record at all (a snapshot restore writes none), so a file
+// whose chronicle-structural coverage row carries another extractor_version, and
+// that has no content record on the current pack, is on that older pack too: its
+// facts were stated by rules this build no longer stands for. A file with both
+// reads as the older pack of the two.
+func (s *Store) structuralBacklog(domain, pack string) (map[string]string, error) {
+	where, args := structuralBacklogPredicate(domain)
+	rows, err := s.db.Query(`SELECT key, `+structuralPackExpr+` FROM project_settings WHERE `+where,
+		append(args, pack)...)
+	if err != nil {
+		return nil, fmt.Errorf("structuralBacklog: %w", err)
+	}
+	prefix := structuralHashKeyPrefix(domain)
+	out := map[string]string{}
+	for rows.Next() {
+		var key, p string
+		if err := rows.Scan(&key, &p); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("structuralBacklog scan: %w", err)
+		}
+		out[strings.TrimPrefix(key, prefix)] = p
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("structuralBacklog rows: %w", err)
+	}
+	crows, err := s.db.Query(`
+		SELECT c.file_path, c.extractor_version FROM file_coverage c
+		WHERE c.domain_key = ? AND c.extractor_id = ? AND c.extractor_version != ?
+		  AND NOT EXISTS (SELECT 1 FROM project_settings p
+		                  WHERE p.key = ? || c.file_path AND `+strings.ReplaceAll(structuralPackExpr, "value", "p.value")+` = ?)`,
+		domain, structuralCoverageExtractorID, pack, prefix, pack)
+	if err != nil {
+		return nil, fmt.Errorf("structuralBacklog coverage: %w", err)
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var file, v string
+		if err := crows.Scan(&file, &v); err != nil {
+			return nil, fmt.Errorf("structuralBacklog coverage scan: %w", err)
+		}
+		if prev, ok := out[file]; !ok || packOlder(v, prev) {
+			out[file] = v
+		}
+	}
+	return out, crows.Err()
+}
+
+// packOlder: a is an older pack than b (integers; anything else sorts as 0, then by text).
+func packOlder(a, b string) bool {
+	na, nb := packNumber(a), packNumber(b)
+	if na != nb {
+		return na < nb
+	}
+	return a < b
+}
+
+func packNumber(p string) int {
+	n := 0
+	for _, r := range p {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+		if n > 1<<30 {
+			break
+		}
+	}
+	return n
+}
+
 // CountStructuralHashesNotOnPack counts this domain's files whose last
 // structural look used a different rules pack — the "340 files on old rules"
-// the freshness line owes the reader. Never capped by a batch size.
+// the freshness line owes the reader (see structuralBacklog for the two records
+// that say so). Never capped by a batch size.
 func (s *Store) CountStructuralHashesNotOnPack(domain, pack string) (int, error) {
-	where, args := structuralBacklogPredicate(domain)
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM project_settings WHERE `+where,
-		append(args, pack)...).Scan(&n); err != nil {
+	m, err := s.structuralBacklog(domain, pack)
+	if err != nil {
 		return 0, fmt.Errorf("CountStructuralHashesNotOnPack: %w", err)
 	}
-	return n, nil
+	return len(m), nil
 }
 
 // FilesWithStructuralHashNotOnPack lists that backlog, oldest pack first, at
@@ -138,35 +215,38 @@ func (s *Store) CountStructuralHashesNotOnPack(domain, pack string) (int, error)
 // through them in bounded batches and `structured` does not advance past HEAD
 // until the backlog is empty.
 //
-// Packs are integers written as strings, so the numeric CAST orders them; the
+// Packs are integers written as strings, so the numeric order applies; the
 // textual tiebreak keeps the order total when a value is not a number.
 func (s *Store) FilesWithStructuralHashNotOnPack(domain, pack string, limit int) ([]string, error) {
-	where, args := structuralBacklogPredicate(domain)
-	q := `SELECT key FROM project_settings WHERE ` + where + `
-	      ORDER BY CAST(` + structuralPackExpr + ` AS INTEGER) ASC, ` + structuralPackExpr + ` ASC, key ASC`
-	args = append(args, pack)
-	if limit > 0 {
-		q += ` LIMIT ?`
-		args = append(args, limit)
-	}
-	rows, err := s.db.Query(q, args...)
+	m, err := s.structuralBacklog(domain, pack)
 	if err != nil {
 		return nil, fmt.Errorf("FilesWithStructuralHashNotOnPack: %w", err)
 	}
-	defer rows.Close()
-	prefix := structuralHashKeyPrefix(domain)
-	var out []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, fmt.Errorf("FilesWithStructuralHashNotOnPack scan: %w", err)
-		}
-		out = append(out, strings.TrimPrefix(key, prefix))
+	out := make([]string, 0, len(m))
+	for f := range m {
+		out = append(out, f)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("FilesWithStructuralHashNotOnPack rows: %w", err)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := m[out[i]], m[out[j]]
+		if a != b {
+			return packOlder(a, b)
+		}
+		return out[i] < out[j]
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
+}
+
+// OnStructuralBacklog says one file is in the backlog of FilesWithStructuralHashNotOnPack.
+func (s *Store) OnStructuralBacklog(domain, pack, file string) (bool, error) {
+	m, err := s.structuralBacklog(domain, pack)
+	if err != nil {
+		return false, err
+	}
+	_, ok := m[file]
+	return ok, nil
 }
 
 // structuralHashPaths runs one listing query over a domain's records and

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/alexdx2/chronicle-core/extract/rules"
 	"github.com/alexdx2/chronicle-core/freshness"
 	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/store"
@@ -232,7 +233,7 @@ func TestCheckAnswerable_UncommittedEditsAreAReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Store().UpsertCoverage(store.CoverageRow{DomainKey: "orders", FilePath: "a.ts", ExtractorID: "chronicle-structural", Status: "extracted", BlobSHA: blob}); err != nil {
+	if err := g.Store().UpsertCoverage(store.CoverageRow{DomainKey: "orders", FilePath: "a.ts", ExtractorID: "chronicle-structural", ExtractorVersion: rules.PackVersion, Status: "extracted", BlobSHA: blob}); err != nil {
 		t.Fatal(err)
 	}
 	if res := answerableCall(t, h, map[string]any{"target": keyA}); !res.Answerable {

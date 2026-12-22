@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -179,8 +180,11 @@ type DeclKeywords struct {
 
 // TestPaths are the rules of IsTestPath.
 type TestPaths struct {
-	DirExact      []string `yaml:"dir_exact"`
-	DirSuffix     []string `yaml:"dir_suffix"`
+	DirExact  []string `yaml:"dir_exact"`
+	DirSuffix []string `yaml:"dir_suffix"`
+	// DirSuffixNot are directory names (lower-cased) that end with a dir_suffix word and are no test
+	// directory: contests, protests.
+	DirSuffixNot  []string `yaml:"dir_suffix_not"`
 	DirSuffixCase []string `yaml:"dir_suffix_cased"`
 	DirSuffixSep  []string `yaml:"dir_suffix_sep"`
 	FileSuffix    []string `yaml:"file_suffix"`
@@ -458,31 +462,45 @@ type DeclMatch struct {
 	Line int
 }
 
-// SkipDirRow lists directories whose files are built output or vendored code;
-// Exts limits the row to files of those extensions (empty: every file).
+// SkipDirRow lists directories whose files are built output or vendored code.
+// Exts limits the row to particular file extensions. KeepUnder lists ancestor
+// directory segments that exempt a match (such as a target package under src).
+// Below, when set, limits the row to files under one of the named subdirectories
+// of the matched directory (`target/classes/`: the resources a Maven build copies).
 type SkipDirRow struct {
-	Dirs []string `yaml:"dirs"`
-	Exts []string `yaml:"exts"`
+	Dirs      []string `yaml:"dirs"`
+	Exts      []string `yaml:"exts"`
+	KeepUnder []string `yaml:"keep_under"`
+	Below     []string `yaml:"below"`
 }
 
-// InSkippedDir says p lies under a directory the lexicon marks as output or vendored.
+// InSkippedDir reports whether the scan excludes a file on account of its
+// directories. Directory segments are exact-case and extensions are case-insensitive.
 func (lx *Lexicon) InSkippedDir(p string) bool {
-	lower := "/" + strings.ToLower(p)
-	ext := path.Ext(lower)
+	p = strings.ReplaceAll(p, "\\", "/")
+	return lx.inSkippedDir(path.Dir(p), strings.ToLower(path.Ext(p)))
+}
+
+// SkipDirectory reports whether the scan can prune an entire directory.
+// Extension-limited rules still apply to individual files in the walk.
+func (lx *Lexicon) SkipDirectory(p string) bool {
+	return lx.inSkippedDir(strings.ReplaceAll(p, "\\", "/"), "")
+}
+
+func (lx *Lexicon) inSkippedDir(dir, ext string) bool {
+	segments := strings.Split(dir, "/")
 	for _, r := range lx.SkipDirs {
-		if len(r.Exts) > 0 {
-			hit := false
-			for _, e := range r.Exts {
-				if e == ext {
-					hit = true
-				}
+		if len(r.Exts) > 0 && !slices.Contains(r.Exts, ext) {
+			continue
+		}
+		for i, segment := range segments {
+			if slices.Contains(r.KeepUnder, segment) {
+				break
 			}
-			if !hit {
+			if !slices.Contains(r.Dirs, segment+"/") {
 				continue
 			}
-		}
-		for _, d := range r.Dirs {
-			if strings.Contains(lower, "/"+strings.TrimPrefix(d, "/")) {
+			if len(r.Below) == 0 || (i+1 < len(segments) && slices.Contains(r.Below, segments[i+1])) {
 				return true
 			}
 		}
@@ -492,7 +510,8 @@ func (lx *Lexicon) InSkippedDir(p string) bool {
 
 // Imports is the import-resolution section.
 type Imports struct {
-	Rules []ImportRule `yaml:"rules"`
+	Rules        []ImportRule `yaml:"rules"`
+	PathSuffixes []string     `yaml:"path_suffixes"`
 }
 
 // Lexicon is the parsed data file.
@@ -554,6 +573,28 @@ type Channels struct {
 	// topic semantics of the broker. A consumer named by a pattern joins every produced key the pattern matches.
 	WildcardOne  []string `yaml:"wildcard_one"`
 	WildcardMany []string `yaml:"wildcard_many"`
+	// CSharpExts are the files of the C# family for the SignalR push rule (a hub push is a local push there, not a
+	// topic); RazorExts are those of them whose imports are `@using X` lines (a Blazor component, a Razor view).
+	CSharpExts []string `yaml:"csharp_exts"`
+	RazorExts  []string `yaml:"razor_exts"`
+}
+
+// InCSharpFamily says the path is a C# source for the channel rule (.cs, and the Razor files that carry C#).
+func (lx *Lexicon) InCSharpFamily(path string) bool {
+	return hasFoldedExt(lx.Channels.CSharpExts, path)
+}
+
+// IsRazorFile says the path is a Razor file: its imports are `@using X` lines.
+func (lx *Lexicon) IsRazorFile(path string) bool { return hasFoldedExt(lx.Channels.RazorExts, path) }
+
+func hasFoldedExt(exts []string, path string) bool {
+	e := strings.ToLower(filepath.Ext(path))
+	for _, x := range exts {
+		if strings.ToLower(x) == e {
+			return true
+		}
+	}
+	return false
 }
 
 // PositionalRow says that in a call of Callee the key is the argument at Key ("next": the one after the container,
@@ -974,9 +1015,11 @@ func (lx *Lexicon) isTestDir(d string) bool {
 			return true
 		}
 	}
-	for _, s := range t.DirSuffix {
-		if strings.HasSuffix(l, s) {
-			return true
+	if !slices.Contains(t.DirSuffixNot, l) {
+		for _, s := range t.DirSuffix {
+			if strings.HasSuffix(l, s) {
+				return true
+			}
 		}
 	}
 	for _, s := range t.DirSuffixCase {

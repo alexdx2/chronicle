@@ -36,10 +36,39 @@ func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep boo
 	if sweep {
 		touchedAll, deletedAll, err = e.sweepFiles(g.Store(), domainKey, head)
 		changed, deleted = touchedAll, deletedAll
+		if err == nil {
+			// What the domain's scope no longer holds is retired for this domain alone, before the
+			// verification below: it is not a deletion, and no other domain's evidence is touched.
+			//
+			// The domain's legacy structural rows that stand at a path the commit does not carry (the
+			// extension-less path of a source file) are closed first; the real file is read again when it is in
+			// scope, so this retirement and the structural phase that follows judge it by its current reading.
+			var unlisted []string
+			unlisted, err = e.repairEvidencePaths(g, domainKey, head)
+			if err == nil {
+				// A live code-reader row on a path the commit does not carry (the file was deleted before the
+				// snapshot's commit, its coverage went and its rows did not) is a deleted file like any other.
+				deletedAll = mergePaths(deletedAll, unlisted)
+				deleted = deletedAll
+			}
+			var outOfScope []string
+			if err == nil {
+				if outOfScope, err = e.outOfScopePaths(g.Store(), domainKey, head); err == nil {
+					_, err = g.RetireOutOfScopeFiles(domainKey, head, outOfScope)
+				}
+			}
+		}
 	} else {
 		touchedAll, deletedAll, err = e.DiffFiles(base, head)
-		changed = FilterRefreshable(touchedAll)
-		deleted = FilterRefreshable(deletedAll)
+		if err == nil {
+			// A skipped directory states nothing: a file the diff edits there is gone,
+			// not re-verified, and what earlier readings of such files vouched for
+			// goes the way a sweep takes it.
+			var skipped []string
+			touchedAll, deletedAll, skipped, err = e.splitSkippedDirs(g.Store(), domainKey, touchedAll, deletedAll)
+			changed = FilterRefreshable(touchedAll)
+			deleted = append(FilterRefreshable(deletedAll), skipped...)
+		}
 	}
 	if err != nil {
 		return nil, "", "", err
@@ -102,11 +131,90 @@ func (e Env) VerifyPhase(g *graph.Graph, domainKey, base, head string, sweep boo
 	return res, line, "", nil
 }
 
+// repairEvidencePaths runs graph.RepairEvidencePathsAtHead against the files of the pinned commit and says which
+// live code-reader paths the commit does not carry (graph.UnlistedCodeReaderPaths).
+func (e Env) repairEvidencePaths(g *graph.Graph, domainKey, head string) ([]string, error) {
+	tree, err := treeAtCommit(e.RepoDir, head)
+	if err != nil {
+		return nil, fmt.Errorf("sweep: %w", err)
+	}
+	blobOf := func(p string) (string, bool) {
+		ent, ok := tree[p]
+		return ent.blob, ok && ent.blob != ""
+	}
+	if _, err = g.RepairEvidencePathsAtHead(domainKey, head, blobOf, e.domainScopeFilter(domainKey)); err != nil {
+		return nil, err
+	}
+	return g.UnlistedCodeReaderPaths(domainKey, blobOf)
+}
+
+// mergePaths is the sorted union of two path lists.
+func mergePaths(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	set := map[string]bool{}
+	for _, p := range a {
+		set[p] = true
+	}
+	for _, p := range b {
+		set[p] = true
+	}
+	return sortedMapKeys(set)
+}
+
+// repairEvidencePathsOfTracked is the repair of the full scan and the incremental build, which know the commit's
+// files by the tracked index and the domain's scope by its manifest entry.
+func repairEvidencePathsOfTracked(g *graph.Graph, domainKey, head string, tracked map[string]string, cfg *manifest.ScanConfig) error {
+	_, err := g.RepairEvidencePathsAtHead(domainKey, head, trackedBlobOf(tracked), func(p string) bool { return graph.InScope(p, cfg) })
+	return err
+}
+
+func trackedBlobOf(tracked map[string]string) func(string) (string, bool) {
+	return func(p string) (string, bool) { _, ok := tracked[p]; return "tracked", ok }
+}
+
+// splitSkippedDirs takes the files of skipped directories out of a diff: they
+// are not changed, they are gone. skipped lists them with every file of the
+// domain that a reading or a fact still stands on under such a directory.
+func (e Env) splitSkippedDirs(s *store.Store, domainKey string, touched, deleted []string) (keepTouched, keepDeleted, skipped []string, err error) {
+	lx := lexicon.Default()
+	set := map[string]bool{}
+	for _, p := range touched {
+		if lx.InSkippedDir(p) {
+			set[p] = true
+		} else {
+			keepTouched = append(keepTouched, p)
+		}
+	}
+	for _, p := range deleted {
+		if lx.InSkippedDir(p) {
+			set[p] = true
+		} else {
+			keepDeleted = append(keepDeleted, p)
+		}
+	}
+	standing, err := skippedDirPaths(s, domainKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, p := range standing {
+		set[p] = true
+	}
+	return keepTouched, keepDeleted, sortedMapKeys(set), nil
+}
+
 // sweepFiles is the sweep's changed set: every git-tracked file of the pinned
 // commit inside the domain's scan scope (not only the ones a tree-sitter
 // extractor supports), and as deleted every path the domain holds a coverage
-// row for that the commit no longer carries. The commit, not the live HEAD:
+// row for that the commit no longer carries, or that sits in a skipped directory
+// (a lexicon rule that holds for every domain). The commit, not the live HEAD:
 // a checkout that moved on while the refresh ran must not change what it judges.
+//
+// A file the commit carries but the domain's scan scope leaves out is NOT deleted:
+// another domain may include it, and the verify phase's deleted list is
+// domain-agnostic. outOfScopePaths names those, and graph.RetireOutOfScopeFiles
+// retires them for this domain only.
 func (e Env) sweepFiles(s *store.Store, domainKey, head string) (touched, deleted []string, err error) {
 	gitDir := e.RepoDir
 	tree, err := treeAtCommit(gitDir, head)
@@ -124,15 +232,56 @@ func (e Env) sweepFiles(s *store.Store, domainKey, head string) (touched, delete
 	if err != nil {
 		return nil, nil, err
 	}
-	var covPaths []string
-	for _, c := range cov {
-		covPaths = append(covPaths, c.FilePath)
-	}
-	_, gone, err := splitByPresenceAtCommit(gitDir, head, dedupePaths(covPaths))
+	backing, err := s.BackingFilePaths(domainKey)
 	if err != nil {
 		return nil, nil, err
 	}
-	return touched, gone, nil
+	lx := lexicon.Default()
+	gone := map[string]bool{}
+	for _, c := range cov {
+		if _, tracked := tree[c.FilePath]; !tracked || lx.InSkippedDir(c.FilePath) {
+			gone[c.FilePath] = true
+		}
+	}
+	for p := range backing {
+		if lx.InSkippedDir(p) {
+			gone[p] = true
+		}
+	}
+	return touched, sortedMapKeys(gone), nil
+}
+
+// outOfScopePaths lists the paths this domain's scan scope leaves out that the domain has READ as code: a
+// coverage row of a code reader (graph.CodeReaderExtractors) on a tracked file outside every skipped
+// directory for which graph.InScope says no. Only code-reader coverage decides it. A node's file_path, a
+// resolver creation row and a configuration or dependency reader's row never do: those readers read their
+// documents (.env, appsettings.json, a root package.json) whatever the include says.
+func (e Env) outOfScopePaths(s *store.Store, domainKey, head string) ([]string, error) {
+	tree, err := treeAtCommit(e.RepoDir, head)
+	if err != nil {
+		return nil, fmt.Errorf("sweep: %w", err)
+	}
+	cov, err := s.ListCoverage(domainKey)
+	if err != nil {
+		return nil, err
+	}
+	return outOfScopeOfCoverage(cov, func(p string) bool { _, ok := tree[p]; return ok }, e.domainScanConfig(domainKey)), nil
+}
+
+// outOfScopeOfCoverage is the shared rule of outOfScopePaths: of the coverage rows, the paths a code
+// reader read, that are still tracked, outside every skipped directory, which the scan config leaves out.
+func outOfScopeOfCoverage(cov []store.CoverageRow, tracked func(string) bool, cfg *manifest.ScanConfig) []string {
+	lx := lexicon.Default()
+	out := map[string]bool{}
+	for _, c := range cov {
+		if !graph.IsCodeReaderExtractor(c.ExtractorID) || lx.InSkippedDir(c.FilePath) {
+			continue
+		}
+		if tracked(c.FilePath) && !graph.InScope(c.FilePath, cfg) {
+			out[c.FilePath] = true
+		}
+	}
+	return sortedMapKeys(out)
 }
 
 // domainScanConfig is the manifest's scan config for the domain, or nil (only
@@ -152,15 +301,47 @@ func (e Env) domainScanConfig(domainKey string) *manifest.ScanConfig {
 // the structural pointer (not since the verification one — they move apart on
 // purpose) and hands graph.StructuralRefresh the files and the reader.
 func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool) (*graph.StructuralResult, error) {
+	// The real files of the legacy evidence paths this run's repair closed are read in addition to the phase's
+	// own targets; once they are read, what only the closed rows backed and the reading no longer states leaves
+	// the graph (graph.FinishEvidencePathRepair).
+	force := g.PendingEvidencePathReads(domainKey)
+	res, err := e.structuralPhase(g, domainKey, head, batch, forceSweep, force)
+	if err != nil || len(force) == 0 {
+		return res, err
+	}
+	var revID int64
+	notRead := map[string]bool{}
+	if res != nil {
+		revID = res.RevisionID
+		for _, f := range res.Failed {
+			notRead[f] = true
+		}
+		for _, f := range res.Unread {
+			notRead[f] = true
+		}
+	} else if rev, lerr := g.Store().GetLatestRevision(domainKey); lerr == nil {
+		revID = rev.RevisionID
+	}
+	if ferr := g.FinishEvidencePathRepair(domainKey, revID, notRead); ferr != nil {
+		return res, ferr
+	}
+	return res, nil
+}
+
+func (e Env) structuralPhase(g *graph.Graph, domainKey, head string, batch int, forceSweep bool, force []string) (*graph.StructuralResult, error) {
 	gitDir := e.RepoDir
 	tree := sync.OnceValues(func() (map[string]treeEntry, error) { return treeAtCommit(gitDir, head) })
 	reader := newPinnedReader(gitDir, head)
 	defer reader.Close()
 	in := graph.StructuralInput{
-		DomainKey:    domainKey,
-		HeadSHA:      head,
-		Tech:         e.manifestTech(),
-		BacklogBatch: batch,
+		DomainKey:          domainKey,
+		HeadSHA:            head,
+		Tech:               e.manifestTech(),
+		BacklogBatch:       batch,
+		ForceRead:          force,
+		ReconcileFileNodes: forceSweep,
+		// the scope discovery and the sweep use: a backlog target outside it is gone for this domain
+		InScope: e.domainScopeFilter(domainKey),
 		// The phase diffs COMMITS, so it reads commits. Reading the working
 		// tree would put structure in the graph that no commit contains —
 		// a half-staged file, an editor buffer — attributed to the commit
@@ -194,6 +375,14 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 			ent, ok := tree[p]
 			return ent.blob, ok
 		},
+	}
+
+	run := func() (*graph.StructuralResult, error) {
+		// BlobOf can report absence only after the commit tree was read.
+		if _, err := tree(); err != nil {
+			return nil, fmt.Errorf("structural: commit tree: %w", err)
+		}
+		return e.structural(g, in)
 	}
 
 	base, sweep, forgetAfter := e.StructuralBase(g.Store(), domainKey)
@@ -245,12 +434,26 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		if err != nil {
 			return nil, err
 		}
-		if len(files) == 0 && len(deleted) == 0 {
+		if len(files) == 0 && len(deleted) == 0 && len(force) == 0 {
+			// Nothing structural to read, so no structural result: a result
+			// makes the caller state the manifest's infrastructure and product
+			// nodes, which a repository with no structural-supported file
+			// never had. A forced sweep still owns the file identity repair
+			// of the nodes a model scan left.
+			if forceSweep {
+				if rev, err := g.Store().GetLatestRevision(domainKey); err == nil {
+					if err := g.RepairFileIdentities(domainKey, rev.RevisionID, in.BlobOf); err != nil {
+						return nil, err
+					}
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return nil, err
+				}
+			}
 			return nil, nil
 		}
 		in.Changed = files
 		in.Deleted = deleted
-		return e.structural(g, in)
+		return run()
 	}
 
 	if base == head {
@@ -262,10 +465,10 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		if err != nil {
 			return nil, err
 		}
-		if backlog == 0 {
+		if backlog == 0 && len(force) == 0 {
 			return nil, nil
 		}
-		return e.structural(g, in)
+		return run()
 	}
 	files, err := gitdiff.ChangedFiles(gitDir, base, head)
 	if err != nil {
@@ -327,7 +530,7 @@ func (e Env) StructuralPhase(g *graph.Graph, domainKey, head string, batch int, 
 		// nobody had structured them.
 		in.Changed = nil
 	}
-	return e.structural(g, in)
+	return run()
 }
 
 // StructuralBase picks the commit phase 2 diffs from, and whether it has to
@@ -439,37 +642,17 @@ func (e Env) supportedFilesAtCommit(domainKey, rev string) ([]string, error) {
 	return files, nil
 }
 
-// domainScopeFilter reads the domain's scan globs out of the manifest. A
-// manifest that does not mention this domain says nothing about which files are
-// its own, so everything supported is in scope — narrowing by another domain's
-// patterns would silently leave files unstructured forever.
+// domainScopeFilter is the domain's scan scope as discovery states it: graph.InScope
+// over the domain's manifest scan config (skipped directories, the always-exclude
+// patterns such as **/generated/** and **/migrations/**, the manifest exclude even
+// when there is no include, the include). A manifest that does not mention the
+// domain says nothing about which files are its own, so the config is nil and only
+// the rules every scan has apply: narrowing by another domain's patterns would
+// silently leave files unstructured forever. The structural file list, the
+// sweep's touched list and discovery all decide with this one predicate.
 func (e Env) domainScopeFilter(domainKey string) func(string) bool {
-	all := func(string) bool { return true }
-	m, err := manifest.LoadFile(e.ManifestPath)
-	if err != nil {
-		return all
-	}
-	cfg, ok := m.ScanConfigFor(domainKey)
-	if !ok {
-		return all
-	}
-	if len(cfg.Include) == 0 {
-		return all
-	}
-	include, exclude := cfg.Include, cfg.Exclude
-	return func(path string) bool {
-		for _, p := range exclude {
-			if manifest.MatchGlob(path, p) {
-				return false
-			}
-		}
-		for _, p := range include {
-			if manifest.MatchGlob(path, p) {
-				return true
-			}
-		}
-		return false
-	}
+	cfg := e.domainScanConfig(domainKey)
+	return func(path string) bool { return graph.InScope(path, cfg) }
 }
 
 // manifestTech is the rule packs the structural extractor applies. A missing or

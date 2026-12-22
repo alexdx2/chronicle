@@ -37,6 +37,27 @@ var notCallSiteExts = map[string]bool{
 // PHP; `.env*`, `*.example` and config files contribute addresses.
 func isNonCallSiteFile(p string) bool {
 	p = strings.ReplaceAll(p, "\\", "/")
+	if isTestDoubleFile(p) {
+		return true
+	}
+	low := strings.ToLower(p)
+	base := path.Base(low)
+	ext := path.Ext(base)
+	if base == ".env" || strings.HasPrefix(base, ".env.") || notCallSiteExts[ext] ||
+		strings.HasPrefix(base, "docker-compose") || strings.HasPrefix(base, "compose.") ||
+		strings.HasPrefix(base, "dockerfile") {
+		return true
+	}
+	return false
+}
+
+// isTestDoubleFile says a file is test code or a test double: the tests layer,
+// a test path of the lexicon, a fixture, mock, stub or testdata directory, and
+// the test-class and mock naming of Java, C#, Ruby, PHP and Python. One rule
+// for everything that asks whether a file can hold production code (call sites,
+// producer calls).
+func isTestDoubleFile(p string) bool {
+	p = strings.ReplaceAll(p, "\\", "/")
 	if LayerOf(p) == LayerTests || lexicon.Default().IsTestPath(p) {
 		return true
 	}
@@ -46,13 +67,7 @@ func isNonCallSiteFile(p string) bool {
 			return true
 		}
 	}
-	base := path.Base(low)
-	ext := path.Ext(base)
-	if base == ".env" || strings.HasPrefix(base, ".env.") || notCallSiteExts[ext] ||
-		strings.HasPrefix(base, "docker-compose") || strings.HasPrefix(base, "compose.") ||
-		strings.HasPrefix(base, "dockerfile") {
-		return true
-	}
+	ext := path.Ext(low)
 	stem := strings.TrimSuffix(path.Base(p), path.Ext(p))
 	switch ext {
 	case ".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".php", ".rb", ".swift":

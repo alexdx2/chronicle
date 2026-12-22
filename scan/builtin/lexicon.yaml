@@ -203,7 +203,20 @@ source_limits: {max_bytes: 262144, max_line_bytes: 12000, dense_min_bytes: 8192,
 # Directories of built output and vendored code. A row with exts holds only for those
 # extensions (a bin/ directory is output for .NET, source for a Node or Ruby CLI).
 skip_dirs:
-  - dirs: [node_modules/, vendor/, target/, build/, dist/, .next/, venv/, .venv/, site-packages/]
+  # Never hand-written source: skipped for every file, at any depth (exact-case segments).
+  - dirs: [.history/, node_modules/, .next/, venv/, .venv/, site-packages/]
+  # Build output and vendored code that discovery has always left out.
+  - dirs: [vendor/, build/, dist/]
+  # target/ is build output only for compiled languages (a Go, Python or JS package named target is source, and
+  # so is src/**/target/). The resource and document extensions a build copies into its output count only under
+  # the Maven/Gradle output subdirectories: packages/target/package.json or charts/target/values.yaml is source.
+  - dirs: [target/]
+    exts: [.java, .kt, .kts, .scala, .class, .jar, .war, .rs, .rlib, .rmeta, .d, .o, .a, .so, .wasm]
+    keep_under: [src]
+  - dirs: [target/]
+    exts: [.properties, .xml, .yml, .yaml, .json, .sql, .html, .txt]
+    keep_under: [src]
+    below: [classes, test-classes, generated-sources, generated-test-sources]
   - dirs: [bin/, obj/]
     exts: [.cs, .csproj, .vb, .fs]
 
@@ -221,6 +234,8 @@ declarations:
 #              alias prefix or its first element is a directory of the repository
 # tail_fallback: a dotted specifier may match by its last two elements.
 imports:
+  # Repository-relative module spellings, in import lookup order.
+  path_suffixes: ["", .ts, .tsx, .js, .jsx, .mjs, .cjs, .py, .rb, .php, .go, .kt, .java, .cs, .rs, /index.ts, /index.tsx, /index.js, /__init__.py, /mod.rs]
   rules:
     - {exts: [.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs], bare: rooted, alias_prefixes: ["@/", "~/", "#/"]}
     - {exts: [.py], bare: repo_path, tail_fallback: true}
@@ -248,11 +263,12 @@ import_calls: [require, require_relative, load, import]
 
 # A path is a test path when any rule matches (replaces truth/extract.IsTestPath).
 test_paths:
-  dir_exact: [test, tests, spec, specs, __tests__]
-  dir_suffix: [tests]                 # lower-cased directory ends with
-  dir_suffix_cased: [Test]            # exact case: LoginTest
-  dir_suffix_sep: [".test", "_test", "-test"]
-  file_suffix: [Tests.cs, Test.java, Tests.java, Test.kt, Tests.kt, Spec.kt, _test.go]
+  dir_exact: [test, tests, spec, specs, __tests__, unittests, e2etests, integrationtests, functests]
+  dir_suffix: [tests]                 # lower-cased directory ends with: acceptancetests, systemtests, smoketests, apitests
+  dir_suffix_not: [contests, protests, attests, detests, latests]   # end with `tests` and are no test directory
+  dir_suffix_cased: [Test, Tests]     # exact case: LoginTest, IntegrationTests (never `contests`)
+  dir_suffix_sep: [".test", "_test", "-test", ".tests", "_tests", "-tests"]
+  file_suffix: [Test.cs, Tests.cs, _test.cs, _tests.cs, Test.java, Tests.java, Test.kt, Tests.kt, Spec.kt, _test.go]
   file_names: [tests.py, test.py, conftest.py]
   file_prefix_ext:
     - {prefix: test_, ext: .py}
@@ -774,6 +790,10 @@ channels:
   key_wildcards: ["#", "*"]
   wildcard_one: ["*"]
   wildcard_many: ["#"]
+  # the C# family of the channel rule: a SignalR hub push in these files is a local push; the razor ones state
+  # their imports as `@using X` lines
+  csharp_exts: [.cs, .razor, .cshtml]
+  razor_exts: [.razor, .cshtml]
   # only the claims of these transports are named by a key
   keyed_transports: [amqp]
   # a callee whose name holds one of these words publishes (produces) or binds (consumes)

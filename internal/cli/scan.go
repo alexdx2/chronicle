@@ -83,6 +83,9 @@ func runScanFull(ctx context.Context, w io.Writer, g *graph.Graph, repoRoot stri
 		}
 	}
 
+	if opts.LedgerOut != "" {
+		g.Ledger().SetPersisted() // the ledger file is written below: the once-only rows may be consumed
+	}
 	rep, scanErr := scan.FullScan(ctx, g, scan.FullOptions{
 		RepoRoot: repoRoot, ProjectPath: opts.ProjectPath, Domain: opts.Domain, Backend: backend,
 		Concurrency: opts.Concurrency, ContextWindow: opts.ContextWindow, FileTimeout: opts.FileTimeout,

@@ -65,6 +65,8 @@ type fileTypes struct {
 	// loaded once, by a resolve that is not the phase's own.
 	standing       map[string]string
 	standingLoaded bool
+	paths          map[string]filePathMatch
+	folded         map[string][]int64
 }
 
 type storedReading struct{ file, typ string }
@@ -76,6 +78,7 @@ func (g *Graph) fileTypesBegin(model, structural bool) func() {
 		own:        map[string]string{},
 		ownKeys:    map[string]string{},
 		stored:     map[string]storedReading{},
+		paths:      map[string]filePathMatch{},
 	}
 	return func() { g.fileTypes = nil }
 }
@@ -721,6 +724,10 @@ func (g *Graph) readingOfFile(domainKey, path string) (string, string) {
 // knownFile maps a path that may lack its extension to the real file the graph
 // knows for it: one this resolve indexed or read, one a stored reading names,
 // or the file of the node that already stands for it. "" when nothing knows.
+//
+// The checkout is deliberately not asked: the stored paths of nodes are
+// repaired against it (matchSourcePath), but an import binds only to what the
+// scan index, the scope and the importer's language group let it see.
 func (g *Graph) knownFile(domainKey, path string) string {
 	if file := g.importTargetFile(path); file != "" {
 		return file
@@ -737,21 +744,41 @@ func (g *Graph) knownFile(domainKey, path string) string {
 	return ""
 }
 
+// importReferencePath keeps an explicit filename when it exists. Otherwise
+// the legacy JS/TS spelling can name the source behind a transpiled import.
+func (g *Graph) importReferencePath(domain, spec string) (keyPath, file string) {
+	if file := g.knownFile(domain, spec); file != "" {
+		return file, file
+	}
+	for _, ext := range moduleExts {
+		if strings.HasSuffix(spec, ext) {
+			spec = strings.TrimSuffix(spec, ext)
+			if file := g.knownFile(domain, spec); file != "" {
+				return file, file
+			}
+			break
+		}
+	}
+	return spec, ""
+}
+
 // fileKey is the key of the node of the source file a path names, by the rule
 // above. suggested is step 4 ("" = provider).
 func (g *Graph) fileKey(domainKey, path, suggested string) string {
-	if g.fileTypes != nil {
-		if _, t := g.readingOfFile(domainKey, path); t != "" {
-			return g.typedFileKey(domainKey, path, t)
-		}
-		if t := g.structuralTypeOf(domainKey, path); t != "" {
-			return g.typedFileKey(domainKey, path, t)
-		}
+	if t := g.statedFileNodeType(domainKey, path); t != "" {
+		return g.typedFileKey(domainKey, path, t)
 	}
 	if n := g.codeNodeOfFile(domainKey, path); n != nil {
 		return n.NodeKey
 	}
 	return g.typedFileKey(domainKey, path, suggested)
+}
+
+func (g *Graph) statedFileNodeType(domain, path string) string {
+	if _, t := g.readingOfFile(domain, path); t != "" {
+		return t
+	}
+	return g.structuralTypeOf(domain, path)
 }
 
 // ownFileKey is the key the facts of the file being resolved go by: decided

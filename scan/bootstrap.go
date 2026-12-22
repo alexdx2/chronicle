@@ -207,9 +207,13 @@ func classifyPaths(files []string, read func(string) string) (include, tech []st
 func classifyPathsExts(files []string, read func(string) string, sniff func(string) []byte) (include, tech []string, infra []manifest.InfraEntry, srcExts []string) {
 	exts := map[string]bool{}
 	hasBase := map[string]bool{}
+	lx := lexicon.Default()
 	var pkgJSONs []string
 	hasCompose := map[string]bool{} // ".yml" / ".yaml"
 	for _, f := range files {
+		if lx.InSkippedDir(f) {
+			continue
+		}
 		base := path.Base(f)
 		ext := strings.ToLower(path.Ext(base))
 		exts[ext] = true
@@ -276,7 +280,7 @@ func classifyPathsExts(files []string, read func(string) string, sniff func(stri
 	// Other dependency manifests: read for the infrastructure their
 	// dependencies name (a Spring repo with spring-kafka uses Kafka too).
 	for _, f := range files {
-		if matchesAny(f, bootstrapExclude) {
+		if lx.InSkippedDir(f) || matchesAny(f, bootstrapExclude) {
 			continue
 		}
 		base := path.Base(f)

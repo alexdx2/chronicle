@@ -82,8 +82,9 @@ func BuildInventory(root string, maxBytes int64) (*Inventory, error) {
 
 		SkipReasons: map[string]string{},
 	}
+	lx := lexicon.Default()
 	for _, p := range strings.Split(out, "\x00") {
-		if p == "" {
+		if p == "" || lx.InSkippedDir(p) {
 			continue
 		}
 		f := InvFile{Path: p}
@@ -179,6 +180,12 @@ func isInfra(p string) bool {
 	}
 	return false
 }
+
+// DepsFiles are the files the dependency pass may read: Paths without the
+// directories the lexicon marks as output or vendored, the rule that scan
+// retirement applies to the same files (a manifest there is never stated, so
+// it is never retired and restated).
+func (inv *Inventory) DepsFiles() []string { return inv.Paths() }
 
 // Paths returns the non-skipped tracked files in git order.
 func (inv *Inventory) Paths() []string {

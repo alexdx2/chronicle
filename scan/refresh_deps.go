@@ -62,7 +62,7 @@ func (e Env) DependencyPhase(g *graph.Graph, domainKey, base, head string, sweep
 	if err != nil {
 		return nil, err
 	}
-	rep, err := deps.ScanWithOptions(e.RepoDir, inv.Manifests, deps.Options{RepoName: domainKey, AllFiles: inv.Paths()})
+	rep, err := deps.ScanWithOptions(e.RepoDir, inv.Manifests, deps.Options{RepoName: domainKey, AllFiles: inv.DepsFiles()})
 	if err != nil {
 		return nil, err
 	}

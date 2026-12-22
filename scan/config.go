@@ -112,6 +112,9 @@ func ReadConfigHostsWith(root string, files []string, sc *scancfg.Config) (*grap
 		}
 	}()
 	for _, p := range sorted {
+		if lexicon.Default().InSkippedDir(p) {
+			continue // outside the scan: a full scan states nothing from it and a refresh retires what it stated
+		}
 		cfg := IsConfigFile(p)
 		reg := isRegistrationFile(p)
 		src := isScriptSource(p)

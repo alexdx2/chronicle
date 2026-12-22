@@ -303,22 +303,22 @@ func TestEventEmitter2TransportLocal(t *testing.T) {
 // per controller/provider member, with the correct to_type.
 func TestR6_ModuleProvidesFacts(t *testing.T) {
 	tests := []struct {
-		path              string
-		wantControllers   []string // class names that should appear as to_type=controller
-		wantProviders     []string // class names that should appear as to_type=provider
+		path            string
+		wantControllers []string // class names that should appear as to_type=controller
+		wantProviders   []string // class names that should appear as to_type=provider
 	}{
 		{
-			path:          "../../fixtures/tom-and-jerry/arena-api/src/arena/arena.module.ts",
+			path:            "../../fixtures/tom-and-jerry/arena-api/src/arena/arena.module.ts",
 			wantControllers: []string{"ArenaController"},
 			wantProviders:   []string{"ArenaService", "TomClient", "JerryClient", "BattleResultProducer", "BattleGateway", "BattleGuard", "PrismaService"},
 		},
 		{
-			path:          "../../fixtures/tom-and-jerry/tom-api/src/tom/tom.module.ts",
+			path:            "../../fixtures/tom-and-jerry/tom-api/src/tom/tom.module.ts",
 			wantControllers: []string{"TomController"},
 			wantProviders:   []string{"TomService", "PrismaService"},
 		},
 		{
-			path:          "../../fixtures/tom-and-jerry/jerry-api/src/jerry/jerry.module.ts",
+			path:            "../../fixtures/tom-and-jerry/jerry-api/src/jerry/jerry.module.ts",
 			wantControllers: []string{"JerryController"},
 			wantProviders:   []string{"JerryService", "PrismaService"},
 		},
@@ -385,7 +385,7 @@ func TestR6_MergeDeduplication(t *testing.T) {
 		for _, f := range astFacts {
 			k, _ := f["kind"].(string)
 			v, _ := f["to"].(string)
-			key := strings.ToLower(k)+"|"+strings.ToLower(v)+"|"
+			key := strings.ToLower(k) + "|" + strings.ToLower(v) + "|"
 			if !llmKeys[key] {
 				result = append(result, f)
 			}
@@ -543,4 +543,58 @@ func hasSemFact(facts []SemanticFact, check semCheck) bool {
 		return true
 	}
 	return false
+}
+
+func TestDecoratorTargets(t *testing.T) {
+	for _, tc := range []struct{ name, source, want string }{
+		{"rest", `@Controller('clinics') class ClinicsController { @Get('search') find(@Query('city') city: string, @Query() all: SearchDto) {} }`, "GET:clinics/search"},
+		{"graphql", `@Resolver() class ClinicsResolver { @Query(() => [Clinic]) clinics() {} @Mutation(() => Clinic) renameClinic(@Args('id') id: string) {} }`, "Query:clinics,Mutation:renameClinic"},
+		{"queue", `class Repairs { constructor(@InjectQueue('repairs') private readonly q: Queue) {} }`, "repairs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := NewRegistry(DefaultRulesets()...).Apply(ast.ExtractTypeScript([]byte(tc.source)))
+			var got []string
+			for _, f := range result.Facts {
+				switch f.Kind {
+				case "endpoint":
+					target := f.Target
+					if f.From != "" {
+						target = f.From + "/" + target
+					}
+					got = append(got, f.Method+":"+target)
+				case "produces":
+					got = append(got, f.To)
+				}
+			}
+			if strings.Join(got, ",") != tc.want {
+				t.Fatalf("facts = %v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInjectQueueOnFieldAndUndeterminedTarget(t *testing.T) {
+	reg := NewRegistry(DefaultRulesets()...)
+	topics := func(raw *ast.RawResult) []string {
+		var out []string
+		for _, f := range reg.Apply(raw).Facts {
+			if f.Kind == "produces" {
+				out = append(out, f.To+"/"+f.Transport)
+			}
+		}
+		return out
+	}
+	field := ast.ExtractTypeScript([]byte(`class A { @InjectQueue('audit-log') private readonly auditQueue: Queue; }`))
+	if got := topics(field); len(got) != 1 || got[0] != "audit-log/queue" {
+		t.Fatalf("property injection: %v", got)
+	}
+	// A declaration kind the parser could not tell applies the rules as every earlier pack did.
+	undetermined := &ast.RawResult{Facts: []ast.RawFact{{Kind: "decorator", Name: "InjectQueue", Target: "mail"}}}
+	if got := topics(undetermined); len(got) != 1 || got[0] != "mail/queue" {
+		t.Fatalf("undetermined target: %v", got)
+	}
+	ctl := &ast.RawResult{Facts: []ast.RawFact{{Kind: "decorator", Name: "Controller", Target: "clinics"}}}
+	if res := reg.Apply(ctl); res.FromType != "controller" {
+		t.Fatalf("undetermined @Controller dropped: %+v", res)
+	}
 }

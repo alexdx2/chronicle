@@ -446,7 +446,7 @@ func (s *Store) RepointEdge(edgeID int64, r EdgeRepoint) error {
 }
 
 // FoldEdgeInto merges dup into the current edge under twinKey, which states the
-// same relationship: dup's live positive evidence is restated on the twin and
+// same relationship: dup's live evidence is restated on the twin and
 // dup is deactivated, which invalidates the rows left on it. The evidence of
 // the two edges ends on one edge. A retired twin is switched on again when dup
 // is active or has live evidence to hand over, so the relationship stays in
@@ -459,20 +459,25 @@ func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 	if err != nil {
 		return err
 	}
-	var live []EvidenceRow
+	var live, stale []EvidenceRow
 	observed := 0 // live observations: a certification label is handed over but is no reason to keep the edge
 	for _, ev := range evidence {
-		if ev.EvidencePolarity != "negative" && (ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated") {
+		switch ev.EvidenceStatus {
+		case "valid", "revalidated":
 			live = append(live, ev)
-			if IsObservationRow(ev) {
+			if ev.EvidencePolarity != "negative" && IsObservationRow(ev) && !VerificationRefutes(ev.VerificationStatus) {
 				observed++
 			}
+		case "stale":
+			// Waiting for verification: the claim is not refuted, so it moves
+			// to the surviving edge with the status it has, not to the grave.
+			stale = append(stale, ev)
 		}
 	}
 	twin, err := s.GetEdgeByKey(twinKey)
 	if errors.Is(err, ErrNotFound) && observed == 0 {
 		// The key is held by a closed row only: nothing to hand over to.
-		return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
+		return s.RetireMergedEdge(dup.EdgeID, "merged into "+twinKey)
 	}
 	if err != nil {
 		return err
@@ -494,7 +499,88 @@ func (s *Store) FoldEdgeInto(dup EdgeRow, twinKey string) error {
 			return err
 		}
 	}
-	return s.DeactivateEdge(dup.EdgeID, "merged into "+twinKey)
+	if len(stale) > 0 {
+		held, err := s.ListEvidenceByEdge(twinID)
+		if err != nil {
+			return err
+		}
+		type rowKey struct {
+			source, repo, file, extractor, polarity string
+			line                                    int
+		}
+		keyOf := func(ev EvidenceRow) rowKey {
+			pol := ev.EvidencePolarity
+			if pol == "" {
+				pol = "positive"
+			}
+			return rowKey{ev.SourceKind, ev.RepoName, ev.FilePath, ev.ExtractorID, pol, ev.LineStart}
+		}
+		heldBy := make(map[rowKey][]EvidenceRow, len(held))
+		for _, ev := range held {
+			heldBy[keyOf(ev)] = append(heldBy[keyOf(ev)], ev)
+		}
+		for _, ev := range stale {
+			// A live row of the twin (valid, revalidated, stale) says it already; restating would
+			// turn it back to valid (AddEvidence revalidates a row it finds).
+			var closed []EvidenceRow
+			twinStates := false
+			refuted := false
+			for _, h := range heldBy[keyOf(ev)] {
+				switch h.EvidenceStatus {
+				case "valid", "revalidated", "stale":
+					twinStates = true
+				case "superseded":
+					closed = append(closed, h)
+				case "invalidated":
+					if VerificationRefutes(h.VerificationStatus) {
+						refuted = true // verification showed the claim false at that place: it is not revived
+					} else {
+						closed = append(closed, h)
+					}
+				}
+			}
+			if twinStates || (refuted && len(closed) == 0) {
+				continue
+			}
+			if len(closed) > 0 {
+				// The twin's matching row is closed: the duplicate's claim waits for verification, so
+				// the row goes back to stale (a journaled status change; AddEvidence would make it valid).
+				last := closed[0]
+				for _, c := range closed {
+					if c.EvidenceID > last.EvidenceID {
+						last = c
+					}
+				}
+				if err := s.reopenEvidenceAsStale(last.EvidenceID); err != nil {
+					return err
+				}
+				continue
+			}
+			ev.EvidenceID, ev.EvidenceUID, ev.EdgeID = 0, "", twinID
+			ev.ValidFromRevisionID = ev.LastVerifiedRevisionID
+			if _, err := s.AddEvidence(ev); err != nil {
+				return err
+			}
+		}
+	}
+	return s.RetireMergedEdge(dup.EdgeID, "merged into "+twinKey)
+}
+
+// RetireMergedEdge deactivates an edge whose relationship another edge (or no
+// edge, for a loop) states now, and closes every row it still holds, stale
+// ones included: a closed edge keeps nothing verification could revive. The
+// reason is journaled with the transition.
+func (s *Store) RetireMergedEdge(edgeID int64, reason string) error {
+	cur, err := s.getEdgeByID(edgeID)
+	if err != nil {
+		return fmt.Errorf("RetireMergedEdge: %w", err)
+	}
+	if err := s.DeactivateEdge(edgeID, reason); err != nil {
+		return err
+	}
+	// An already-inactive edge skips DeactivateEdge's withdrawal. Stale
+	// rows also need closure so verification cannot revive the edge.
+	return s.markEvidenceStatusForOwnerFrom("edge", edgeID, cur.EdgeKey, "invalidated", "'valid','revalidated','stale'")
 }
 
 // DeactivateEdge sets active=0 on an edge by id and journals an edge_status
@@ -860,6 +946,28 @@ func (s *Store) retireUnbackedByFiles(domainKey string, files []string, deleted 
 }
 
 func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, deleted bool, revisionID int64) (edges, nodes int64, err error) {
+	// Ordinary invalidation leaves structural rows for the next reading. Deleted
+	// files get no next reading, even when another file keeps the same fact alive.
+	if deleted {
+		paths, err := s.LiveEvidencePathsOfDomain(domainKey, StructuralOwnedExtractorIDs)
+		if err != nil {
+			return 0, 0, err
+		}
+		live := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			live[p] = true
+		}
+		for _, p := range files {
+			if !live[p] {
+				continue
+			}
+			for _, id := range StructuralOwnedExtractorIDs {
+				if _, err := s.SupersedeEvidenceOfDomainFile(domainKey, p, id, revisionID, "source file deleted"); err != nil {
+					return 0, 0, err
+				}
+			}
+		}
+	}
 	deadFrom := `EXISTS (SELECT 1 FROM graph_evidence de WHERE de.%[1]s = %[2]s.%[1]s
 		      AND de.file_path IN (%[3]s) AND (de.evidence_status IN ('stale','superseded','invalidated')
 		           OR (de.evidence_status IN ('valid','revalidated') AND ` + refutedSQL("de") + `)))
@@ -879,27 +987,8 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		return "((" + fmt.Sprintf(deadFrom, col, alias, marks) + ") OR (" + fmt.Sprintf(deadConfig, col, alias, marks) + "))"
 	}
 
-	type subject struct {
-		id       int64
-		key      string
-		from, to int64
-	}
-	collectOne := func(q string, args []any) ([]subject, error) {
-		rows, qerr := s.db.Query(q, args...)
-		if qerr != nil {
-			return nil, qerr
-		}
-		defer rows.Close()
-		var out []subject
-		for rows.Next() {
-			var r subject
-			if serr := rows.Scan(&r.id, &r.key, &r.from, &r.to); serr != nil {
-				return nil, serr
-			}
-			out = append(out, r)
-		}
-		return out, rows.Err()
-	}
+	type subject = retireSubject
+	collectOne := s.collectRetireSubjects
 	// collect runs the query once per chunk of files (SQLite binds a bounded
 	// number of variables per statement), and returns the union, before anything
 	// is retired, so the answer does not depend on the chunking. build gets the
@@ -929,47 +1018,12 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		return out, nil
 	}
 	retireEdge := func(sub subject) error {
-		if _, err := s.db.Exec(`UPDATE graph_edges SET active=0 WHERE edge_id=? AND active=1`, sub.id); err != nil {
-			return fmt.Errorf("RetireUnbackedByFiles edge update: %w", err)
-		}
-		if err := s.appendEvent(journalEvent{
-			DomainKey: domainKey, RevisionID: revisionID, Kind: EvEdgeStatus, Key: sub.key,
-			Fields: map[string]any{"active": false, "status": "stale"},
-		}); err != nil {
-			return err
-		}
-		// Whatever evidence still reads valid on a retired edge (the synthetic
-		// row of a derived link, a config-value row) goes stale with it: edge
-		// activity is derived from evidence, and a valid row would switch the
-		// edge back on in the replayed db.
-		if err := s.markEvidenceStatusForOwner("edge", sub.id, sub.key, "stale"); err != nil {
+		if err := s.retireEdgeRow(domainKey, revisionID, sub); err != nil {
 			return err
 		}
 		edges++
 		return nil
 	}
-	retireNode := func(sub subject) error {
-		if _, err := s.db.Exec(`UPDATE graph_nodes SET status='stale' WHERE node_id=? AND status IN ('active','external')`, sub.id); err != nil {
-			return fmt.Errorf("RetireUnbackedByFiles node update: %w", err)
-		}
-		if err := s.appendEvent(journalEvent{
-			DomainKey: domainKey, RevisionID: revisionID, Kind: EvNodeStatus, Key: sub.key,
-			Fields: map[string]any{"status": "stale"},
-		}); err != nil {
-			return err
-		}
-		// Its evidence goes with it — the file-less creation row, the signal
-		// rows, and the rows its file's re-read left stale: status is derived
-		// from evidence, and a valid row would bring the node back at the next
-		// trust recalculation (the same coherence rule as RetireNode). The
-		// rows are withdrawn, not left awaiting re-verification.
-		if err := s.withdrawNodeEvidence(sub.id, sub.key); err != nil {
-			return err
-		}
-		nodes++
-		return nil
-	}
-
 	keepE, keepEArgs := stillAssertedByAnImporter("graph_edges", "edge_id")
 	subs, err := collect(func(marks string, chunk []any) (string, []any) {
 		args := append([]any{domainKey}, chunk...)
@@ -1034,6 +1088,79 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 			}
 		}
 	}
+	ce, cn, err := s.cascadeRetireNodes(domainKey, revisionID, touched, deadSet, ownNode)
+	edges += ce
+	nodes += cn
+	return edges, nodes, err
+}
+
+// retireSubject is an edge or node about to be retired (from and to are the edge's ends).
+type retireSubject struct {
+	id       int64
+	key      string
+	from, to int64
+}
+
+func (s *Store) collectRetireSubjects(q string, args []any) ([]retireSubject, error) {
+	rows, qerr := s.db.Query(q, args...)
+	if qerr != nil {
+		return nil, qerr
+	}
+	defer rows.Close()
+	var out []retireSubject
+	for rows.Next() {
+		var r retireSubject
+		if serr := rows.Scan(&r.id, &r.key, &r.from, &r.to); serr != nil {
+			return nil, serr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) retireEdgeRow(domainKey string, revisionID int64, sub retireSubject) error {
+	if _, err := s.db.Exec(`UPDATE graph_edges SET active=0 WHERE edge_id=? AND active=1`, sub.id); err != nil {
+		return fmt.Errorf("RetireUnbackedByFiles edge update: %w", err)
+	}
+	if err := s.appendEvent(journalEvent{
+		DomainKey: domainKey, RevisionID: revisionID, Kind: EvEdgeStatus, Key: sub.key,
+		Fields: map[string]any{"active": false, "status": "stale"},
+	}); err != nil {
+		return err
+	}
+	// Whatever evidence still reads valid on a retired edge (the synthetic
+	// row of a derived link, a config-value row) goes stale with it: edge
+	// activity is derived from evidence, and a valid row would switch the
+	// edge back on in the replayed db.
+	return s.markEvidenceStatusForOwner("edge", sub.id, sub.key, "stale")
+}
+
+func (s *Store) retireNodeRow(domainKey string, revisionID int64, sub retireSubject) error {
+	if _, err := s.db.Exec(`UPDATE graph_nodes SET status='stale' WHERE node_id=? AND status IN ('active','external')`, sub.id); err != nil {
+		return fmt.Errorf("RetireUnbackedByFiles node update: %w", err)
+	}
+	if err := s.appendEvent(journalEvent{
+		DomainKey: domainKey, RevisionID: revisionID, Kind: EvNodeStatus, Key: sub.key,
+		Fields: map[string]any{"status": "stale"},
+	}); err != nil {
+		return err
+	}
+	// Its evidence goes with it — the file-less creation row, the signal
+	// rows, and the rows its file's re-read left stale: status is derived
+	// from evidence, and a valid row would bring the node back at the next
+	// trust recalculation (the same coherence rule as RetireNode). The
+	// rows are withdrawn, not left awaiting re-verification.
+	return s.withdrawNodeEvidence(sub.id, sub.key)
+}
+
+// cascadeRetireNodes retires the nodes of touched that nothing live backs any
+// more, with the edges that touch them, and follows to the other ends: a node
+// with no evidence of its own (derived) or with dead evidence only survives
+// through active edges that carry evidence. deadSet names the nodes whose own
+// evidence is dead (a node with evidence of its own and not in it stays);
+// ownNode the nodes a deleted file stood for (retired whatever still backs them,
+// and the walk does not go on from them).
+func (s *Store) cascadeRetireNodes(domainKey string, revisionID int64, touched, deadSet, ownNode map[int64]bool) (edges, nodes int64, err error) {
 	// A node with no evidence of its own (derived) or with dead evidence only
 	// survives through active edges that carry evidence. When none is left, its
 	// evidence-free edges and the node go; their other ends are checked next.
@@ -1064,7 +1191,7 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		}
 		var backed int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM graph_edges e WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?)
-			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '`+ConfigValueRule+`' AND `+notSignalSQL("x")+` AND `+notRefutedSQL("x")+` AND `+notCertifiedSQL("x")+`)`, id, id).Scan(&backed); err != nil || (backed > 0 && !ownNode[id]) {
+			AND EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = e.edge_id AND `+edgeBackingSQL+`)`, id, id).Scan(&backed); err != nil || (backed > 0 && !ownNode[id]) {
 			continue
 		}
 		// The edges of a node that goes all go with it, also those another file
@@ -1073,14 +1200,15 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 		// brought back by the next trust pass (node status is derived).
 		derivedQ := `SELECT e.edge_id, e.edge_key, e.from_node_id, e.to_node_id FROM graph_edges e
 			WHERE e.active=1 AND (e.from_node_id=? OR e.to_node_id=?) ORDER BY e.edge_key`
-		derived, err := collectOne(derivedQ, []any{id, id})
+		derived, err := s.collectRetireSubjects(derivedQ, []any{id, id})
 		if err != nil {
 			return edges, nodes, fmt.Errorf("RetireUnbackedByFiles derived edges: %w", err)
 		}
 		for _, sub := range derived {
-			if err := retireEdge(sub); err != nil {
+			if err := s.retireEdgeRow(domainKey, revisionID, sub); err != nil {
 				return edges, nodes, err
 			}
+			edges++
 			if !ownNode[id] {
 				queue = append(queue, sub.from, sub.to)
 			}
@@ -1088,9 +1216,10 @@ func (s *Store) retireUnbackedByFilesTx(domainKey string, files []string, delete
 			// what stood on the other end of them (a flow that also needs other
 			// files) is not judged by this deletion.
 		}
-		if err := retireNode(subject{id: id, key: key}); err != nil {
+		if err := s.retireNodeRow(domainKey, revisionID, retireSubject{id: id, key: key}); err != nil {
 			return edges, nodes, err
 		}
+		nodes++
 	}
 	return edges, nodes, nil
 }
@@ -1111,4 +1240,177 @@ func chunkStrings(list []string, n int) [][]string {
 		out = append(out, list)
 	}
 	return out
+}
+
+// A stale observation still backs an active relationship while the file is
+// waiting to be verified. Withdrawn or refuted observations cannot back it.
+var edgeBackingSQL = `x.evidence_polarity = 'positive' AND x.evidence_status IN ('valid','revalidated','stale')
+	AND x.source_kind <> 'synthetic' AND COALESCE(x.ast_rule,'') <> '` + ConfigValueRule + `'
+	AND ` + notSignalSQL("x") + ` AND ` + notRefutedSQL("x") + ` AND ` + notCertifiedSQL("x")
+
+// EdgeHasLiveEvidence uses current observations to decide whether to revive
+// a retired node. Retirement also considers unrefuted stale observations.
+func (s *Store) EdgeHasLiveEvidence(edgeID int64) (bool, error) {
+	return s.edgeHasBacking(edgeID, true)
+}
+
+func (s *Store) edgeHasBacking(edgeID int64, currentOnly bool) (bool, error) {
+	q := `SELECT EXISTS (SELECT 1 FROM graph_evidence x WHERE x.edge_id = ? AND ` + edgeBackingSQL
+	if currentOnly {
+		q += ` AND x.evidence_status <> 'stale'`
+	}
+	var backed bool
+	if err := s.db.QueryRow(q+`)`, edgeID).Scan(&backed); err != nil {
+		return false, fmt.Errorf("edge backing: %w", err)
+	}
+	return backed, nil
+}
+
+// ReferencedEntityTypes are the node types of the contract layer that exist
+// only because something references them (an endpoint a controller or a call
+// names, a topic a producer or a consumer names).
+var ReferencedEntityTypes = []string{"endpoint", "topic"}
+
+// referencedCreationExtractors write the file-less row that records why a
+// referenced entity exists: the resolver's ensure-node path, and the structural
+// phase's own creation row.
+var referencedCreationExtractors = map[string]bool{
+	"chronicle:resolve:ensure_node": true,
+	structuralCreationExtractorID:   true,
+}
+
+// structuralCreationExtractorID is the extractor of the structural phase's creation row.
+const structuralCreationExtractorID = "chronicle-structural"
+
+// OrphanReferencedEntities lists the active referenced entities (ReferencedEntityTypes)
+// of a domain that nothing stands behind any more: no active edge of theirs
+// carries backing evidence, and their own current evidence is
+// only creation rows that name no file (assertion kind referenced_entity). A node
+// with a file-backed row of its own (declared in a spec or a config), with any
+// other kind of row, with no row at all, or declared by a manifest stays.
+func (s *Store) OrphanReferencedEntities(domainKey string) ([]NodeRow, error) {
+	var out []NodeRow
+	for _, nodeType := range ReferencedEntityTypes {
+		nodes, err := s.ListNodes(NodeFilter{Domain: domainKey, NodeType: nodeType})
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range nodes {
+			if n.Status != "active" || n.FilePath != "" || strings.Contains(n.Metadata, "declared_by") {
+				continue
+			}
+			orphan, err := s.isOrphanReferencedEntity(n)
+			if err != nil {
+				return nil, err
+			}
+			if orphan {
+				out = append(out, n)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeKey < out[j].NodeKey })
+	return out, nil
+}
+
+func (s *Store) isOrphanReferencedEntity(n NodeRow) (bool, error) {
+	edges, err := s.ListEdges(EdgeFilter{ToNodeID: n.NodeID})
+	if err != nil {
+		return false, err
+	}
+	outEdges, err := s.ListEdges(EdgeFilter{FromNodeID: n.NodeID})
+	if err != nil {
+		return false, err
+	}
+	for _, e := range append(edges, outEdges...) {
+		if !e.Active {
+			continue
+		}
+		live, err := s.edgeHasBacking(e.EdgeID, false)
+		if err != nil {
+			return false, err
+		}
+		if live {
+			return false, nil
+		}
+	}
+	evs, err := s.ListEvidenceByNode(n.NodeID)
+	if err != nil {
+		return false, err
+	}
+	// creation: live creation rows; closed: creation rows already withdrawn (superseded,
+	// invalidated or refuted). A creation row is the one that records why a referenced entity
+	// exists: a file-less ensure_node row, or a chronicle-structural referenced_entity row
+	// whatever its file (the structural phase anchors it to the file that named the entity, and
+	// supersedes it with that file's other rows).
+	creation, closed := 0, 0
+	for _, ev := range evs {
+		if ev.EvidencePolarity != "" && ev.EvidencePolarity != "positive" {
+			continue
+		}
+		if !IsObservationRow(ev) || IsSignalExtractor(ev.ExtractorID) {
+			continue
+		}
+		isCreation := referencedCreationExtractors[ev.ExtractorID] && ev.AssertionKind == "referenced_entity" &&
+			(ev.FilePath == "" || ev.ExtractorID == structuralCreationExtractorID)
+		live := ev.EvidenceStatus == "valid" || ev.EvidenceStatus == "revalidated" || ev.EvidenceStatus == "stale"
+		if live && VerificationRefutes(ev.VerificationStatus) {
+			live = false
+		}
+		if !live {
+			if isCreation {
+				closed++
+			}
+			continue
+		}
+		if !isCreation {
+			return false, nil // a live row of any other kind: a declaration, an agent's reading, an importer's
+		}
+		if ev.EvidenceStatus != "stale" {
+			creation++
+		}
+	}
+	return creation > 0 || closed > 0, nil
+}
+
+// RetireOrphanReferencedEntities retires what OrphanReferencedEntities lists,
+// the way an endpoint whose file was re-read is retired: the node goes stale
+// with its withdrawn creation row, the derived edges that touch it go inactive,
+// and whatever derived node was left with no active edge follows (the flow its
+// endpoint triggered). Returns the keys retired, in key order, and the edges and
+// nodes that went, the first ones included.
+func (s *Store) RetireOrphanReferencedEntities(domainKey string, revisionID int64) (keys []string, edges, nodes int64, err error) {
+	run := func(tx *Store) error {
+		orphans, err := tx.OrphanReferencedEntities(domainKey)
+		if err != nil || len(orphans) == 0 {
+			return err
+		}
+		touched := map[int64]bool{}
+		dead := map[int64]bool{}
+		for _, n := range orphans {
+			touched[n.NodeID], dead[n.NodeID] = true, true
+		}
+		edges, nodes, err = tx.cascadeRetireNodes(domainKey, revisionID, touched, dead, nil)
+		if err != nil {
+			return err
+		}
+		for _, n := range orphans {
+			current, err := tx.GetNodeByID(n.NodeID)
+			if err != nil {
+				return err
+			}
+			if current.Status == "stale" {
+				keys = append(keys, n.NodeKey)
+			}
+		}
+		return nil
+	}
+	if s.InTx() {
+		err = run(s)
+	} else {
+		err = s.WithTx(run)
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return keys, edges, nodes, nil
 }

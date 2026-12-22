@@ -9,27 +9,29 @@ import (
 
 // Candidate is a pre-extracted fact hint attached to a checkout item.
 type Candidate struct {
-	Kind     string `json:"kind"`
-	To       string `json:"to,omitempty"`
-	Method   string `json:"method,omitempty"`
-	Target   string `json:"target,omitempty"`
-	FromType string `json:"from_type,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Kind   string `json:"kind"`
+	To     string `json:"to,omitempty"`
+	Method string `json:"method,omitempty"`
+	// Transport is what the call itself proves about the channel (none for the C# candidates: the file decides).
+	Transport string `json:"transport,omitempty"`
+	Target    string `json:"target,omitempty"`
+	FromType  string `json:"from_type,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 var (
-	reHttpAttr    = regexp.MustCompile(`\[(HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)(?:\("([^"]*)"\))?\]`)
-	reRouteAttr   = regexp.MustCompile(`\[Route\("([^"]+)"\)\]`)
-	reMapHub      = regexp.MustCompile(`MapHub<(\w+)>\("([^"]+)"\)`)
-	reMapGet      = regexp.MustCompile(`Map(Get|Post|Put|Patch|Delete)\("([^"]+)"`)
-	reProduce     = regexp.MustCompile(`ProduceAsync\("([^"]+)"`)
-	reSubscribe   = regexp.MustCompile(`Subscribe\("([^"]+)"`)
+	reHttpAttr     = regexp.MustCompile(`\[(HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)(?:\("([^"]*)"\))?\]`)
+	reRouteAttr    = regexp.MustCompile(`\[Route\("([^"]+)"\)\]`)
+	reMapHub       = regexp.MustCompile(`MapHub<(\w+)>\("([^"]+)"\)`)
+	reMapGet       = regexp.MustCompile(`Map(Get|Post|Put|Patch|Delete)\("([^"]+)"`)
+	reProduce      = regexp.MustCompile(`ProduceAsync\("([^"]+)"`)
+	reSendAsync    = regexp.MustCompile(`\.\s*SendAsync\s*\(\s*"([^"]+)"`)
+	reSubscribe    = regexp.MustCompile(`Subscribe\("([^"]+)"`)
 	reEventPattern = regexp.MustCompile(`@EventPattern\('([^']+)'\)`)
-	reDeclaresSvc = regexp.MustCompile(`<AssemblyName>([^<]+)</AssemblyName>`)
-	reAddScoped   = regexp.MustCompile(`Add(Scoped|Singleton|Transient)<([^>]+)>`)
-	reDbSet       = regexp.MustCompile(`DbSet<(\w+)>`)
-	reSendAsync   = regexp.MustCompile(`\.SendAsync\("([^"]+)"`)
-	reCtrlClass   = regexp.MustCompile(`class\s+(\w+)Controller\b`)
+	reDeclaresSvc  = regexp.MustCompile(`<AssemblyName>([^<]+)</AssemblyName>`)
+	reAddScoped    = regexp.MustCompile(`Add(Scoped|Singleton|Transient)<([^>]+)>`)
+	reDbSet        = regexp.MustCompile(`DbSet<(\w+)>`)
+	reCtrlClass    = regexp.MustCompile(`class\s+(\w+)Controller\b`)
 )
 
 // ExtractCandidates returns regex-derived fact hints for a source file.
@@ -79,9 +81,11 @@ func ExtractCandidates(filePath string, content []byte) []Candidate {
 		out = append(out, Candidate{Kind: "model", To: m[1], Reason: "EF Core DbSet"})
 	}
 
-	// SignalR server push — produces with SendAsync method (resolve skips topic creation)
+	// SendAsync("literal", ...): a plain candidate. The method is the call of a SignalR hub's clients and of
+	// broker clients alike (EasyNetQ, Azure Service Bus, Event Hubs, Wolverine), so the parser guesses no
+	// transport: the file decides at resolve (graph.judgeFactChannel: imports first, then SignalR).
 	for _, m := range reSendAsync.FindAllStringSubmatch(text, -1) {
-		out = append(out, Candidate{Kind: "produces", To: m[1], Method: "SendAsync", Reason: "SignalR SendAsync"})
+		out = append(out, Candidate{Kind: "produces", To: m[1], Method: "SendAsync", Reason: "SendAsync"})
 	}
 
 	// ASP.NET routing

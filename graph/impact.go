@@ -60,6 +60,7 @@ type ImpactEntry struct {
 
 // SurfaceEntry represents an endpoint or topic exposed by an impacted node.
 type SurfaceEntry struct {
+	Repo      string `json:"repo,omitempty"` // Owning repository in a federated result.
 	NodeKey   string `json:"node_key"`
 	Name      string `json:"name"`
 	ExposedBy string `json:"exposed_by"`
@@ -274,7 +275,10 @@ func (g *Graph) QueryImpact(changedNodeKey string, opts ImpactOptions) (*ImpactR
 
 	// Compute affected surface before TopK slicing so callers receive the full
 	// blast-radius surface even when Impacts is capped.
-	surface := g.collectAffectedSurface(startNode.NodeID, impacts, impactedID)
+	surface, err := g.collectAffectedSurface(startNode.NodeID, impacts, impactedID)
+	if err != nil {
+		return nil, fmt.Errorf("QueryImpact affected surface: %w", err)
+	}
 
 	// Apply TopK.
 	totalImpacted := len(impacts)
@@ -309,7 +313,7 @@ var surfaceEdgeTypes = map[string]string{
 // each surface kind in one query per kind and the names of what they reach in
 // one more, whatever the number of impacted nodes (it used to ask the store
 // twice per impacted node). idByKey maps an impacted node key to its id.
-func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntry, idByKey map[string]int64) AffectedSurface {
+func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntry, idByKey map[string]int64) (AffectedSurface, error) {
 	type owner struct {
 		id  int64
 		key string
@@ -336,7 +340,7 @@ func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntr
 	for _, et := range []string{"EXPOSES_ENDPOINT", "PUBLISHES_TOPIC"} {
 		edges, err := g.store.ListEdges(store.EdgeFilter{EdgeType: et, Active: &active})
 		if err != nil {
-			continue
+			return AffectedSurface{}, fmt.Errorf("list %s: %w", et, err)
 		}
 		for _, e := range edges {
 			// SQ-Contract 2 axis 2: affected surface is runtime-only, same
@@ -353,7 +357,7 @@ func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntr
 	}
 	names, err := g.store.NodeNamesByIDs(targetIDs)
 	if err != nil {
-		names = map[int64]string{}
+		return AffectedSurface{}, err
 	}
 
 	seen := map[int64]bool{}
@@ -363,7 +367,10 @@ func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntr
 		for _, se := range byFrom[o.id] {
 			e := se.edge
 			name, found := names[e.ToNodeID]
-			if !found || seen[e.ToNodeID] {
+			if !found {
+				return AffectedSurface{}, fmt.Errorf("missing surface node %d", e.ToNodeID)
+			}
+			if seen[e.ToNodeID] {
 				continue
 			}
 			seen[e.ToNodeID] = true
@@ -379,5 +386,5 @@ func (g *Graph) collectAffectedSurface(changedNodeID int64, impacts []ImpactEntr
 	return AffectedSurface{
 		Endpoints: endpoints,
 		Topics:    topics,
-	}
+	}, nil
 }

@@ -107,9 +107,9 @@ func (c rawCheck) String() string {
 // yields one module_member raw fact per member, with From=array name and To=class name.
 func TestR6_ModuleMemberExtraction(t *testing.T) {
 	tests := []struct {
-		path              string
-		wantControllers   []string
-		wantProviders     []string
+		path            string
+		wantControllers []string
+		wantProviders   []string
 	}{
 		{
 			path:            "../../fixtures/tom-and-jerry/arena-api/src/arena/arena.module.ts",
@@ -241,5 +241,63 @@ func TestDecoratorTarget_CommentsInTheStackDoNotCutIt(t *testing.T) {
 	}
 	if m := got["Mutation"]; len(m) != 2 || m[0] != "lineComment" || m[1] != "noComment" {
 		t.Errorf("@Mutation decorates %v, want [lineComment noComment]", m)
+	}
+}
+
+func TestProducerChannelIsFirstArgument(t *testing.T) {
+	raw := ExtractTypeScript([]byte(`socket.emit('join_room', { id }, 'ack-text'); this.server.emit(Events.DISCONNECTED, "self");`))
+	var topics []string
+	for _, f := range raw.Facts {
+		if f.Kind == "produces_candidate" {
+			topics = append(topics, f.To)
+		}
+	}
+	if len(topics) != 1 || topics[0] != "join_room" {
+		t.Fatalf("topics = %v", topics)
+	}
+}
+
+func TestProducerChannelSurvivesCommentBeforeTheFirstArgument(t *testing.T) {
+	for name, src := range map[string]string{
+		"line comment":  "this.client.emit(\n  // note\n  'billing.invoice-issued', payload);",
+		"block comment": "emit(/* c */ 'billing.invoice-issued', p); other.emit(/* a */ /* b */ 'x', 1);",
+		"receiver":      "class A { send() { this.bus.publish(/* c */ 'billing.invoice-issued', p); } }",
+	} {
+		raw := ExtractTypeScript([]byte(src))
+		found := false
+		for _, f := range raw.Facts {
+			if f.Kind == "produces_candidate" && f.To == "billing.invoice-issued" {
+				found = true
+			}
+		}
+		if name == "block comment" {
+			// a bare emit() is no member call: only other.emit('x') is a candidate
+			found = false
+			for _, f := range raw.Facts {
+				found = found || (f.Kind == "produces_candidate" && f.To == "x")
+			}
+		}
+		if !found {
+			t.Errorf("%s: no producer candidate in %v", name, raw.Facts)
+		}
+	}
+}
+
+func TestDecoratorTargetKinds(t *testing.T) {
+	raw := ExtractTypeScript([]byte(`
+@Controller('a') export default class { @Get('x') h() {} }
+const B = @Controller('b') class {};
+class C { @InjectQueue('audit-log') private readonly auditQueue: Queue; constructor(@InjectQueue('p') q: Queue) {} }
+`))
+	got := map[string]string{}
+	for _, f := range raw.Facts {
+		if f.Kind == "decorator" {
+			got[f.Name+":"+f.Target] = f.TargetKind
+		}
+	}
+	for key, want := range map[string]string{"Controller:a": "class", "Get:x": "method", "InjectQueue:audit-log": "field", "InjectQueue:p": "parameter"} {
+		if got[key] != want {
+			t.Errorf("%s decorates %q, want %q (all: %v)", key, got[key], want, got)
+		}
 	}
 }

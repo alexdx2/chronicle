@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -19,7 +20,8 @@ import (
 //     method in application code is (through same-file calls, depth <= 3), the
 //     base read from the receiver the generated client was built with.
 //   - A sink that adds something of its own (a host, a literal path, a base)
-//     is the call; its callers are not added.
+//     is usually the call. For a configured base plus a route parameter,
+//     also follow callers that supply a concrete method and route.
 
 const maxSummaryDepth = 3
 
@@ -76,6 +78,13 @@ func (g *Graph) buildSummarySites() {
 	seen := map[string]bool{}
 	for _, file := range idx.Files {
 		fs := g.callSites(file)
+		if !fs.generated {
+			for _, site := range fs.sites {
+				if configuredPathWrapper(site) {
+					g.followConfiguredPath(fs, site, 0, map[string]bool{})
+				}
+			}
+		}
 		for _, sm := range fs.summaries {
 			before := map[string]int{}
 			for f, ds := range g.derived {
@@ -110,6 +119,129 @@ func (g *Graph) buildSummarySites() {
 			} else if capped {
 				// the callers the index kept are not all of them: the wrapper's own sink stays a call too
 				sm.site.collapsed = true
+			}
+		}
+	}
+}
+
+// A configured base followed by one parameter leaves the entire route
+// to the caller. Keep the base on the sink and recover concrete requests
+// only when an argument supplies a path, including same-file callers.
+func configuredPathWrapper(site *CallSite) bool {
+	ps := site.URL.Parts
+	return site.Func != "" && len(ps) == 2 && (ps[0].Kind == PartEnv || ps[0].Kind == PartKey) &&
+		ps[1].Kind == PartParam && slices.Contains(site.Params, ps[1].Text)
+}
+
+// Only follow a visible declaration. A bare name in a different file
+// needs an import, and a nearer parameter or declaration hides the wrapper.
+func (g *Graph) configuredCaller(fs *fileSites, site *CallSite, cc CodeCall, cf *lexis.File) bool {
+	fnScope := -1
+	for _, i := range ancestors(fs.f, site.Scope) {
+		if sc := fs.f.Scopes[i]; sc.Kind == lexis.ScopeFunc && sc.Name == site.Func {
+			fnScope = i
+			break
+		}
+	}
+	if fnScope < 0 {
+		return false
+	}
+	if len(cc.Recv) > 0 {
+		if cc.File != fs.file {
+			return g.reachesMethod(fs, fnScope, cc, site.Func)
+		}
+		owner := typeScopeOf(fs.f, fnScope)
+		return owner >= 0 && owner == typeScopeOf(cf, cc.Scope) && len(cc.Recv) == 1 && (cc.Recv[0] == "this" || cc.Recv[0] == "self")
+	}
+	scopes := ancestors(cf, cc.Scope)
+	if cc.File == fs.file {
+		if !slices.Contains(scopes, fs.f.Scopes[fnScope].Parent) {
+			return false
+		}
+	} else if !slices.Contains(g.resolver().Index.ImportedFiles(cc.File, site.Func), fs.file) {
+		return false
+	}
+	for _, i := range scopes {
+		if slices.Contains(cf.Scopes[i].Params, site.Func) {
+			return false
+		}
+	}
+	for _, sc := range cf.Scopes {
+		if sc.Name == site.Func && (cc.File != fs.file || sc.ID != fnScope) && slices.Contains(scopes, sc.Parent) {
+			return false
+		}
+	}
+	for _, a := range cf.Assigns {
+		if a.Name == site.Func && a.Recv == "" && slices.Contains(scopes, a.Scope) && (cc.File != fs.file || a.Line != fs.f.Scopes[fnScope].Line) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Graph) followConfiguredPath(fs *fileSites, site *CallSite, depth int, seen map[string]bool) {
+	if depth >= maxSummaryDepth || fs.f == nil {
+		return
+	}
+	idx := g.resolver().Index
+	for _, cc := range idx.Calls[site.Func] {
+		if isNonCallSiteFile(cc.File) || !g.fileCovered(cc.File) {
+			continue
+		}
+		cf := g.codeFile(cc.File)
+		if cf == nil || !g.configuredCaller(fs, site, cc, cf) {
+			continue
+		}
+		cfs := g.callSites(cc.File)
+		if cfs.generated || cfs.dead[cc.Line] != nil {
+			continue
+		}
+		for _, call := range cf.Calls {
+			if call.Decl || call.Name() != site.Func || call.Line != cc.Line || call.Scope != cc.Scope || !slices.Equal(call.Callee[:len(call.Callee)-1], cc.Recv) {
+				continue
+			}
+			key := cc.File + "\x00" + itoa(call.Off)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			arg, ok := argFor(&call, site.Params, site.URL.Parts[1].Text)
+			if !ok {
+				continue
+			}
+			next := &CallSite{File: cc.File, Line: cc.Line, Scope: cc.Scope, Method: site.Method, Kind: "summary", wrapperFn: site.Func, Text: clipText(lineText(cf, cc.Line))}
+			next.Func, next.Params = enclosingFunc(cf, cc.Scope)
+			if site.methodVar != "" {
+				verb, ok := argFor(&call, site.Params, site.methodVar)
+				if !ok {
+					continue
+				}
+				verb = strings.TrimSpace(verb)
+				if slices.Contains(next.Params, verb) {
+					next.methodVar = verb
+					next.Method = ""
+				} else {
+					v := g.resolver().Resolve(cc.File, verb, cc.Line)
+					if len(v.Parts) != 1 || v.Parts[0].Kind != PartLit {
+						continue
+					}
+					next.Method = methodOfText(v.Parts[0].Text)
+					if next.Method == "" {
+						continue
+					}
+				}
+			}
+			var pathValue Value
+			if name := strings.TrimSpace(arg); slices.Contains(next.Params, name) {
+				pathValue = paramValue(name)
+			} else {
+				pathValue = g.resolver().Resolve(cc.File, unwrapURL(arg), cc.Line)
+			}
+			next.URL = appendValue(Value{Parts: []Part{site.URL.Parts[0]}, Sites: site.URL.Sites, Entry: site.URL.Entry}, pathValue)
+			if configuredPathWrapper(next) {
+				g.followConfiguredPath(cfs, next, depth+1, seen)
+			} else if next.Method != "" && len(pathValue.Parts) > 0 && pathValue.Parts[0].Kind == PartLit && strings.HasPrefix(pathValue.Parts[0].Text, "/") {
+				g.derived[cc.File] = append(g.derived[cc.File], next)
 			}
 		}
 	}

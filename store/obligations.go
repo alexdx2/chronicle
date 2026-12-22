@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -151,16 +153,26 @@ func (s *Store) SatisfyObligationByID(obligationID int64) error {
 	return nil
 }
 
+// SkipExhaustedObligations closes the open obligations of a type that were claimed five times (attempt_count >= 5)
+// as skipped ('too many attempts'): a file no worker could finish is not owed forever, and a run does not wait on it.
+// Every way of taking an obligation (ClaimObligations) or naming the next one (PeekObligation) runs it first, so the
+// pending counts and the answers agree. The resolve's closing check and its obligation gate run it too, so an
+// exhausted obligation is never what makes the first resolve of a run answer "scan incomplete". An empty
+// obligationType sweeps every type.
+func (s *Store) SkipExhaustedObligations(revisionID int64, obligationType string) {
+	s.db.Exec(`
+		UPDATE scan_obligations SET status = 'skipped', defer_reason = 'too many attempts'
+		WHERE revision_id = ? AND (? = '' OR obligation_type = ?) AND status = 'open' AND attempt_count >= 5
+	`, revisionID, obligationType, obligationType)
+}
+
 // ClaimObligations atomically claims up to `limit` unclaimed (or expired) open obligations.
 // Returns the target keys and domain keys of claimed obligations. Concurrent callers get
 // different rows because the UPDATE changes claimed_at, excluding those rows from subsequent subselects.
 // Self-healing: expired claims are reclaimed in the same query.
 func (s *Store) ClaimObligations(revisionID int64, obligationType string, limit int) ([]ClaimedObligation, error) {
 	// First: mark obligations with too many attempts (5+) as failed
-	s.db.Exec(`
-		UPDATE scan_obligations SET status = 'skipped', defer_reason = 'too many attempts'
-		WHERE revision_id = ? AND obligation_type = ? AND status = 'open' AND attempt_count >= 5
-	`, revisionID, obligationType)
+	s.SkipExhaustedObligations(revisionID, obligationType)
 
 	ttl := ClaimTTLMinutes()
 	rows, err := s.db.Query(fmt.Sprintf(`
@@ -200,6 +212,30 @@ func (s *Store) ClaimObligations(revisionID int64, obligationType string, limit 
 		claimed = append(claimed, c)
 	}
 	return claimed, rows.Err()
+}
+
+// PeekObligation returns the first open obligation of a type that no worker holds (never claimed, or its claim
+// expired) WITHOUT claiming it, or nil. It is what an answer that only names the next file needs: the claim
+// belongs to the call that hands the file to a worker (ClaimObligations), so a file named in an answer stays
+// available to the batch checkout that is the documented way to take it.
+func (s *Store) PeekObligation(revisionID int64, obligationType string) (*ClaimedObligation, error) {
+	s.SkipExhaustedObligations(revisionID, obligationType)
+	var c ClaimedObligation
+	err := s.db.QueryRow(`
+		SELECT obligation_id, target_key, domain_key, vote_group, vote_index
+		FROM scan_obligations
+		WHERE revision_id = ? AND obligation_type = ? AND status = 'open' AND attempt_count < 5
+		  AND (claimed_at IS NULL OR claim_expires_at < strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+		ORDER BY obligation_id
+		LIMIT 1
+	`, revisionID, obligationType).Scan(&c.ObligationID, &c.TargetKey, &c.DomainKey, &c.VoteGroup, &c.VoteIndex)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("PeekObligation: %w", err)
+	}
+	return &c, nil
 }
 
 // CountPendingObligations returns the count of open obligations (claimed or unclaimed).

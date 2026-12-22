@@ -126,6 +126,9 @@ func MergeASTFactsNoted(filePath string, llmFacts []map[string]any, llmFromType 
 				if c.Target != "" {
 					f["target"] = c.Target
 				}
+				if c.Transport != "" {
+					f["transport"] = c.Transport
+				}
 				if c.Kind == "consumes" {
 					detTopics[strings.ToLower(c.To)] = true
 				}
@@ -308,7 +311,19 @@ func unionFactsNoted(astFacts, llmFacts []map[string]any, note func(f map[string
 		// Copy fields present in AST but absent in LLM. "from" too: a model
 		// fact that names no source is about the parser's source, and without
 		// it the resolver would drop the relation the parser found.
-		for _, field := range []string{"transport", "to_type", "from"} {
+		fields := []string{"transport", "to_type", "from"}
+		if kind, _ := astF["kind"].(string); kind == "produces" || kind == "consumes" {
+			// The call the parser read classifies the channel when it is positive broker evidence
+			// (Confluent.Kafka ProduceAsync, Subscribe): the model's answer names the topic and mostly no
+			// method (the dotnet prompt teaches {"kind":"produces","to":"x"}), and factKey blanks the method
+			// for these kinds, so the two facts met without it. SendAsync is NOT copied: it is the call of a
+			// SignalR push and of broker clients alike (EasyNetQ, Azure Event Hubs), and a model fact that
+			// names no method must not become a "websocket push" because the parser guessed one.
+			if m, _ := astF["method"].(string); brokerEvidenceMethod(m) {
+				fields = append(fields, "method")
+			}
+		}
+		for _, field := range fields {
 			if astVal, ok := astF[field]; ok {
 				if astVal != nil && astVal != "" {
 					if _, hasInLLM := llmF[field]; !hasInLLM {
@@ -338,6 +353,12 @@ func unionFactsNoted(astFacts, llmFacts []map[string]any, note func(f map[string
 	// Append all LLM facts (they always win on overlap, now enriched with AST-only fields).
 	result = append(result, llmFacts...)
 	return result
+}
+
+// brokerEvidenceMethod: a call name that proves a broker by itself, so the parser's reading of it may be copied
+// onto a corroborating model fact. A name that several kinds of client share (SendAsync) is not.
+func brokerEvidenceMethod(m string) bool {
+	return strings.EqualFold(m, "ProduceAsync") || strings.EqualFold(m, "Subscribe")
 }
 
 // factExtractorID maps a fact's origin tag (set by unionFacts) to the evidence

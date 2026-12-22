@@ -30,3 +30,21 @@ func TestInfraTypeForName_Unchanged(t *testing.T) {
 		t.Error("image table changed")
 	}
 }
+
+// Item 52: a transport spelled with a cloud prefix, other separators or other case is the same broker.
+func TestBrokerTransport_Spellings(t *testing.T) {
+	for _, yes := range []string{
+		"kafka", "Kafka", "azure-event-hubs", "event-hubs", "Event_Hubs", "azure-eventhubs", "eventhub",
+		"azure-service-bus", "service-bus", "Azure.ServiceBus", "servicebus", "easynetq", "EasyNetQ",
+		"aws-sqs", "aws_sns", "gcp-pubsub", "google-pubsub", "pub-sub", "redis-streams", "RedisStreams",
+	} {
+		if !BrokerTransport(yes) {
+			t.Errorf("%q must be a broker transport", yes)
+		}
+	}
+	for _, no := range []string{"", "signalr", "azure-signalr", "SignalR", "socket.io", "websocket", "hub", "azure", "aws", "http", "azure-functions"} {
+		if BrokerTransport(no) {
+			t.Errorf("%q must not be a broker transport", no)
+		}
+	}
+}

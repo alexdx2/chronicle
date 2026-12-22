@@ -80,7 +80,7 @@ func TestPinnedReader_ReadsTheCommitsBlobs(t *testing.T) {
 // not make the aliased builder ambiguous for a refresh either.
 func TestStructuralPhase_ImportIndexSkipsBundlesAndOversizeFiles(t *testing.T) {
 	big := "export const builder = 1;" + strings.Repeat("x", 13000) + "\n" // one 13 KB line
-	huge := strings.Repeat("export const y = 1;\n", 20000)                   // over the size limit
+	huge := strings.Repeat("export const y = 1;\n", 20000)                 // over the size limit
 	root, head, env, s := scanRepo(t)
 	writeT(t, root, "fixtures/graphql/builder.ts", big)
 	writeT(t, root, "fixtures/graphql/huge/graphql/builder.ts", huge)
@@ -106,5 +106,28 @@ func TestStructuralPhase_ImportIndexSkipsBundlesAndOversizeFiles(t *testing.T) {
 		if has[p] {
 			t.Errorf("%s is indexed although a scan does not read it", p)
 		}
+	}
+}
+
+func TestStructuralSweepScopeSkipsEditorHistory(t *testing.T) {
+	root, _, env, _ := scanRepo(t)
+	const history = "src/.history/repairs.ts"
+	const current = "src/repairs.ts"
+	writeT(t, root, history, "export const repairs = 1")
+	writeT(t, root, current, "export const repairs = 2")
+	head := commitAllT(t, root, "editor history")
+	files, err := env.supportedFilesAtCommit("d", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range files {
+		if p == history {
+			t.Fatalf("sweep included %s", p)
+		}
+		found = found || p == current
+	}
+	if !found {
+		t.Fatalf("sweep missed %s: %v", current, files)
 	}
 }

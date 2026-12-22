@@ -269,8 +269,12 @@ func (g *Graph) coveredPaths(files []fileFacts, domainKey string) (map[string]bo
 		covered[ff.filePath] = true // a file the scan has facts of was read
 	}
 	g.coveredSet = covered
+	lx := g.lex()
 	paths := make([]string, 0, len(covered))
 	for p := range covered {
+		if lx.InSkippedDir(p) {
+			continue // a skipped directory is outside the scan: its standing coverage is no source to read
+		}
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
