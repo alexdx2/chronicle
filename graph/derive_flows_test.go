@@ -743,3 +743,244 @@ func TestIsStaticAssetEndpointPath(t *testing.T) {
 		}
 	}
 }
+
+func TestDeriveFlows_ReclaimsStaleRenamedFlowWithoutLiveEvidence(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "reclaim"
+	ctrlKey := "code:controller:" + domain + ":api"
+	provKey := "code:provider:" + domain + ":svc"
+	epKey := "contract:endpoint:" + domain + ":get:/calls/:id/draft"
+	flowKey := "flow:use_case:" + domain + ":get:/calls/:id/draft"
+
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
+	upsertTestNode(t, g, revID, provKey, "code", "provider", domain, "Svc")
+	upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "GET /calls/:id/draft")
+	upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+	upsertTestEdge(t, g, revID, ctrlKey, provKey, "INJECTS", "code", "code")
+
+	flowID, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
+		Name: "Old traced draft name", FilePath: "old/use-draft.ts", Status: "stale",
+		LastSeenRevisionID: revID, Metadata: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.store.AddEvidence(store.EvidenceRow{
+		TargetKind: "node", NodeID: flowID, SourceKind: "file", FilePath: "old/use-draft.ts",
+		ExtractorID: "chronicle-scan", EvidenceStatus: "superseded", EvidencePolarity: "positive",
+		Confidence: 0.7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctrlID, _ := g.store.GetNodeIDByKey(ctrlKey)
+	epID, _ := g.store.GetNodeIDByKey(epKey)
+	if _, err := g.store.UpsertEdge(store.EdgeRow{
+		EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+		FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+		DerivationKind: "hard", Active: false, LastSeenRevisionID: revID, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatal(err)
+	}
+	flow, err := g.store.GetNodeByKey(flowKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flow.Status != "active" || flow.Name != "draft (GET /calls/:id/draft)" || flow.FilePath != "" {
+		t.Fatalf("reclaimed flow = status:%q name:%q file:%q", flow.Status, flow.Name, flow.FilePath)
+	}
+	if got := listEdgesOfType(t, g, "TRIGGERS_FLOW"); len(got) != 1 || got[0].FromNodeID != epID || got[0].ToNodeID != flowID {
+		t.Fatalf("TRIGGERS_FLOW = %+v", got)
+	}
+	reqs := listEdgesOfType(t, g, "REQUIRES")
+	if len(reqs) != 1 || reqs[0].ToNodeKey != provKey {
+		t.Fatalf("REQUIRES = %+v (ctrlID=%d)", reqs, ctrlID)
+	}
+	// Second pass must remain idempotent.
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatal(err)
+	}
+	if got := listEdgesOfType(t, g, "TRIGGERS_FLOW"); len(got) != 1 || got[0].FromNodeID != epID || got[0].ToNodeID != flowID {
+		t.Fatalf("TRIGGERS_FLOW after 2nd pass = %+v", got)
+	}
+	if reqs = listEdgesOfType(t, g, "REQUIRES"); len(reqs) != 1 || reqs[0].ToNodeKey != provKey {
+		t.Fatalf("REQUIRES after 2nd pass = %+v", reqs)
+	}
+}
+
+func TestDeriveFlows_PreservesStaleTracedFlowWithStaleEvidence(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "preservestale"
+	ctrlKey := "code:controller:" + domain + ":api"
+	provKey := "code:provider:" + domain + ":svc"
+	epKey := "contract:endpoint:" + domain + ":get:/calls/:id/draft"
+	flowKey := "flow:use_case:" + domain + ":get:/calls/:id/draft"
+
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
+	upsertTestNode(t, g, revID, provKey, "code", "provider", domain, "Svc")
+	upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "GET /calls/:id/draft")
+	upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+	upsertTestEdge(t, g, revID, ctrlKey, provKey, "INJECTS", "code", "code")
+
+	flowID, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
+		Name: "Traced draft pending rescan", FilePath: "src/use-draft.ts", Status: "stale",
+		LastSeenRevisionID: revID, Metadata: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.store.AddEvidence(store.EvidenceRow{
+		TargetKind: "node", NodeID: flowID, SourceKind: "file", FilePath: "src/use-draft.ts",
+		ExtractorID: "chronicle-scan", EvidenceStatus: "stale", EvidencePolarity: "positive",
+		Confidence: 0.7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	epID, _ := g.store.GetNodeIDByKey(epKey)
+	if _, err := g.store.UpsertEdge(store.EdgeRow{
+		EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+		FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+		DerivationKind: "hard", Active: false, LastSeenRevisionID: revID, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		flow, err := g.store.GetNodeByKey(flowKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flow.Status != "stale" || flow.Name != "Traced draft pending rescan" || flow.FilePath != "src/use-draft.ts" {
+			t.Fatalf("pass %d overwrote stale traced flow: %+v", pass, flow)
+		}
+		if got := listEdgesOfType(t, g, "TRIGGERS_FLOW"); len(got) != 0 {
+			t.Fatalf("pass %d revived TRIGGERS_FLOW on stale traced flow: %+v", pass, got)
+		}
+		if got := listEdgesOfType(t, g, "REQUIRES"); len(got) != 0 {
+			t.Fatalf("pass %d added REQUIRES on stale traced flow: %+v", pass, got)
+		}
+	}
+}
+
+func TestDeriveFlows_RestoresTriggersFlowForActiveTracedFlow(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "tracedtrig"
+	ctrlKey := "code:controller:" + domain + ":api"
+	epKey := "contract:endpoint:" + domain + ":post:/twilio/incoming"
+	flowKey := "flow:use_case:" + domain + ":post:/twilio/incoming"
+	tracedStepKey := "code:provider:" + domain + ":step"
+
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
+	upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "POST /twilio/incoming")
+	upsertTestNode(t, g, revID, tracedStepKey, "code", "provider", domain, "Step")
+	upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+
+	flowID, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
+		Name: "Handle incoming call", FilePath: "src/server.ts", Status: "active",
+		LastSeenRevisionID: revID, Metadata: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epID, _ := g.store.GetNodeIDByKey(epKey)
+	stepID, _ := g.store.GetNodeIDByKey(tracedStepKey)
+	if _, err := g.store.UpsertEdge(store.EdgeRow{
+		EdgeKey: epKey + "->" + flowKey + ":TRIGGERS_FLOW", FromNodeID: epID, ToNodeID: flowID,
+		FromNodeKey: epKey, ToNodeKey: flowKey, EdgeType: "TRIGGERS_FLOW",
+		DerivationKind: "hard", Active: false, LastSeenRevisionID: revID, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.store.UpsertEdge(store.EdgeRow{
+		EdgeKey: flowKey + "->" + tracedStepKey + ":REQUIRES", FromNodeID: flowID, ToNodeID: stepID,
+		FromNodeKey: flowKey, ToNodeKey: tracedStepKey, EdgeType: "REQUIRES",
+		DerivationKind: "hard", Active: true, LastSeenRevisionID: revID, Metadata: "{}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := g.DeriveFlows(domain, revID); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		flow, err := g.store.GetNodeByKey(flowKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flow.Name != "Handle incoming call" || flow.FilePath != "src/server.ts" {
+			t.Fatalf("pass %d mutated traced flow metadata: %+v", pass, flow)
+		}
+		got := listEdgesOfType(t, g, "TRIGGERS_FLOW")
+		if len(got) != 1 || got[0].FromNodeID != epID || got[0].ToNodeID != flowID {
+			t.Fatalf("pass %d TRIGGERS_FLOW = %+v, want active restored edge", pass, got)
+		}
+		evs, err := g.store.ListEvidenceByEdge(got[0].EdgeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) != 1 || evs[0].ExtractorID != "chronicle:derive_flows" {
+			t.Fatalf("pass %d TRIGGERS_FLOW evidence = %+v, want 1 derive_flows row", pass, evs)
+		}
+		if reqs := listEdgesOfType(t, g, "REQUIRES"); len(reqs) != 1 || reqs[0].ToNodeKey != tracedStepKey {
+			t.Fatalf("pass %d traced REQUIRES mutated: %+v", pass, reqs)
+		}
+	}
+}
+
+func TestDeriveFlows_RetiresUnwantedRestoredInferredRequiresButKeepsHard(t *testing.T) {
+	g, revID := setupFlowTestGraph(t)
+	domain := "restorereq"
+	ctrlKey := "code:controller:" + domain + ":api"
+	epKey := "contract:endpoint:" + domain + ":get:/health"
+	flowKey := "flow:use_case:" + domain + ":get:/health"
+	inferredProv := "code:provider:" + domain + ":old-inferred"
+	hardProv := "code:provider:" + domain + ":kept-hard"
+
+	upsertTestNode(t, g, revID, ctrlKey, "code", "controller", domain, "API")
+	upsertTestNode(t, g, revID, epKey, "contract", "endpoint", domain, "GET /health")
+	upsertTestNode(t, g, revID, inferredProv, "code", "provider", domain, "OldInferred")
+	upsertTestNode(t, g, revID, hardProv, "code", "provider", domain, "KeptHard")
+	upsertTestEdge(t, g, revID, ctrlKey, epKey, "EXPOSES_ENDPOINT", "code", "contract")
+
+	flowID, err := g.store.UpsertNode(store.NodeRow{
+		NodeKey: flowKey, Layer: "flow", NodeType: "use_case", DomainKey: domain,
+		Name: "health (GET /health)", Status: "active", LastSeenRevisionID: revID, Metadata: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	infID, _ := g.store.GetNodeIDByKey(inferredProv)
+	hardID, _ := g.store.GetNodeIDByKey(hardProv)
+	for _, tc := range []struct {
+		key, kind string
+		toID      int64
+	}{
+		{inferredProv, "inferred", infID},
+		{hardProv, "hard", hardID},
+	} {
+		if _, err := g.store.UpsertEdge(store.EdgeRow{
+			EdgeKey: flowKey + "->" + tc.key + ":REQUIRES", FromNodeID: flowID, ToNodeID: tc.toID,
+			FromNodeKey: flowKey, ToNodeKey: tc.key, EdgeType: "REQUIRES",
+			DerivationKind: tc.kind, Active: true, LastSeenRevisionID: revID, Metadata: "{}",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := g.DeriveFlows(domain, revID); err != nil {
+		t.Fatal(err)
+	}
+	reqs := listEdgesOfType(t, g, "REQUIRES")
+	if len(reqs) != 1 || reqs[0].ToNodeKey != hardProv {
+		t.Fatalf("active REQUIRES = %+v, want only %s", reqs, hardProv)
+	}
+}

@@ -287,8 +287,46 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 		flowKey := flowKeyForEndpoint(domainKey, ep)
 
 		// A flow node claimed by traced flow evidence (or renamed by one) carries
-		// richer name, REQUIRES, and steps than the derived closure. Leave it alone.
+		// richer name, REQUIRES, and steps than the derived closure. Leave them
+		// alone, except restore a missing/inactive TRIGGERS_FLOW edge so an active
+		// endpoint still links to its active traced flow.
 		if claimed, _ := g.flowClaimedByTrace(flowKey, flowName); claimed {
+			if existing, err := g.store.GetNodeByKey(flowKey); err == nil && existing != nil && existing.Status == "active" {
+				activeOnly := true
+				triggers, err := g.store.ListEdges(store.EdgeFilter{
+					FromNodeID: ep.NodeID,
+					ToNodeID:   existing.NodeID,
+					EdgeType:   "TRIGGERS_FLOW",
+					Active:     &activeOnly,
+				})
+				if err != nil {
+					return err
+				}
+				if len(triggers) == 0 {
+					triggerEdgeKey := ep.NodeKey + "->" + flowKey + ":TRIGGERS_FLOW"
+					if _, err := g.store.UpsertEdge(store.EdgeRow{
+						EdgeKey:            triggerEdgeKey,
+						FromNodeID:         ep.NodeID,
+						ToNodeID:           existing.NodeID,
+						FromNodeKey:        ep.NodeKey,
+						ToNodeKey:          flowKey,
+						EdgeType:           "TRIGGERS_FLOW",
+						DerivationKind:     "inferred",
+						Active:             true,
+						LastSeenRevisionID: revisionID,
+						Confidence:         0.9,
+						Freshness:          1.0,
+						TrustScore:         0.9,
+						Metadata:           "{}",
+					}); err != nil {
+						return err
+					}
+					if err := g.addEdgeCreationEvidence(triggerEdgeKey, revisionID, "",
+						"chronicle:derive_flows", "system_generated", ""); err != nil {
+						return err
+					}
+				}
+			}
 			continue
 		}
 
@@ -305,7 +343,7 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 
 		// Upsert TRIGGERS_FLOW: endpoint → flow
 		triggerEdgeKey := ep.NodeKey + "->" + flowKey + ":TRIGGERS_FLOW"
-		g.store.UpsertEdge(store.EdgeRow{
+		if _, err := g.store.UpsertEdge(store.EdgeRow{
 			EdgeKey:            triggerEdgeKey,
 			FromNodeID:         ep.NodeID,
 			ToNodeID:           flowID,
@@ -319,7 +357,9 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 			Freshness:          1.0,
 			TrustScore:         0.9,
 			Metadata:           "{}",
-		})
+		}); err != nil {
+			return err
+		}
 		if err := g.addEdgeCreationEvidence(triggerEdgeKey, revisionID, "",
 			"chronicle:derive_flows", "system_generated", ""); err != nil {
 			return err
@@ -340,7 +380,7 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 			}
 			wanted[provID] = true
 			reqEdgeKey := flowKey + "->" + provKey + ":REQUIRES"
-			g.store.UpsertEdge(store.EdgeRow{
+			if _, err := g.store.UpsertEdge(store.EdgeRow{
 				EdgeKey:            reqEdgeKey,
 				FromNodeID:         flowID,
 				ToNodeID:           provID,
@@ -354,7 +394,9 @@ func (g *Graph) DeriveFlows(domainKey string, revisionID int64) error {
 				Freshness:          1.0,
 				TrustScore:         0.9,
 				Metadata:           "{}",
-			})
+			}); err != nil {
+				return err
+			}
 			if err := g.addEdgeCreationEvidence(reqEdgeKey, revisionID, "",
 				"chronicle:derive_flows", "system_generated", ""); err != nil {
 				return err
@@ -459,11 +501,17 @@ func (g *Graph) retireDerivedFlowsOfNonRoutes(domainKey string, revisionID int64
 }
 
 // flowClaimedByTrace reports whether the flow node at flowKey belongs to a
-// traced flow (renamed, or carrying evidence the derive pass did not write).
+// traced flow (carrying unclosed non-derived observation evidence, or — while
+// active — renamed from the derived default). A retired (stale/deleted) node
+// still carrying valid, revalidated, or stale non-derived observation evidence
+// is protected until that evidence is superseded or invalidated.
 func (g *Graph) flowClaimedByTrace(flowKey, derivedName string) (bool, error) {
 	existing, err := g.store.GetNodeByKey(flowKey)
 	if err != nil || existing == nil {
 		return false, nil
+	}
+	if existing.Status == "stale" || existing.Status == "deleted" {
+		return hasUnclosedNonDerivedFlowEvidence(g.store, existing.NodeID), nil
 	}
 	return existing.Name != derivedName || hasNonDerivedFlowEvidence(g.store, existing.NodeID), nil
 }
@@ -516,7 +564,7 @@ func (g *Graph) retireUnwantedDerivedRequires(flowID int64, wanted map[int64]boo
 		if err != nil {
 			return err
 		}
-		onlyDerived := len(evs) > 0
+		onlyDerived := len(evs) > 0 || e.DerivationKind == "inferred"
 		for _, ev := range evs {
 			if isNonDerivedLiveEvidence(ev) {
 				onlyDerived = false
@@ -553,6 +601,27 @@ func hasNonDerivedFlowEvidence(st *store.Store, nodeID int64) bool {
 	}
 	for _, ev := range evs {
 		if isNonDerivedLiveEvidence(ev) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnclosedNonDerivedFlowEvidence matches valid, revalidated, and stale
+// positive non-refuted observation rows not written by derive_flows.
+func hasUnclosedNonDerivedFlowEvidence(st *store.Store, nodeID int64) bool {
+	evs, err := st.ListEvidenceByNode(nodeID)
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		if !store.IsObservationRow(ev) || store.VerificationRefutes(ev.VerificationStatus) {
+			continue
+		}
+		if ev.EvidenceStatus != "valid" && ev.EvidenceStatus != "revalidated" && ev.EvidenceStatus != "stale" {
+			continue
+		}
+		if ev.ExtractorID != "chronicle:derive_flows" {
 			return true
 		}
 	}
@@ -669,23 +738,26 @@ func deriveFlowName(endpointName string) string {
 // TestDeriveFlows_Idempotent, which pins evidence count staying at 1 across
 // two consecutive DeriveFlows runs.
 func (g *Graph) ensureFlowNode(domainKey string, revisionID int64, nodeKey, name string) error {
-	if _, err := g.store.GetNodeIDByKey(nodeKey); err == nil {
+	if existing, err := g.store.GetNodeByKey(nodeKey); err == nil && existing != nil && existing.Status == "active" {
 		return g.addCreationEvidence(nodeKey, revisionID, name, "",
 			"chronicle:derive_flows", "system_generated")
 	}
-	g.store.UpsertNode(store.NodeRow{
+	if _, err := g.store.UpsertNode(store.NodeRow{
 		NodeKey:            nodeKey,
 		Layer:              "flow",
 		NodeType:           "use_case",
 		DomainKey:          domainKey,
 		Name:               name,
+		FilePath:           "",
 		Status:             "active",
 		LastSeenRevisionID: revisionID,
 		Confidence:         0.9,
 		Freshness:          1.0,
 		TrustScore:         0.9,
 		Metadata:           "{}",
-	})
+	}); err != nil {
+		return err
+	}
 	return g.addCreationEvidence(nodeKey, revisionID, name, "",
 		"chronicle:derive_flows", "system_generated")
 }
