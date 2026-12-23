@@ -129,8 +129,20 @@ func (g *Graph) buildSummarySites() {
 // only when an argument supplies a path, including same-file callers.
 func configuredPathWrapper(site *CallSite) bool {
 	ps := site.URL.Parts
-	return site.Func != "" && len(ps) == 2 && (ps[0].Kind == PartEnv || ps[0].Kind == PartKey) &&
-		ps[1].Kind == PartParam && slices.Contains(site.Params, ps[1].Text)
+	if site.Func == "" || len(ps) < 2 || !slices.Contains(site.Params, ps[len(ps)-1].Text) || ps[len(ps)-1].Kind != PartParam {
+		return false
+	}
+	if len(ps) == 2 {
+		return ps[0].Kind == PartEnv || ps[0].Kind == PartKey
+	}
+	return len(ps) == 3 && ps[1].Kind == PartLit && ps[1].Text == "/" && (site.recordBase || recordField(site, ps[0]))
+}
+
+// recordField says the piece is a field of a record the function is given
+// (`tenant.adapterUrl`): the address is data, and its name is all the code says.
+func recordField(site *CallSite, p Part) bool {
+	head, field, ok := strings.Cut(p.Text, ".")
+	return p.Kind == PartParam && ok && field != "" && slices.Contains(site.Params, head)
 }
 
 // Only follow a visible declaration. A bare name in a different file
@@ -147,6 +159,9 @@ func (g *Graph) configuredCaller(fs *fileSites, site *CallSite, cc CodeCall, cf 
 		return false
 	}
 	if len(cc.Recv) > 0 {
+		if g.passedAsMember(cc.File, fs.file, site.Func, cf) {
+			return true
+		}
 		if cc.File != fs.file {
 			return g.reachesMethod(fs, fnScope, cc, site.Func)
 		}
@@ -179,6 +194,43 @@ func (g *Graph) configuredCaller(fs *fileSites, site *CallSite, cc CodeCall, cf 
 	return true
 }
 
+// passedAsMember says the file puts the function fn of the file from into an
+// object under the function's own name (`const deps = { send }`, `{ send: realSend }`),
+// which is how it reaches a call written `deps.send(..)`. An object of the file that
+// gives the name another value makes the receiver unknown.
+func (g *Graph) passedAsMember(file, from, fn string, f *lexis.File) bool {
+	idx := g.resolver().Index
+	hit := false
+	for _, a := range f.Assigns {
+		if !isObjectLiteral(a.Expr) {
+			continue
+		}
+		for _, p := range objectPairs(a.Expr, []string{fn}) {
+			if p.Key != fn {
+				continue
+			}
+			if !importsFunc(idx, file, strings.TrimSpace(p.Val), from, fn) {
+				return false
+			}
+			hit = true
+		}
+	}
+	return hit
+}
+
+// importsFunc says local is the name the file imports the function fn of from by.
+func importsFunc(idx *CodeIndex, file, local, from, fn string) bool {
+	for _, im := range idx.ImportsOf(file) {
+		if im.As[local] != fn && (local != fn || !slices.Contains(im.Names, fn)) {
+			continue
+		}
+		if slices.Contains(idx.ResolveImport(file, im.Path), from) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *Graph) followConfiguredPath(fs *fileSites, site *CallSite, depth int, seen map[string]bool) {
 	if depth >= maxSummaryDepth || fs.f == nil {
 		return
@@ -205,12 +257,20 @@ func (g *Graph) followConfiguredPath(fs *fileSites, site *CallSite, depth int, s
 				continue
 			}
 			seen[key] = true
-			arg, ok := argFor(&call, site.Params, site.URL.Parts[1].Text)
+			sep, last := "", site.URL.Parts[len(site.URL.Parts)-1]
+			if len(site.URL.Parts) == 3 {
+				sep = "/"
+			}
+			arg, ok := argFor(&call, site.Params, last.Text)
 			if !ok {
 				continue
 			}
 			next := &CallSite{File: cc.File, Line: cc.Line, Scope: cc.Scope, Method: site.Method, Kind: "summary", wrapperFn: site.Func, Text: clipText(lineText(cf, cc.Line))}
 			next.Func, next.Params = enclosingFunc(cf, cc.Scope)
+			if len(site.URL.Sites) == 0 && len(site.URL.Parts) == 3 {
+				// the address is written in the wrapper: a caller in another file depends on it
+				next.URL.Sites = []PrefixSite{{File: site.File, Line: site.Line, Text: site.Text}}
+			}
 			if site.methodVar != "" {
 				verb, ok := argFor(&call, site.Params, site.methodVar)
 				if !ok {
@@ -237,10 +297,19 @@ func (g *Graph) followConfiguredPath(fs *fileSites, site *CallSite, depth int, s
 			} else {
 				pathValue = g.resolver().Resolve(cc.File, unwrapURL(arg), cc.Line)
 			}
-			next.URL = appendValue(Value{Parts: []Part{site.URL.Parts[0]}, Sites: site.URL.Sites, Entry: site.URL.Entry}, pathValue)
+			if sep != "" {
+				next.recordBase, next.HasBase = true, true
+				if n := len(pathValue.Parts); n > 0 && pathValue.Parts[0].Kind == PartLit {
+					pathValue.Parts = append([]Part{}, pathValue.Parts...)
+					pathValue.Parts[0].Text = sep + strings.TrimLeft(pathValue.Parts[0].Text, "/")
+				} else {
+					pathValue.Parts = append([]Part{{Kind: PartLit, Text: sep}}, pathValue.Parts...)
+				}
+			}
+			next.URL = appendValue(Value{Parts: []Part{site.URL.Parts[0]}, Sites: append(next.URL.Sites, site.URL.Sites...), Entry: site.URL.Entry}, pathValue)
 			if configuredPathWrapper(next) {
 				g.followConfiguredPath(cfs, next, depth+1, seen)
-			} else if next.Method != "" && len(pathValue.Parts) > 0 && pathValue.Parts[0].Kind == PartLit && strings.HasPrefix(pathValue.Parts[0].Text, "/") {
+			} else if next.Method != "" && len(pathValue.Parts) > 0 && pathValue.Parts[0].Kind == PartLit && strings.HasPrefix(pathValue.Parts[0].Text, "/") && pathValue.Parts[0].Text != "/" {
 				g.derived[cc.File] = append(g.derived[cc.File], next)
 			}
 		}

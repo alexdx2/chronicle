@@ -1638,6 +1638,13 @@ func (g *Graph) resolveOneFactInner(domainKey string, revisionID int64, filePath
 			}
 			fact.Target = bare
 		}
+		if fact.site != nil && fact.site.recordBase {
+			// The base is a field of a record the client is given (`partner.hookUrl`): its
+			// name says what the address is for, not which service answers to it.
+			if ub, ok := g.unboundCallOf(fact); ok {
+				return g.keepUnboundCall(counts, domainKey, revisionID, filePath, fact, ub, fromNodeKey, fromID, extractorID)
+			}
+		}
 		statedTarget := fact.Target
 		// What the claim's target says, then, when that names no peer and the claim is matched to a
 		// request sink, what the sink says: the code's own reading of the address.

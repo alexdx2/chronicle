@@ -18,6 +18,9 @@ type structure struct {
 	hdr      []int // headerStart: where the header of a brace starts, by a token the walk back passes; -1 unknown
 	tokScope []int
 	fam      string
+
+	retOf     map[int]int  // returnTypes: the `{` or `=>` that follows a return type -> the `)` before the type
+	typeBrace map[int]bool // returnTypes: the `{` of an object type inside a return type
 }
 
 func newStructure(f *File, lx *lexicon.Lexicon) *structure {
@@ -156,6 +159,7 @@ func (s *structure) scopesBrace() {
 	type frame struct{ id, closeTok int }
 	stack := []frame{{0, len(s.t)}}
 	paren := 0
+	s.returnTypes()
 	for i, tk := range s.t {
 		top := stack[len(stack)-1].id
 		s.tokScope[i] = top
@@ -246,7 +250,7 @@ func (s *structure) headerStart(i int) int {
 	for j := i - 1; j >= 0; j-- {
 		tk := s.t[j]
 		if tk.Kind == Punct {
-			if m := s.match[j]; (tk.Text == ")" || tk.Text == "]") && m >= 0 {
+			if m := s.match[j]; m >= 0 && (tk.Text == ")" || tk.Text == "]" || tk.Text == "}" && s.typeBrace[m]) {
 				j = m
 			} else if tk.Text == ";" || tk.Text == "{" || tk.Text == "}" {
 				break
@@ -266,6 +270,9 @@ func (s *structure) headerStart(i int) int {
 }
 
 func (s *structure) classifyBrace(i int) Scope {
+	if s.typeBrace[i] {
+		return Scope{Kind: ScopeBlock, Line: s.t[i].Line, nameTok: -1}
+	}
 	// header = tokens back to the previous statement boundary
 	h := s.headerStart(i)
 	// a brace inside an unclosed parenthesis is an argument (a destructuring pattern, an object, a lambda
@@ -295,10 +302,18 @@ func (s *structure) classifyBrace(i int) Scope {
 			break
 		}
 	}
-	// 1. a type declaration
+	// 1. a type declaration. A type word inside parentheses, or where a type is written
+	// (`body: object`, `Promise<object>`), names a type and declares none.
 	for k := h; k < i; k++ {
+		if (s.is(k, "(") || s.typeBrace[k]) && s.match[k] > k {
+			k = s.match[k]
+			continue
+		}
 		tk := s.t[k]
-		if tk.Kind != Ident || !s.lx.IsTypeKeyword(tk.Text) || (k > h && (s.is(k-1, ".") || s.is(k-1, "::"))) {
+		if tk.Kind != Ident || !s.lx.IsTypeKeyword(tk.Text) {
+			continue
+		}
+		if k > h && (s.is(k-1, ".") || s.is(k-1, "::") || s.is(k-1, ":") || s.is(k-1, "<") || s.is(k-1, "|") || s.is(k-1, "&")) {
 			continue
 		}
 		name := ""
@@ -356,7 +371,7 @@ func (s *structure) classifyBrace(i int) Scope {
 	// function before it, `fun a() = x`, is not the one this brace opens)
 	startK := h
 	for k := h; k < i; k++ {
-		if s.is(k, "(") && s.match[k] > k {
+		if (s.is(k, "(") || s.typeBrace[k]) && s.match[k] > k {
 			k = s.match[k]
 			continue
 		}
@@ -406,7 +421,9 @@ func (s *structure) classifyBrace(i int) Scope {
 	// 3. arrow function: `(a, b) => {` or `a => {`
 	if i > 0 && s.is(i-1, "=>") {
 		sc := Scope{Kind: ScopeFunc, Line: s.t[i].Line, nameTok: -1}
-		if s.is(i-2, ")") && s.match[i-2] >= 0 {
+		if cl, ok := s.retOf[i-1]; ok { // (a): T => {
+			sc.Params = s.paramNames(s.match[cl])
+		} else if s.is(i-2, ")") && s.match[i-2] >= 0 {
 			sc.Params = s.paramNames(s.match[i-2])
 		} else if nm, ok := s.ident(i - 2); ok {
 			sc.Params = []string{nm}
@@ -434,7 +451,8 @@ func (s *structure) classifyBrace(i int) Scope {
 			continue
 		}
 		okTail := true
-		for m := s.match[k] + 1; m < i; m++ {
+		cl, typed := s.retOf[i]
+		for m := s.match[k] + 1; m < i && !(typed && cl == s.match[k]); m++ {
 			tk := s.t[m]
 			if tk.Kind == Punct && strings.Contains("{};=(", tk.Text) || tk.Kind == Op && tk.Text != "->" {
 				okTail = false
@@ -1382,6 +1400,12 @@ func (s *structure) importStmt(i int) {
 					}
 					if nm, ok := s.ident(m); ok && nm != "as" && nm != "type" && !s.word(m+1, "as") {
 						im.Bound = append(im.Bound, nm)
+						if orig, ok := s.ident(m - 2); ok && m-2 >= n && s.word(m-1, "as") { // { a as b }; `* as b` renames nothing
+							if im.As == nil {
+								im.As = map[string]string{}
+							}
+							im.As[nm] = orig
+						}
 					}
 				}
 				s.f.Imports = append(s.f.Imports, im)

@@ -65,7 +65,9 @@ type CallSite struct {
 	wrapperFn string // a call of a summarized function: its name
 	keyWord   string // the word a caller passed for a table the wrapper indexes, when the table's value for it is no base
 	callers   bool   // a pass-through wrapper some code outside its file calls: the callers carry the facts (spec W9 K11)
-	order     int
+	// recordBase: the base is a field of a record a wrapper was given, followed to this caller
+	recordBase bool
+	order      int
 }
 
 // Target writes the address in the one spelling the call classifier reads.
@@ -526,6 +528,8 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	}
 	if len(recv) == 0 || isRecv(recv[len(recv)-1]) {
 		name = g.sinkAlias(fs, name)
+	} else if len(recv) == 1 {
+		name = g.injectedSink(fs, name)
 	}
 	verb := lx.VerbOf(name)
 	rows := lx.SinkOf(name)
@@ -696,6 +700,33 @@ func (g *Graph) sinkAlias(fs *fileSites, name string) string {
 		}
 	}
 	return name
+}
+
+// injectedSink reads `deps.fetchFn(url)`: a member the file itself fills with a sink, in the defaults of
+// what it is given (`const defaults = { fetchFn: fetch }`), is that sink. Every value the file writes
+// there must be the same one, bare: a member bound to anything else keeps its name.
+func (g *Graph) injectedSink(fs *fileSites, name string) string {
+	lx := g.lex()
+	if lx.VerbOf(name) != "" || len(lx.SinkOf(name)) > 0 {
+		return name
+	}
+	fs.indexAssigns()
+	sink := ""
+	for _, i := range fs.assignsByName[name] {
+		a := &fs.f.Assigns[i]
+		if a.Kind != "member" || a.Recv != "" {
+			continue
+		}
+		w := strings.TrimPrefix(strings.TrimSpace(a.Expr), "globalThis.")
+		if len(lx.SinkOf(w)) == 0 || lx.VerbOf(w) != "" || sink != "" && sink != w {
+			return name
+		}
+		sink = w
+	}
+	if sink == "" {
+		return name
+	}
+	return sink
 }
 
 var identRe = regexp.MustCompile(`[A-Za-z_$][\w$]*`)

@@ -739,8 +739,9 @@ func (g *Graph) keepUnboundCall(counts createdCounts, domainKey string, revision
 	// A name that says it holds an address ends in the same nodes and edges
 	// whether it is an environment variable or a symbol: the arrow to the system
 	// its words name, beside the reference (an env name of this kind takes the
-	// ordinary path and has both).
-	if callee := arrowCallee(rec); callee != "" {
+	// ordinary path and has both). A field of a record the client is given is data:
+	// its words say a role (partner.hookUrl), and no system is named after a role.
+	if callee := arrowCallee(rec); callee != "" && (fact.site == nil || !fact.site.recordBase) {
 		counts = g.callServiceArrow(counts, domainKey, revisionID, filePath, line, callee, fromNodeKey, fromID, string(assertion), extractorID)
 	}
 	return g.skip(counts, "")
