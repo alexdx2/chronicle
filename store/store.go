@@ -207,7 +207,7 @@ func (s *Store) WithTx(fn func(tx *Store) error) error {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 
-	txStore := &Store{conn: nil, db: sqlTx, dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: s.suppressJournal}
+	txStore := &Store{conn: nil, db: newCachedTx(sqlTx), dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: s.suppressJournal}
 
 	if err := fn(txStore); err != nil {
 		sqlTx.Rollback()

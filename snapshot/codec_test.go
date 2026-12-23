@@ -308,3 +308,52 @@ func TestEncode_OmitsEmpty(t *testing.T) {
 		t.Errorf("edge line active = %s, want false", active)
 	}
 }
+
+// The kind is read from the line's prefix; a record that then says something
+// else about itself is dropped, never taken for what the prefix claimed.
+func TestDecode_KindFromPrefix(t *testing.T) {
+	in := `{"kind":"header","format":"chronicle-graph","version":1,"domains":["d"],"counts":{}}
+{"kind":"node","id":"code:module:d:a","layer":"code","type":"module","domain":"d","name":"a","aliases":[{"alias":"A","kind":"class_name","confidence":1}]}
+{"id":"code:module:d:b","kind":"node","layer":"code","type":"module","domain":"d","name":"b"}
+{"kind":"node","id":"code:module:d:c","kind":"edge"}
+{"kind":"node","id":"code:module:d:e",
+`
+	snap, warnings, err := Decode(strings.NewReader(in), DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Nodes) != 2 || snap.Nodes[0].ID != "code:module:d:a" || snap.Nodes[1].ID != "code:module:d:b" {
+		t.Fatalf("nodes = %+v", snap.Nodes)
+	}
+	bad := 0
+	for _, w := range warnings {
+		if w.Code == "bad_json" {
+			bad++
+		}
+	}
+	if bad != 2 {
+		t.Fatalf("bad_json warnings = %d, want 2: %+v", bad, warnings)
+	}
+}
+
+func TestDecodeFiles_OneDecodeForBoth(t *testing.T) {
+	in := []byte(`{"kind":"header","format":"chronicle-graph","version":2,"seq":9,"domains":["d"],"counts":{"node":2}}
+{"kind":"node","id":"code:module:d:b","layer":"code","type":"module","domain":"d","name":"b","metadata":{"z":1, "a":2}}
+{"kind":"node","id":"code:module:d:a","layer":"code","type":"module","domain":"d","name":"a"}
+`)
+	f := Files{Graph: in, Domain: []byte("domain"), Profile: []byte("{}")}
+	want, err := ContentIDFiles(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, snap, err := DecodeFiles(f)
+	if err != nil || id != want {
+		t.Fatalf("id = %s, %v; want %s", id, err, want)
+	}
+	if snap.Header.Seq != 9 {
+		t.Fatalf("seq = %d, want the file's 9", snap.Header.Seq)
+	}
+	if snap.Nodes[0].Name != "a" || string(snap.Nodes[1].Metadata) != `{"a":2,"z":1}` {
+		t.Fatalf("not canonical: %+v", snap.Nodes)
+	}
+}

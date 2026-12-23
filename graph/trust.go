@@ -385,7 +385,11 @@ func ComputeTrust(evidence []store.EvidenceRow) (confidence, freshness, trustSco
 
 // RecalculateEdgeTrust recomputes trust for an edge from its evidence.
 func (g *Graph) RecalculateEdgeTrust(edgeID int64) error {
-	evidence, err := g.store.ListEvidenceByEdge(edgeID)
+	return g.recalculateEdgeTrust(edgeID, storeTrustReader{g.store})
+}
+
+func (g *Graph) recalculateEdgeTrust(edgeID int64, r trustReader) error {
+	evidence, err := r.edgeEvidence(edgeID)
 	if err != nil {
 		return err
 	}
@@ -454,13 +458,20 @@ func (g *Graph) RecalculateAllTrust() error {
 	if err != nil {
 		return err
 	}
+	nodes, err := g.store.ListNodes(store.NodeFilter{})
+	if err != nil {
+		return err
+	}
+	r, err := newMemTrustReader(g.store, nodes)
+	if err != nil {
+		return err
+	}
 	for _, e := range edges {
-		if err := g.RecalculateEdgeTrust(e.EdgeID); err != nil {
+		if err := g.recalculateEdgeTrust(e.EdgeID, r); err != nil {
 			return err
 		}
 	}
-	nodes, err := g.store.ListNodes(store.NodeFilter{})
-	if err != nil {
+	if err := r.loadActiveEdges(); err != nil {
 		return err
 	}
 	// nodeHasLiveEdge reads the counterpart's stored status, which may still
@@ -488,15 +499,15 @@ func (g *Graph) RecalculateAllTrust() error {
 			if !todo(n.NodeID) {
 				continue
 			}
-			if err := g.RecalculateNodeTrust(n.NodeID); err != nil {
+			if err := g.recalculateNodeTrust(n.NodeID, r); err != nil {
 				return nil, err
 			}
-			cur, err := g.store.GetNodeByID(n.NodeID)
+			cur, err := r.nodeStatus(n.NodeID)
 			if err != nil {
 				return nil, fmt.Errorf("recalculate trust: reload node %d: %w", n.NodeID, err)
 			}
-			if cur.Status != prev[n.NodeID] {
-				prev[n.NodeID] = cur.Status
+			if cur != prev[n.NodeID] {
+				prev[n.NodeID] = cur
 				changed[n.NodeID] = true
 			}
 		}
@@ -528,7 +539,11 @@ const maxTrustPasses = 3
 
 // RecalculateNodeTrust recomputes trust for a node from its evidence.
 func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
-	evidence, err := g.store.ListEvidenceByNode(nodeID)
+	return g.recalculateNodeTrust(nodeID, storeTrustReader{g.store})
+}
+
+func (g *Graph) recalculateNodeTrust(nodeID int64, r trustReader) error {
+	evidence, err := r.nodeEvidence(nodeID)
 	if err != nil {
 		return err
 	}
@@ -553,9 +568,9 @@ func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
 		// evidence points at it: that edge is independent proof the thing is
 		// there (a topic one consumer stopped asserting, still consumed by
 		// another and published by a third). Contradiction always wins.
-		if status == "removed" && (g.nodeHasLiveEdge(nodeID) || hasLiveDeclaredRow(evidence)) {
+		if status == "removed" && (nodeHasLiveEdge(nodeID, r) || hasLiveDeclaredRow(evidence)) {
 			status = "active"
-		} else if status == "removed" && g.nodeIsRetired(nodeID) {
+		} else if status == "removed" && nodeIsRetired(nodeID, r) {
 			// Retired already (RetireUnbackedByFiles, journaled as stale): a
 			// node whose own row was superseded while an edge still vouched for
 			// it, and whose last edge then went. "No evidence left" adds
@@ -570,54 +585,48 @@ func (g *Graph) RecalculateNodeTrust(nodeID int64) error {
 	// Preserve boundary markers: evidence supports an external node's existence,
 	// not its locality. Only contradiction (→ deleted) may override "external".
 	if status != "deleted" {
-		if node, nerr := g.store.GetNodeByID(nodeID); nerr == nil && node.Status == "external" {
+		if cur, nerr := r.nodeStatus(nodeID); nerr == nil && cur == "external" {
 			status = "external"
 		}
 	}
-	return g.store.UpdateNodeTrust(nodeID, confidence, freshness, trustScore, status)
+	if err := g.store.UpdateNodeTrust(nodeID, confidence, freshness, trustScore, status); err != nil {
+		return err
+	}
+	r.nodeUpdated(nodeID, status)
+	return nil
 }
 
 // nodeIsRetired reports whether the node is stored as stale.
-func (g *Graph) nodeIsRetired(nodeID int64) bool {
-	n, err := g.store.GetNodeByID(nodeID)
-	return err == nil && n.Status == "stale"
+func nodeIsRetired(nodeID int64, r trustReader) bool {
+	status, err := r.nodeStatus(nodeID)
+	return err == nil && status == "stale"
 }
 
 // nodeHasLiveEdge reports whether an active, non-derived edge touching the
 // node carries at least one positive, valid, not-rejected evidence row and
 // leads to a counterpart that is itself not deleted.
-func (g *Graph) nodeHasLiveEdge(nodeID int64) bool {
-	active := true
-	for _, f := range []store.EdgeFilter{
-		{ToNodeID: nodeID, Active: &active},
-		{FromNodeID: nodeID, Active: &active},
-	} {
-		edges, err := g.store.ListEdges(f)
+func nodeHasLiveEdge(nodeID int64, r trustReader) bool {
+	for _, e := range r.activeEdges(nodeID) {
+		if e.EdgeType == "CHANGES_WITH" || e.EdgeType == "SIMILAR_TO" {
+			continue // derived analytics, not extracted facts
+		}
+		other := e.FromNodeID
+		if other == nodeID {
+			other = e.ToNodeID
+		}
+		if other == nodeID {
+			continue
+		}
+		if status, err := r.nodeStatus(other); err != nil || status == "deleted" {
+			continue
+		}
+		ev, err := r.edgeEvidence(e.EdgeID)
 		if err != nil {
 			continue
 		}
-		for _, e := range edges {
-			if e.EdgeType == "CHANGES_WITH" || e.EdgeType == "SIMILAR_TO" {
-				continue // derived analytics, not extracted facts
-			}
-			other := e.FromNodeID
-			if other == nodeID {
-				other = e.ToNodeID
-			}
-			if other == nodeID {
-				continue
-			}
-			if n, err := g.store.GetNodeByID(other); err != nil || n.Status == "deleted" {
-				continue
-			}
-			ev, err := g.store.ListEvidenceByEdge(e.EdgeID)
-			if err != nil {
-				continue
-			}
-			for _, r := range ev {
-				if isPositiveLive(r) {
-					return true
-				}
+		for _, row := range ev {
+			if isPositiveLive(row) {
+				return true
 			}
 		}
 	}

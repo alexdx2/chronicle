@@ -327,7 +327,7 @@ func (s *Store) InsertEvidenceBatch(rows []EvidenceRow) error {
 	if err != nil {
 		return fmt.Errorf("InsertEvidenceBatch begin: %w", err)
 	}
-	tx := &Store{conn: nil, db: sqlTx, dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: s.suppressJournal}
+	tx := &Store{conn: nil, db: newCachedTx(sqlTx), dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: s.suppressJournal}
 
 	for i, e := range rows {
 		if err := tx.insertEvidenceNoDedup(e); err != nil {
@@ -528,6 +528,13 @@ func (s *Store) ListEvidenceByAssertionKind(assertionKind string) ([]EvidenceRow
 	return s.queryEvidence("e.assertion_kind = ?", assertionKind)
 }
 
+// ListEvidenceAll returns every evidence row, ordered by evidence_id. Used by
+// passes that visit every node and edge, where one query per owner costs far
+// more than the rows themselves.
+func (s *Store) ListEvidenceAll() ([]EvidenceRow, error) {
+	return s.queryEvidenceArgs("1 = 1")
+}
+
 func (s *Store) queryEvidence(where string, arg any) ([]EvidenceRow, error) {
 	return s.queryEvidenceArgs(where, arg)
 }
@@ -579,7 +586,7 @@ func (s *Store) queryEvidenceArgs(where string, args ...any) ([]EvidenceRow, err
 		WHERE ` + where + `
 		ORDER BY e.evidence_id
 	`
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.queryDrained(q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listEvidence: %w", err)
 	}

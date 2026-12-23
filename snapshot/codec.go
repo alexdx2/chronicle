@@ -237,7 +237,11 @@ func Decode(r io.Reader, lim Limits) (*Snapshot, []Warning, error) {
 		var probe struct {
 			Kind string `json:"kind"`
 		}
-		if err := json.Unmarshal(line, &probe); err != nil {
+		probe.Kind = writtenKind(line)
+		if probe.Kind != "" {
+			// The kind is known from the prefix; the record's own decode below
+			// reports bad JSON.
+		} else if err := json.Unmarshal(line, &probe); err != nil {
 			warnings = append(warnings, Warning{Line: lineNo, Code: "bad_json", Msg: err.Error()})
 			continue
 		}
@@ -266,6 +270,10 @@ func Decode(r io.Reader, lim Limits) (*Snapshot, []Warning, error) {
 				warnings = append(warnings, Warning{Line: lineNo, Code: "bad_json", Msg: err.Error()})
 				continue
 			}
+			if n.Kind != "node" {
+				warnings = append(warnings, Warning{Line: lineNo, Code: "bad_json", Msg: "the record names its kind twice"})
+				continue
+			}
 			if _, err := validate.NormalizeNodeKey(n.ID); err != nil {
 				warnings = append(warnings, Warning{Line: lineNo, Code: "bad_key", Msg: err.Error()})
 				continue
@@ -277,6 +285,10 @@ func Decode(r io.Reader, lim Limits) (*Snapshot, []Warning, error) {
 			var e Edge
 			if err := json.Unmarshal(line, &e); err != nil {
 				warnings = append(warnings, Warning{Line: lineNo, Code: "bad_json", Msg: err.Error()})
+				continue
+			}
+			if e.Kind != "edge" {
+				warnings = append(warnings, Warning{Line: lineNo, Code: "bad_json", Msg: "the record names its kind twice"})
 				continue
 			}
 			if _, err := validate.NormalizeEdgeKey(e.ID); err != nil {
@@ -323,6 +335,19 @@ func Decode(r io.Reader, lim Limits) (*Snapshot, []Warning, error) {
 	}
 
 	return snap, warnings, nil
+}
+
+// writtenKind reads the kind of a node or edge line the way Encode writes it,
+// kind first, without parsing the line: parsing every record twice is a large
+// part of the cost of reading a snapshot. Any other shape returns "" and is
+// probed properly.
+func writtenKind(line []byte) string {
+	for _, k := range []string{"node", "edge"} {
+		if bytes.HasPrefix(line, []byte(`{"kind":"`+k+`",`)) {
+			return k
+		}
+	}
+	return ""
 }
 
 // initialScanBuf picks a starting buffer capacity that never exceeds

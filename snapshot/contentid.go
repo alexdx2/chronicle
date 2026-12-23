@@ -30,21 +30,31 @@ import (
 // separated by 0x1f (always present, possibly empty); version 1 graphs hash
 // exactly the legacy bytes and ignore Profile.
 func ContentIDFiles(f Files) (string, error) {
+	id, _, err := DecodeFiles(f)
+	return id, err
+}
+
+// DecodeFiles is ContentIDFiles for a caller that also needs the decoded
+// graph: it returns both from a single decode. The snapshot is in canonical
+// form (Encode's record order and compact embedded JSON), with the header as
+// the file has it.
+func DecodeFiles(f Files) (string, *Snapshot, error) {
 	graph, domain, types := f.Graph, f.Domain, f.Types
 	snap, _, err := Decode(bytes.NewReader(graph), DefaultLimits())
 	if err != nil {
-		return "", fmt.Errorf("snapshot: ContentID: %w", err)
+		return "", nil, fmt.Errorf("snapshot: ContentID: %w", err)
 	}
 	if snap == nil || snap.Header.Kind != "header" {
-		return "", errors.New("snapshot: ContentID: no snapshot header in graph.jsonl")
+		return "", nil, errors.New("snapshot: ContentID: no snapshot header in graph.jsonl")
 	}
 	if snap.Header.Format != Format {
-		return "", fmt.Errorf("snapshot: ContentID: unrecognized format %q (want %q)", snap.Header.Format, Format)
+		return "", nil, fmt.Errorf("snapshot: ContentID: unrecognized format %q (want %q)", snap.Header.Format, Format)
 	}
+	header := snap.Header
 	snap.Header.Seq = 0
 	var canon bytes.Buffer
 	if err := Encode(&canon, snap); err != nil {
-		return "", fmt.Errorf("snapshot: ContentID: %w", err)
+		return "", nil, fmt.Errorf("snapshot: ContentID: %w", err)
 	}
 	h := sha256.New()
 	h.Write(canon.Bytes())
@@ -56,7 +66,8 @@ func ContentIDFiles(f Files) (string, error) {
 		h.Write([]byte{0x1f})
 		h.Write(f.Profile)
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	snap.Header = header
+	return hex.EncodeToString(h.Sum(nil)), snap, nil
 }
 
 // ContentID is ContentIDFiles for graph, domain and types only. For a

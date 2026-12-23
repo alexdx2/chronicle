@@ -61,7 +61,7 @@ func (s *Store) CopyLocalState(from *Store) (map[string]int, error) {
 	if err != nil {
 		return nil, fmt.Errorf("CopyLocalState begin: %w", err)
 	}
-	tx := &Store{conn: nil, db: sqlTx, dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: true}
+	tx := &Store{conn: nil, db: newCachedTx(sqlTx), dbPath: s.dbPath, journalActor: s.journalActor, suppressJournal: true}
 
 	for _, t := range localStateTables {
 		n, err := tx.copyTableRows(from, t.name, t.where)
