@@ -147,7 +147,11 @@ type ReviewFinding struct {
 //     see task-11-report.md for why this task treats both the same):
 //     Downstream = nil.
 //   - ContractRemoved: Downstream = q.QueryImpact(SourceID, depth) as
-//     Affected (q is baseQ here, per Change.Seed).
+//     Affected (q is baseQ here, per Change.Seed). Merged with its
+//     EXPOSES_ENDPOINT edge, SourceID is the service and Counterpart the
+//     endpoint: who calls the endpoint (q.QueryImpact(Counterpart, depth))
+//     comes first, because that is who the removal breaks, and the impact
+//     walk does not go from a service into its endpoints.
 //   - ContractChanged: Downstream = q.QueryImpact(seed, depth) as Affected
 //     (q is headQ here, per Change.Seed), where seed is normally SourceID —
 //     EXCEPT when the underlying fact is a changed CONTRACT EDGE (e.g.
@@ -209,6 +213,9 @@ func analyzeOne(c Change, baseQ, headQ ImpactQuerier, depth int) ReviewFinding {
 		// that already existed, so there is no downstream to walk.
 	case ContractRemoved:
 		finding.Downstream = affectedFrom(q, c.SourceID, depth)
+		if c.Counterpart != "" && c.Counterpart != c.SourceID {
+			finding.Downstream = joinAffected(affectedFrom(q, c.Counterpart, depth), finding.Downstream)
+		}
 	case ContractChanged:
 		finding.Downstream = affectedFrom(q, contractChangedSeed(c), depth)
 	}
@@ -336,6 +343,20 @@ func affectedFrom(q ImpactQuerier, seed string, depth int) []ReviewFinding {
 		return nil
 	}
 	return affectedFindingsFrom(impacts)
+}
+
+// joinAffected appends the findings of more whose system first does not name.
+func joinAffected(first, more []ReviewFinding) []ReviewFinding {
+	seen := make(map[string]bool, len(first))
+	for _, f := range first {
+		seen[f.System.Key] = true
+	}
+	for _, f := range more {
+		if !seen[f.System.Key] {
+			first = append(first, f)
+		}
+	}
+	return first
 }
 
 // topicHasNoPublisher is true only when q can answer and the answer is "no

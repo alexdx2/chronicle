@@ -449,6 +449,20 @@ func TestAnalyze_ContractRemoved(t *testing.T) {
 	}
 }
 
+// A removed endpoint breaks who calls the endpoint. The fact is merged with the
+// service's EXPOSES_ENDPOINT edge, and nothing leads from the service to the
+// callers of one of its endpoints.
+func TestAnalyze_ContractRemoved_MergedNamesTheCallersOfTheEndpoint(t *testing.T) {
+	node := snapshot.Node{ID: "contract:endpoint:d:old", Layer: "contract", Type: "endpoint"}
+	edge := snapshot.Edge{ID: "svc->contract:endpoint:d:old:EXPOSES_ENDPOINT", Type: "EXPOSES_ENDPOINT", From: "svc", To: node.ID}
+	c := Change{Kind: ContractRemoved, SourceID: "svc", Counterpart: node.ID, Seed: "base", Facts: []Fact{edgeFact(edge.ID, edge), nodeFact(node.ID, node)}}
+	baseQ := fakeImpactQuerier{impacts: map[string][]SystemImpact{"svc": {{System: sysB}, {System: sysA}}, node.ID: {{System: sysA}}}}
+	f := Analyze([]Change{c}, baseQ, fakeImpactQuerier{err: errors.New("not head")}, 4)[0]
+	if len(f.Downstream) != 2 || f.Downstream[0].System != sysA || f.Downstream[1].System != sysB {
+		t.Errorf("Downstream = %+v, want the caller of the endpoint first, then the caller of the service, each once", f.Downstream)
+	}
+}
+
 // TestAnalyze_ContractChanged: Downstream = QueryImpact(SourceID) on HEAD.
 func TestAnalyze_ContractChanged(t *testing.T) {
 	node := snapshot.Node{ID: "data:model:d:user", Layer: "data", Type: "model"}
