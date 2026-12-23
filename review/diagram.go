@@ -212,7 +212,10 @@ func contractPins(r *ReviewResult) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, f := range r.ChangedRelationships() {
-		if f.Counterpart == "" || seen[f.Counterpart] || !isTopicCounterpart(f) {
+		// buildDiagram draws a library only when it is named, so a dependency
+		// the change adds names its library here.
+		newLibrary := f.Kind == IntegrationAdded && factEdgeType(f) == "DEPENDS_ON"
+		if f.Counterpart == "" || seen[f.Counterpart] || !(isTopicCounterpart(f) || newLibrary) {
 			continue
 		}
 		seen[f.Counterpart] = true
@@ -353,6 +356,9 @@ func buildDiagram(r *ReviewResult, head *VersionGraph, maxNodes int, foldMissing
 		Layout:   viewmodel.LayoutSpec{Preset: "custom"},
 		Pin:      pinKeys,
 		Marks:    systemMarks(kept),
+		// Libraries a changed service happens to use say nothing about the
+		// change; one that is part of it is pinned and stays.
+		Filter: &viewmodel.FilterSpec{PinnedOnly: []string{"DEPENDS_ON"}},
 	}
 	marksDropped := 0
 	if dropMarks {

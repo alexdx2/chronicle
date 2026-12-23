@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/graph"
@@ -610,5 +611,66 @@ func TestFullDiagram_CrossDomainAffectedSystemCounted(t *testing.T) {
 	// number.
 	if got.Truncated != 1 {
 		t.Errorf("Truncated = %d, want 1 (one cross-domain Affected system silently dropped by BuildView, now surfaced instead of hidden behind a hardcoded 0)", got.Truncated)
+	}
+}
+
+// A changed service uses thirty libraries; none is part of the change. The
+// diagram shows the caller, not the libraries. When the change is about one
+// of them, that one is drawn with its edge.
+func TestCompactDiagram_LibrariesOnlyWhenChanged(t *testing.T) {
+	g, keys := synthManyServicesStore(t, 2)
+	st := g.Store()
+	api, caller := keys[0], keys[1]
+	edge := func(from, to, typ string) {
+		t.Helper()
+		f, err := st.GetNodeByKey(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := st.GetNodeByKey(to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpsertEdge(store.EdgeRow{EdgeKey: from + "->" + to + ":" + typ, FromNodeID: f.NodeID, ToNodeID: n.NodeID,
+			EdgeType: typ, DerivationKind: "hard", Active: true, Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var libs []string
+	for i := 0; i < 30; i++ {
+		key := fmt.Sprintf("code:package:many-services:lib-%02d", i)
+		if _, err := st.UpsertNode(store.NodeRow{NodeKey: key, Layer: "code", NodeType: "package", DomainKey: "many-services",
+			Name: fmt.Sprintf("lib-%02d", i), Status: "active", Confidence: 0.9, Freshness: 1, TrustScore: 0.9, Metadata: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+		edge(api, key, "DEPENDS_ON")
+		libs = append(libs, key)
+	}
+	edge(caller, api, "CALLS_SERVICE")
+
+	ref := func(key string) SystemRef {
+		return SystemRef{Kind: kindService, Key: key, Name: key, Domain: "many-services"}
+	}
+	changed := ReviewFinding{Severity: SeverityChanged, Kind: ContractRemoved, System: ref(api),
+		Downstream: []ReviewFinding{{Severity: SeverityAffected, Kind: ContractRemoved, System: ref(caller)}}}
+	got, err := CompactDiagram(&ReviewResult{Findings: []ReviewFinding{changed}}, &VersionGraph{Graph: g}, DiagramOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got.Mermaid, "lib-") {
+		t.Errorf("libraries are drawn although the change is not about them:\n%s", got.Mermaid)
+	}
+	if !strings.Contains(got.Mermaid, `-.->|"HTTP"|`) {
+		t.Errorf("the caller's arrow is missing:\n%s", got.Mermaid)
+	}
+
+	added := ReviewFinding{Severity: SeverityChanged, Kind: IntegrationAdded, System: ref(api), Counterpart: libs[7],
+		Facts: []Fact{{Kind: KindEdge, Edge: &snapshot.Edge{Type: "DEPENDS_ON", From: api, To: libs[7]}}}}
+	got, err = CompactDiagram(&ReviewResult{Findings: []ReviewFinding{changed, added}}, &VersionGraph{Graph: g}, DiagramOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Mermaid, "lib-07") || !strings.Contains(got.Mermaid, "depends on") || strings.Contains(got.Mermaid, "lib-08") {
+		t.Errorf("want lib-07 with its edge and no other library:\n%s", got.Mermaid)
 	}
 }

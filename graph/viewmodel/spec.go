@@ -93,6 +93,11 @@ type FilterSpec struct {
 	// service, plus exactly the components that call them (framed by
 	// theirs) — nothing else from the code layer.
 	Callers []string `json:"callers,omitempty"`
+	// PinnedOnly lists edge types drawn only between two nodes the view pins
+	// (Pin or Scope.Nodes), or whose owning service it pins. A service depends on dozens of libraries: a view that
+	// pins the service because it changed must not draw them all, but the one
+	// the view names stays connected.
+	PinnedOnly []string `json:"pinned_only,omitempty"`
 }
 
 // GroupSpec selects the grouping key: service|module|layer|domain|none.

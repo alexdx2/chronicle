@@ -689,7 +689,11 @@ func findingLine(f ReviewFinding, depth int) string {
 	} else {
 		subject := escapeText(f.System.Name)
 		if f.Counterpart != "" {
-			subject = fmt.Sprintf("%s → %s", escapeText(f.System.Name), escapeText(f.Counterpart))
+			other := f.Counterpart
+			if name := endpointName(other); name != "" {
+				other = name
+			}
+			subject = fmt.Sprintf("%s → %s", escapeText(f.System.Name), escapeText(other))
 		}
 		path := ""
 		if len(f.Path) > 0 {

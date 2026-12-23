@@ -1242,9 +1242,27 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			excludedTypes[t] = true
 		}
 	}
+	pinnedOnly := map[string]bool{}
+	if f != nil {
+		for _, t := range f.PinnedOnly {
+			pinnedOnly[t] = true
+		}
+	}
+	// named: the view pins the node itself or the service that owns it.
+	named := func(id int64) bool {
+		svc := owned[id]
+		return pinned[id] || (svc != nil && pinned[svc.NodeID])
+	}
+	// unnamed edges are left out even where a pinned node brings its edges.
+	unnamed := func(e *store.EdgeRow) bool {
+		return pinnedOnly[e.EdgeType] && !(named(e.FromNodeID) && named(e.ToNodeID))
+	}
 	edgePasses := func(e *store.EdgeRow) bool {
 		if f == nil {
 			return true
+		}
+		if unnamed(e) {
+			return false
 		}
 		if edgeKindAllow != nil && !edgeKindAllow[e.EdgeType] {
 			return false
@@ -1972,7 +1990,7 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 		// Pinned nodes bring ALL their edges: edge-level filters don't apply
 		// to edges touching an in-view pinned node.
 		pinTouch := (pinned[fid] && inView[fid]) || (pinned[tid] && inView[tid])
-		if !edgePasses(e) && !pinTouch {
+		if unnamed(e) || (!edgePasses(e) && !pinTouch) {
 			continue
 		}
 		fIn := inView[fid]
@@ -2225,6 +2243,9 @@ func BuildView(st *store.Store, spec ViewSpec) (*View, error) {
 			}
 			if boundaryHandled[e.EdgeKey] {
 				continue // already drawn by the C3 boundary mechanism
+			}
+			if unnamed(e) {
+				continue
 			}
 			fid := retarget(e.FromNodeID)
 			tid := retarget(e.ToNodeID)
