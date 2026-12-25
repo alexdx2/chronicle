@@ -327,6 +327,9 @@ func (g *Graph) propagate(fs *fileSites, sm sinkSummary, fn string, depth int, s
 		if cc.File == fs.file && cc.Scope == sm.fnScope {
 			continue
 		}
+		if len(cc.Recv) == 0 && g.platformCall(g.codeFile(cc.File), cc.File, fn) {
+			continue
+		}
 		key := cc.File + "\x00" + itoa(cc.Line) + "\x00" + sm.site.File + "\x00" + itoa(sm.site.Line) + "\x00" + fn
 		if seen[key] {
 			continue

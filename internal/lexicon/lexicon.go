@@ -160,13 +160,20 @@ func (lx *Lexicon) NonCodeExt(p string) bool {
 	return HasWord(lx.Families.NonCodeExts, strings.ToLower(filepath.Ext(p)))
 }
 
+// StyleFile says the file is a style sheet.
+func (lx *Lexicon) StyleFile(p string) bool {
+	return HasWord(lx.Families.StyleExts, strings.ToLower(filepath.Ext(p)))
+}
+
 // Families maps files to a family name.
 type Families struct {
 	// Interpreters: the interpreter a shebang names -> an extension of the family it runs (spec W9 R7: a file no
 	// extension lists is read as that family). The extension lists get no new rows.
 	Interpreters map[string]string `yaml:"interpreters"`
 	// NonCodeExts: extensions of data and documents; a file with one is never read as source by its content.
-	NonCodeExts  []string          `yaml:"non_code_exts"`
+	NonCodeExts []string `yaml:"non_code_exts"`
+	// StyleExts: extensions of style sheets.
+	StyleExts    []string          `yaml:"style_exts"`
 	Ext          map[string]string `yaml:"ext"`
 	Names        map[string]string `yaml:"names"`
 	NamePrefixes map[string]string `yaml:"name_prefixes"`
@@ -238,6 +245,8 @@ type SinkRow struct {
 	Default       string   `yaml:"default"`
 	GraphQL       bool     `yaml:"graphql"`
 	ReceiverCtors []string `yaml:"receiver_ctors"`
+	// GlobalExts: the file extensions where the platform provides the name (calls_global.go).
+	GlobalExts []string `yaml:"global_exts"`
 }
 
 // LinkSinks are the spellings of a URL that is a link, not a call.

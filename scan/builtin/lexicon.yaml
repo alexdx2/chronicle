@@ -11,6 +11,8 @@ families:
   # A file no extension lists, with a shebang that names one of these interpreters, is read as the family of the extension.
   interpreters: {ruby: .rb, python: .py, python3: .py, node: .js, php: .php}
   non_code_exts: [.md, .txt, .rst, .adoc, .json, .lock, .csv, .html, .htm, .svg, .xml, .yaml, .yml, .toml, .png, .jpg, .gif, .pdf, .ini, .cfg, .conf, .env]
+  # Style sheets: they state no architecture. A read budget reaches them last, and a review does not name an unread one.
+  style_exts: [.css, .scss, .sass, .less]
   ext:
     .ts: clike
     .tsx: clike
@@ -333,8 +335,11 @@ calls:
   # options object (or keyword arguments) that hold the address. method_keys: the keys
   # that hold the verb. Without a listed method the verb is found among the arguments
   # (a string or a member named like a verb) and else `default`.
+  # global_exts: in a file of these extensions the platform provides the name, so a bare call that no import and no
+  # declaration of the file binds is the platform's, whatever a function elsewhere in the repository is called
+  # (`export default { async fetch(request) {} }` is a worker's handler).
   request_sinks:
-    - {names: [fetch], default: GET}
+    - {names: [fetch], default: GET, global_exts: [.ts, .tsx, .js, .jsx, .mjs, .cjs, .mts, .cts]}
     - {names: [request, Request, exchange], default: GET}
     - {names: [NewRequest], default: GET}
     - {names: [request, rawRequest, query, mutate], graphql: true, receiver_ctors: [GraphQLClient, ApolloClient, Client, GraphQLRequestClient]}

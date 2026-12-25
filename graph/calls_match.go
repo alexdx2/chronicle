@@ -816,6 +816,9 @@ func (g *Graph) consumer(fs *fileSites, lit litRef) *CallSite {
 		if c.Decl || c.Off > lit.Off || lit.Off >= c.End {
 			continue
 		}
+		if len(c.Callee) == 1 && g.platformCall(f, fs.file, c.Name()) {
+			continue
+		}
 		if w := g.wrapperSink(c.Name()); w != nil {
 			return w
 		}
@@ -847,7 +850,7 @@ func (g *Graph) wrapperSink(name string) *CallSite {
 			}
 			sc := lf.Scopes[fd.Scope]
 			for _, c := range lf.Calls {
-				if c.Line >= sc.Line && c.Line <= sc.EndLine && !c.Decl {
+				if c.Line >= sc.Line && c.Line <= sc.EndLine && !c.Decl && !(len(c.Callee) == 1 && g.platformCall(lf, fd.File, c.Name())) {
 					if w := walk(c.Name(), depth+1); w != nil {
 						return w
 					}

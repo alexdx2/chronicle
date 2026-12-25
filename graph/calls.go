@@ -523,7 +523,8 @@ func (g *Graph) sinkOf(fs *fileSites, ci int, c lexis.Call, masked []byte, res *
 	recv := c.Callee[:len(c.Callee)-1]
 	// a function of the repository that wraps a sink is not a sink itself: its own
 	// request is the call, and its callers are followed by the summaries
-	if !fs.generated && (len(recv) == 0 || isRecv(recv[len(recv)-1])) && len(g.resolver().Index.FuncsNamed(name)) > 0 {
+	if !fs.generated && (len(recv) == 0 || isRecv(recv[len(recv)-1])) && len(g.resolver().Index.FuncsNamed(name)) > 0 &&
+		!(len(recv) == 0 && g.platformCall(f, fs.file, name)) {
 		return nil
 	}
 	if len(recv) == 0 || isRecv(recv[len(recv)-1]) {
