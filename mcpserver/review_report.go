@@ -18,8 +18,7 @@ import (
 //
 // Two engines back this one tool. When the project has a committed
 // .depbot/graph.jsonl anywhere in HEAD's history, the report is built by the
-// new review engine (Tasks 9-13: SnapshotSource, Diff, ClassifyDelta,
-// Analyze, CompactDiagram/FullDiagram, RenderJSON/RenderMarkdown) — the same
+// review engine (review.Review, RenderJSON/RenderMarkdown) — the same
 // engine `chronicle review` itself drives (internal/cli/review.go),
 // deterministic across two committed graph snapshots. Otherwise this falls
 // back to the pre-existing graph.BuildReviewReportFromGit path (a live query
@@ -29,7 +28,7 @@ import (
 
 func reviewReportTool() mcp.Tool {
 	return mcp.NewTool("chronicle_review_report",
-		mcp.WithDescription("Deterministic merge-request review report from a git diff: changed entities mapped to the graph, per-entity blast radius (field-level for changed schema fields, with precision labels), external services affected, and files with no graph coverage (impact UNKNOWN). Renders markdown ready to post on the MR. base defaults to the merge-base with main/master, falling back to the last scanned revision; head defaults to the working tree."),
+		mcp.WithDescription("Merge-request review from a git diff: what the change does at the borders of the code and who uses it. Endpoints, events, stored fields and package exports added, removed or changed, the calls to other services it adds or drops, and the users of what is removed or answered by changed code, with file and line. The markdown is short and ready to post; format=json has every changed fact, the impact paths and the warnings. base defaults to the merge-base with main/master, falling back to the last scanned revision; head defaults to the working tree."),
 		mcp.WithString("base", mcp.Description("Base git ref (default: merge-base with main/master, else last-scan SHA)")),
 		mcp.WithString("head", mcp.Description("Head git ref (default: working tree including uncommitted changes)")),
 		mcp.WithString("domain", mcp.Description("Domain key (default: the single scanned domain)")),
@@ -114,50 +113,11 @@ func reviewReportViaEngine(ctx context.Context, repoRoot string, args map[string
 		return mcp.NewToolResultText(string(data)), nil
 	}
 
-	md, err := reviewMarkdownForResult(ctx, result, repoRoot, head)
+	md, err := review.RenderMarkdown(result, review.MarkdownOptions{})
 	if err != nil {
 		return errorResult(err), nil
 	}
 	return mcp.NewToolResultText(md), nil
-}
-
-// reviewMarkdownForResult renders result as Markdown, best-effort-attaching
-// the compact/full blast-radius diagrams — duplicated from internal/cli's
-// own renderReview (mcpserver cannot import internal/cli), same reasoning:
-// review.Review already closed the head *VersionGraph it loaded internally
-// by the time it returns a *ReviewResult (review/result.go's own
-// `defer head.Close()`), so CompactDiagram/FullDiagram (Task 12), which need
-// a LIVE head store, require their own separate reload of the exact same
-// head revision, closed here once done with it. A real, known inefficiency
-// for the markdown format (head's snapshot loaded twice) — accepted rather
-// than fixed; see task-14-report.md.
-func reviewMarkdownForResult(ctx context.Context, result *review.ReviewResult, repoRoot, headRev string) (string, error) {
-	opts := review.MarkdownOptions{}
-
-	if result.Base.Origin != review.OriginMissing && result.Head.Origin != review.OriginMissing {
-		headVG, err := (review.SnapshotSource{RepoRoot: repoRoot, Rev: headRev}).Load(ctx)
-		if err != nil {
-			return "", fmt.Errorf("reload head for diagrams: %w", err)
-		}
-		defer headVG.Close()
-
-		if headVG.Origin != review.OriginMissing && headVG.Graph != nil {
-			// CompactDiagram/FullDiagram error when r.ChangedRelationships()
-			// is empty (the NoSystemChange/impact-unknown special cases) —
-			// exactly the states RenderMarkdown never reads Compact/Full
-			// for, so that error (and any other from these two calls) is
-			// swallowed: a diagram that can't be built is not a reason to
-			// fail the whole review.
-			if compact, derr := review.CompactDiagram(result, headVG, review.DiagramOptions{}); derr == nil {
-				opts.Compact = compact
-			}
-			if full, derr := review.FullDiagram(result, headVG); derr == nil {
-				opts.Full = full
-			}
-		}
-	}
-
-	return review.RenderMarkdown(result, opts)
 }
 
 // reviewReportFallbackNote is appended to the tool's response whenever it

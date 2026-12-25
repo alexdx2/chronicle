@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/paths"
+	"github.com/alexdx2/chronicle-core/review"
 	"github.com/alexdx2/chronicle-core/snapshot"
 )
 
@@ -371,7 +372,7 @@ func TestRunReview_WorkingTree_NoProjectFlag(t *testing.T) {
 }
 
 // TestRunReview_HeadSnapshotFlag: --head-snapshot replaces the head graph
-// with the given file; its seq shows in the provenance line.
+// with the given file; its seq shows in the report's provenance.
 func TestRunReview_HeadSnapshotFlag(t *testing.T) {
 	dir, baseSHA, headSHA := buildReviewFixtureRepo(t)
 
@@ -395,36 +396,27 @@ func TestRunReview_HeadSnapshotFlag(t *testing.T) {
 
 	var out bytes.Buffer
 	code, stderrMsg := runReview(context.Background(), &out, dir, reviewCLIOptions{
-		Base: baseSHA, Head: headSHA, Format: "markdown", Depth: 4, HeadSnapshot: snapPath,
+		Base: baseSHA, Head: headSHA, Format: "json", Depth: 4, HeadSnapshot: snapPath,
 	})
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderrMsg)
 	}
-	if !strings.Contains(out.String(), "Graph v9") {
-		t.Errorf("stdout = %q, want the provenance line to carry head seq 9", out.String())
+	var got review.ReviewResult
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Head.Graph == nil || got.Head.Graph.Seq != 9 {
+		t.Errorf("head graph = %+v, want seq 9", got.Head.Graph)
 	}
 }
 
-// TestRunReview_FooterReproducesHeadSnapshot: the footer's reproduce command
-// carries --head-snapshot and the path as given, or it would not reproduce
-// the report's bytes.
-func TestRunReview_FooterReproducesHeadSnapshot(t *testing.T) {
-	dir, baseSHA, headSHA := buildReviewFixtureRepo(t)
-	snapPath := filepath.Join(dir, ".depbot", "graph.jsonl")
-
-	cmd := reviewReproCommand("", baseSHA, headSHA, false, snapPath)
-	var out bytes.Buffer
-	code, stderrMsg := runReview(context.Background(), &out, dir, reviewCLIOptions{
-		Base: baseSHA, Head: headSHA, Format: "markdown", Depth: 4,
-		HeadSnapshot: snapPath, Command: cmd,
-	})
-	if code != 0 {
-		t.Fatalf("exit code = %d; stderr=%q", code, stderrMsg)
-	}
-	if want := "--head-snapshot " + snapPath; !strings.Contains(out.String(), want) {
-		t.Errorf("footer lacks %q; output=%q", want, out.String())
+// The command a bundle's manifest keeps carries --head-snapshot and the path as
+// given, or it would not repeat the review.
+func TestReviewReproCommand_HeadSnapshot(t *testing.T) {
+	if got := reviewReproCommand("", "a", "b", false, "g.jsonl"); !strings.Contains(got, "--head-snapshot g.jsonl") {
+		t.Errorf("command = %q", got)
 	}
 	if got := reviewReproCommand("", "", "", false, ""); strings.Contains(got, "--head-snapshot") {
-		t.Errorf("repro command without the flag = %q, must not mention it", got)
+		t.Errorf("command without the flag = %q", got)
 	}
 }

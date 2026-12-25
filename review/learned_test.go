@@ -78,8 +78,8 @@ func TestPartitionLearned_ChangedChecksBothSides(t *testing.T) {
 
 // TestReview_LearnedOnly_IsNoSystemChange: head adds an edge whose evidence
 // lives in svc/b.ts, which the diff never touches; the diff touches svc/a.ts
-// (fresh coverage). The report is "No system-level change." plus the learned
-// section.
+// (fresh coverage). The comment says nothing changes and is silent about what
+// the graph learned; the JSON verdict counts it.
 func TestReview_LearnedOnly_IsNoSystemChange(t *testing.T) {
 	dir := initGitRepoT(t)
 	scopedManifestT(t, dir, "svc/**")
@@ -130,11 +130,8 @@ func TestReview_LearnedOnly_IsNoSystemChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(md, "**No system-level change.**") {
-		t.Errorf("markdown does not start with the no-change verdict:\n%s", md)
-	}
-	if !strings.Contains(md, "Graph learned 1 facts") || !strings.Contains(md, "svc/b.ts") {
-		t.Errorf("markdown lacks learned section:\n%s", md)
+	if md != commentTitle+"\n\nNo endpoint, event, stored field or call between services changes.\n" {
+		t.Errorf("markdown = %s", md)
 	}
 }
 
@@ -272,20 +269,8 @@ func TestReview_MixedDelta_LearnedSectionAfterTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tableAt := strings.Index(md, "### Changed system relationships")
-	learnedAt := strings.Index(md, "Graph learned 1 facts")
-	if tableAt < 0 || learnedAt < tableAt {
-		t.Fatalf("learned section must follow the relationships table:\n%s", md)
-	}
-	table := md[tableAt:learnedAt]
-	if !strings.Contains(table, "svca") || strings.Contains(table, "svcc") || strings.Contains(table, "svcd") {
-		t.Errorf("table content wrong:\n%s", table)
-	}
-	if rows := strings.Count(table, "\n| ") - 2; rows != 1 { // minus header and separator
-		t.Errorf("table rows = %d, want 1:\n%s", rows, table)
-	}
-	if !strings.Contains(md[learnedAt:], "svc/c.ts") {
-		t.Errorf("learned section lacks svc/c.ts:\n%s", md)
+	if strings.Contains(md, "svcc") || strings.Contains(md, "svcd") || strings.Contains(md, "svc/c.ts") {
+		t.Errorf("the comment tells what the graph learned outside the diff:\n%s", md)
 	}
 
 	head, err := headSrc.Load(context.Background())

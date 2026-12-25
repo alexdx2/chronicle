@@ -143,8 +143,10 @@ for the instant demo.)
 New MCP tools for agents: `chronicle_node_search` (resolve a name to a node key), `chronicle_subgraph` (one-call neighborhood), and `chronicle_insights` (hubs, low-trust edges to verify, structural gaps).
 
 **Review across versions.** `chronicle review main...HEAD` (or the `chronicle_review_report` MCP
-tool) compares two committed graph snapshots and reports which systems a change may affect —
-deterministically, without an LLM call. Requires `.depbot/graph.jsonl` on both sides
+tool) compares two committed graph snapshots and says, in a few lines, what the change does at the
+borders of the code: endpoints, events, stored fields and calls to other services added or removed,
+and who uses what it takes away — deterministically, without an LLM call. `--format json` has the
+full detail. Requires `.depbot/graph.jsonl` on both sides
 (`chronicle graph update` writes it; commit it like any other source file).
 
 ## Dashboard

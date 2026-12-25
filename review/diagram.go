@@ -425,3 +425,12 @@ func FullDiagram(r *ReviewResult, head *VersionGraph) (*DiagramResult, error) {
 func FullDiagramUnmarked(r *ReviewResult, head *VersionGraph) (*DiagramResult, error) {
 	return buildDiagram(r, head, math.MaxInt, true, true)
 }
+
+// factEdgeType is the type of the edge behind a finding's own fact, "" for a
+// finding seeded from a node.
+func factEdgeType(f ReviewFinding) string {
+	if len(f.Facts) > 0 && f.Facts[0].Edge != nil {
+		return f.Facts[0].Edge.Type
+	}
+	return ""
+}

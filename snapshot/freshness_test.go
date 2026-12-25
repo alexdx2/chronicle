@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -243,6 +244,31 @@ func TestComputeFreshness_AllFive(t *testing.T) {
 		if changed[notWant] {
 			t.Errorf("ChangedSince = %v, want it to NOT include %q (unchanged since the graph commit)", fr.ChangedSince, notWant)
 		}
+	}
+}
+
+// A migration and a lock file are never read, so their missing Coverage is not
+// a gap; a reading that exists is still judged.
+func TestComputeFreshness_FileNoReaderOpens(t *testing.T) {
+	dir := initGitRepoT(t)
+	for _, f := range []string{"db/a.ts", "db/migrations/1/migration.sql", "db/migrations/2/migration.sql", "db/yarn.lock"} {
+		writeFileT(t, dir, f, "x")
+	}
+	rev := commitAllT(t, dir, "content")
+	snap := &Snapshot{
+		Header:   Header{Kind: "header", Format: Format, Version: Version, Seq: 1, FactSchema: FactSchema, Domains: []string{"d"}},
+		Coverage: []Coverage{{Kind: "coverage", Path: "db/migrations/2/migration.sql", Blob: "other", Extractors: []ExtractorRun{{ID: "chronicle-deps", Version: "1", Status: "ok"}}}},
+	}
+	fr, err := ComputeFreshness(dir, snap, GraphVersion{}, singleDomainManifest("d", "db/**"), rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]FileState{}
+	for _, f := range fr.Files {
+		got[f.Path] = f.State
+	}
+	if want := map[string]FileState{"db/a.ts": Unscanned, "db/migrations/2/migration.sql": Stale}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Files = %v, want %v", got, want)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
+	"github.com/alexdx2/chronicle-core/graph"
 	"github.com/alexdx2/chronicle-core/manifest"
 )
 
@@ -104,7 +105,9 @@ type Freshness struct {
 // DomainForFile must return one of snap.Header.Domains for the file to be in
 // scope — a file outside every domain (DomainForFile's "_unassigned"
 // sentinel, or a domain absent from this snapshot) is silently skipped, the
-// same way a domain-less manifest silently admits nothing.
+// same way a domain-less manifest silently admits nothing. So is a file no
+// reader opens whatever the manifest says (graph.InScope: migrations, lock
+// files, skipped directories), unless a Coverage record shows one did.
 //
 // Per scope file:
 //   - no Coverage record at all for it → Unscanned.
@@ -170,14 +173,6 @@ func ComputeFreshness(repoRoot string, snap *Snapshot, graphVer GraphVersion, ma
 		domains[d] = true
 	}
 
-	var scope []string
-	for path := range exists {
-		if domains[man.DomainForFile(path)] {
-			scope = append(scope, path)
-		}
-	}
-	sort.Strings(scope)
-
 	// A path may legitimately appear on more than one raw Coverage line —
 	// Decode does not dedupe/group them the way FromStore's groupCoverage
 	// does at export time, and this reads whatever a historical commit
@@ -186,6 +181,21 @@ func ComputeFreshness(repoRoot string, snap *Snapshot, graphVer GraphVersion, ma
 	for _, c := range snap.Coverage {
 		byPath[c.Path] = append(byPath[c.Path], c)
 	}
+
+	var scope []string
+	for path := range exists {
+		if !domains[man.DomainForFile(path)] {
+			continue
+		}
+		// A file no reader ever opens (a migration, a lock file, generated
+		// code: graph.InScope with no patterns) is not one a scan has missed.
+		// A Coverage record says some reader did open it, so that one stays.
+		if len(byPath[path]) == 0 && !graph.InScope(path, nil) {
+			continue
+		}
+		scope = append(scope, path)
+	}
+	sort.Strings(scope)
 
 	seen := make(map[string]bool, len(scope))
 	files := make([]FileFreshness, 0, len(scope))

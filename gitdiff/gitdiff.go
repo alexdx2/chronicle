@@ -3,6 +3,7 @@
 package gitdiff
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -148,6 +149,15 @@ type FileHunks struct {
 	// there is no line-range content to report.
 	Binary bool
 	Hunks  []Hunk
+	// Added and Removed are the changed lines themselves with their numbers on
+	// the head and the base side.
+	Added, Removed []Line
+}
+
+// Line is one changed line of a diff, without its sign.
+type Line struct {
+	N    int
+	Text string
 }
 
 // DiffHunks returns, per changed file, the line ranges that differ between
@@ -160,8 +170,8 @@ type FileHunks struct {
 //   - -U0: zero context lines. A hunk header's own OldStart/OldLines and
 //     NewStart/NewLines are then exactly the changed range, and nothing but
 //     hunk headers and the changed content lines (+/-) appear between one
-//     file's diff and the next — which is what makes the header-only,
-//     line-oriented parse below sufficient (content lines are never parsed).
+//     file's diff and the next — which is what makes the line-oriented parse
+//     below sufficient (a content line always starts with its sign).
 //   - -M: detect renames, so a moved-and-lightly-edited file is reported as
 //     one FileHunks with OldPath/Path set, rather than a delete of the old
 //     path plus an unrelated add of the new one.
@@ -190,7 +200,22 @@ func DiffHunks(repoRoot, base, head string) ([]FileHunks, error) {
 	// -z output, so it's parsed by newline here.
 	var files []FileHunks
 	idx := -1 // index of the FileHunks currently being filled in, -1 = none yet
+	oldN, newN := 0, 0
 	for _, line := range strings.Split(out, "\n") {
+		// Content comes after the file's first hunk header only, so the
+		// "--- a/x" and "+++ b/x" lines of the header are never content.
+		if idx >= 0 && len(files[idx].Hunks) > 0 && line != "" {
+			switch line[0] {
+			case '+':
+				files[idx].Added = append(files[idx].Added, Line{N: newN, Text: line[1:]})
+				newN++
+				continue
+			case '-':
+				files[idx].Removed = append(files[idx].Removed, Line{N: oldN, Text: line[1:]})
+				oldN++
+				continue
+			}
+		}
 		switch {
 		case strings.HasPrefix(line, "diff --git a/"):
 			files = append(files, FileHunks{Path: diffGitHeaderPath(line)})
@@ -206,10 +231,45 @@ func DiffHunks(repoRoot, base, head string) ([]FileHunks, error) {
 		case strings.HasPrefix(line, "@@ "):
 			if h, ok := parseHunkHeader(line); ok {
 				files[idx].Hunks = append(files[idx].Hunks, h)
+				oldN, newN = h.OldStart, h.NewStart
 			}
 		}
 	}
 	return files, nil
+}
+
+// Words says which of the names stand as whole words in the files under path at
+// rev (the working tree when rev is "").
+func Words(repoRoot, rev, path string, names []string) (map[string]bool, error) {
+	found := map[string]bool{}
+	if len(names) == 0 {
+		return found, nil
+	}
+	// Literal pathspecs: a directory may be called "[id]".
+	args := []string{"--literal-pathspecs", "grep", "-ohwF", "--no-color"}
+	for _, n := range names {
+		args = append(args, "-e", n)
+	}
+	if strings.HasPrefix(rev, "-") { // git grep knows no --end-of-options
+		return nil, fmt.Errorf("git grep: %q is no revision", rev)
+	}
+	if rev != "" {
+		args = append(args, rev)
+	}
+	out, err := gitVerbatim(repoRoot, append(args, "--", path)...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return found, nil // no match
+	}
+	if err != nil {
+		return nil, fmt.Errorf("git grep (%s): %w", rev, err)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if l != "" {
+			found[l] = true
+		}
+	}
+	return found, nil
 }
 
 func git(repoRoot string, args ...string) (string, error) {

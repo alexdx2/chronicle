@@ -13,6 +13,7 @@ import (
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/gitutil"
 	"github.com/alexdx2/chronicle-core/graph"
+	"github.com/alexdx2/chronicle-core/internal/lexicon"
 	"github.com/alexdx2/chronicle-core/manifest"
 )
 
@@ -69,7 +70,10 @@ func (p *Plan) Paths() []string {
 // (deleted ones dropped, renames by new path) followed by the files backing the
 // graph neighbours of the nodes those files hold, within Radius. Scope and
 // existence filters apply to both; MaxFiles/MaxBytes cap the result in that
-// order (changed first, then neighbours, each sorted by path).
+// order: changed first, then neighbours, each by extraction layer
+// (graph.LayerOf: a schema before code, tests and style sheets last) and then by path. By path
+// alone a large change spent its budget on the tests of the first directory
+// and never reached the schema.
 func BuildPlan(in PlanInput) (*Plan, error) {
 	if in.G == nil {
 		return nil, fmt.Errorf("headless: BuildPlan needs a graph")
@@ -119,7 +123,7 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		}
 		changed = append(changed, cf.Path)
 	}
-	sort.Strings(changed)
+	sort.Slice(changed, func(i, j int) bool { return readFirst(changed[i], changed[j]) })
 
 	size := map[string]int64{}
 	var live []string
@@ -217,7 +221,7 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		size[path] = st.Size()
 		cands = append(cands, cand{path, reason})
 	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].path < cands[j].path })
+	sort.SliceStable(cands, func(i, j int) bool { return readFirst(cands[i].path, cands[j].path) })
 
 	// Apply caps: changed first, then neighbours.
 	admit := func(path, reason string) {
@@ -251,6 +255,20 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		return p.Skipped[i].Reason < p.Skipped[j].Reason
 	})
 	return p, nil
+}
+
+// readFirst orders the files a budget may cut.
+func readFirst(a, b string) bool {
+	rank := func(p string) int {
+		if lexicon.Default().StyleFile(p) {
+			return graph.LayerTests + 1
+		}
+		return graph.LayerOf(p)
+	}
+	if la, lb := rank(a), rank(b); la != lb {
+		return la < lb
+	}
+	return a < b
 }
 
 func sortedKeys(m map[string]bool) []string {

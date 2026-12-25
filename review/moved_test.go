@@ -1,7 +1,6 @@
 package review
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
@@ -108,7 +107,7 @@ func TestMovedIntegration_OneToOneLeavesTheExtraEdgeReported(t *testing.T) {
 	}
 }
 
-func TestMovedIntegration_FindingIsInformationalAndRendered(t *testing.T) {
+func TestMovedIntegration_FindingIsInformational(t *testing.T) {
 	removed := callEdge("old", "svc:x", "CALLS_SERVICE", "old.cs")
 	added := callEdge("new", "svc:x", "CALLS_SERVICE", "new.cs")
 	_, moved := splitMovedIntegrations(&GraphDelta{Added: []Fact{added}, Removed: []Fact{removed}},
@@ -124,8 +123,7 @@ func TestMovedIntegration_FindingIsInformationalAndRendered(t *testing.T) {
 	if len(r.ChangedRelationships()) != 0 {
 		t.Errorf("moved integration listed as a changed relationship")
 	}
-	sec := movedSection(r, 10)
-	if sec == "" || !strings.Contains(sec, "1 integration moved") || !strings.Contains(sec, "was old") {
-		t.Errorf("section = %q", sec)
+	if len(r.MovedIntegrations()) != 1 {
+		t.Errorf("moved integration not listed: %+v", r.MovedIntegrations())
 	}
 }

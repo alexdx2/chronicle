@@ -95,9 +95,6 @@ func TestReview_TopicRename_UnchangedConsumerNotBroken(t *testing.T) {
 	if info := onlySeverity(added.Downstream, SeverityInformational); len(info) != 1 || info[0].Reason != ReasonNewSubscriptionNoPublisher {
 		t.Errorf("Informational downstream = %+v, want one with the no-publisher reason", info)
 	}
-	if got := effectPhrase(*added); !strings.Contains(got, "new subscription has no publisher") {
-		t.Errorf("effect phrase = %q", got)
-	}
 }
 
 func TestReview_DanglingEdgeSurfacesAsWarning(t *testing.T) {
@@ -107,12 +104,5 @@ func TestReview_DanglingEdgeSurfacesAsWarning(t *testing.T) {
 
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "head graph") || !strings.Contains(res.Warnings[0], "relationship(s) dropped") {
 		t.Fatalf("Warnings = %q, want one head-graph dangling warning", res.Warnings)
-	}
-	md, err := RenderMarkdown(res, MarkdownOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(md, "### Limitations") || !strings.Contains(md, "relationship(s) dropped") {
-		t.Errorf("markdown does not show the limitation:\n%s", md)
 	}
 }

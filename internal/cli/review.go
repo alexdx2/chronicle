@@ -122,8 +122,8 @@ type reviewCLIOptions struct {
 	Depth int
 	// FailOn is the --fail-on list: any of "unknown", "affected", "changed".
 	FailOn []string
-	// Command is the reproduction command shown in a Markdown report's
-	// footer (MarkdownOptions.Command) — e.g. "chronicle review main...HEAD".
+	// Command is the command that repeats this review, e.g. "chronicle review
+	// main...HEAD": a bundle's manifest keeps it.
 	Command string
 	// HeadSnapshot is the --head-snapshot file: when set, the head graph is
 	// read from it (freshness judged against Head's tree) instead of from
@@ -186,7 +186,7 @@ func runReview(ctx context.Context, w io.Writer, repoRoot string, opts reviewCLI
 		return 2, "chronicle review: neither revision has a Chronicle graph in its history"
 	}
 
-	rendered, err := renderReview(ctx, result, repoRoot, opts)
+	rendered, err := renderReview(result, opts.Format)
 	if err != nil {
 		return 2, "chronicle review: " + err.Error()
 	}
@@ -204,8 +204,8 @@ func runReview(ctx context.Context, w io.Writer, repoRoot string, opts reviewCLI
 }
 
 // writeReviewBundle packs the review plus both graph versions it compared
-// into opts.BundlePath. Both sides are loaded once more (as renderReview
-// does for diagrams) to get their canonical snapshots; the creation time
+// into opts.BundlePath. Both sides are loaded once more to get their canonical
+// snapshots; the creation time
 // goes into the manifest only, never into the reports.
 func writeReviewBundle(ctx context.Context, result *review.ReviewResult, repoRoot string, opts reviewCLIOptions) error {
 	baseVG, err := review.SnapshotSource{RepoRoot: repoRoot, Rev: opts.Base}.Load(ctx)
@@ -245,9 +245,7 @@ func writeReviewBundle(ctx context.Context, result *review.ReviewResult, repoRoo
 	if err != nil {
 		return err
 	}
-	mdOpts := opts
-	mdOpts.Format = "markdown"
-	markdown, err := renderReview(ctx, result, repoRoot, mdOpts)
+	markdown, err := renderReview(result, "markdown")
 	if err != nil {
 		return err
 	}
@@ -276,62 +274,17 @@ func writeReviewBundle(ctx context.Context, result *review.ReviewResult, repoRoo
 	})
 }
 
-// renderReview renders result per opts.Format. The JSON path is a pure
-// function of result (review.RenderJSON) — it never touches diagrams. The
-// Markdown path needs review.CompactDiagram/FullDiagram (Task 12) for
-// MarkdownOptions.Compact/.Full, and those need a LIVE, open head
-// *VersionGraph — but review.Review already closed the one it loaded
-// internally by the time it returns (result.go's own
-// `defer head.Close()`/`defer base.Close()`, right after each Load): the
-// head this function was given no store to query through anymore. The fix,
-// deliberately NOT reopening Review's own already-shipped resource-lifetime
-// design: load head a SECOND, separate time here, close THIS instance
-// ourselves, and use it only for the diagram calls. This is a real, known
-// inefficiency for the markdown format (head's snapshot is loaded twice) —
-// accepted rather than fixed, since reopening Review's own Close-on-return
-// design is a bigger, riskier change to already-reviewed code than one extra
-// snapshot load; see task-14-report.md.
-func renderReview(ctx context.Context, result *review.ReviewResult, repoRoot string, opts reviewCLIOptions) (string, error) {
-	if opts.Format == "json" {
+// renderReview renders result per opts.Format: the full JSON report, or the
+// merge request comment.
+func renderReview(result *review.ReviewResult, format string) (string, error) {
+	if format == "json" {
 		data, err := review.RenderJSON(result)
 		if err != nil {
 			return "", err
 		}
 		return string(data), nil
 	}
-
-	mdOpts := review.MarkdownOptions{Command: opts.Command}
-
-	// Nothing to diagram when either side has no graph at all (RenderMarkdown
-	// renders its own missing-graph special case then, and never reads
-	// Compact/Full) — skip the second load entirely rather than load it only
-	// to immediately discard it.
-	if result.Base.Origin != review.OriginMissing && result.Head.Origin != review.OriginMissing {
-		headVG, err := headSource(repoRoot, opts).Load(ctx)
-		if err != nil {
-			return "", fmt.Errorf("reload head for diagrams: %w", err)
-		}
-		defer headVG.Close()
-
-		if headVG.Origin != review.OriginMissing && headVG.Graph != nil {
-			// CompactDiagram/FullDiagram error when r.ChangedRelationships()
-			// is empty (the NoSystemChange/impact-unknown special cases,
-			// among others) — exactly the states RenderMarkdown itself never
-			// reads Compact/Full for, so that error (and any other one from
-			// these two calls) is swallowed here: a diagram that can't be
-			// built is not a reason to fail the whole review, and leaving
-			// Compact/Full at their nil zero value is explicitly safe per
-			// MarkdownOptions' own doc comment.
-			if compact, derr := review.CompactDiagram(result, headVG, review.DiagramOptions{}); derr == nil {
-				mdOpts.Compact = compact
-			}
-			if full, derr := review.FullDiagram(result, headVG); derr == nil {
-				mdOpts.Full = full
-			}
-		}
-	}
-
-	return review.RenderMarkdown(result, mdOpts)
+	return review.RenderMarkdown(result, review.MarkdownOptions{FileURL: review.FileURLFromEnv(os.Getenv)})
 }
 
 // writeReviewOutput writes rendered (newline-terminated, if it isn't
@@ -387,8 +340,8 @@ func reviewExitCode(result *review.ReviewResult, failOn []string) (exitCode int,
 	return 1, "review found: " + strings.Join(parts, ", ")
 }
 
-// reviewReproCommand builds the reproduction command shown in a Markdown
-// report's footer, reflecting what the user actually typed rather than the
+// reviewReproCommand builds the command recorded in a review bundle's
+// manifest, reflecting what the user actually typed rather than the
 // resolved base/head (a resolved SHA is not something a human would retype).
 func reviewReproCommand(rangeArg, flagBase, flagHead string, workingTree bool, headSnapshot string) string {
 	parts := []string{"chronicle", "review"}

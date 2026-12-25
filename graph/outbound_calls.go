@@ -51,6 +51,9 @@ func isNonCallSiteFile(p string) bool {
 	return false
 }
 
+// IsTestFile says a file is test code or a test double.
+func IsTestFile(p string) bool { return isTestDoubleFile(p) }
+
 // isTestDoubleFile says a file is test code or a test double: the tests layer,
 // a test path of the lexicon, a fixture, mock, stub or testdata directory, and
 // the test-class and mock naming of Java, C#, Ruby, PHP and Python. One rule

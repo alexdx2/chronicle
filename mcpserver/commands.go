@@ -129,12 +129,14 @@ __STAGES__`,
 1. Call chronicle_review_report (defaults: base = merge-base with main/master, head = working tree).
    For a specific MR branch pass base/head refs explicitly.
 2. Present the returned markdown verbatim — it is the report.
-3. Offer drill-down: chronicle_impact on any listed entity, depth 4.
-4. If "Unmapped changes" is non-empty, say those files have NO graph coverage —
+3. Offer drill-down: chronicle_impact on any listed entity, depth 4;
+   format="json" holds every changed fact and the impact paths.
+4. If the report says files were not read ("not read", "Unmapped changes"),
    their impact is unknown, not zero. Suggest a scan/update to close the gap.
-5. precision=model rows are potential impact (reached via the parent model);
-   precision=field rows are exact (code names that field). Never present
-   model-precision rows as confirmed breakage.`,
+5. Without a committed .depbot/graph.jsonl the report comes from the live
+   database and has precision labels: precision=field rows are exact,
+   precision=model rows are potential impact (reached via the parent model).
+   Never present model-precision rows as confirmed breakage.`,
 
 	"deps": `Dependency analysis:
 1. Find the node_key

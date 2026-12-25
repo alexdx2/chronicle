@@ -515,42 +515,27 @@ func TestRecordingQuerier_CollapseErrorIsRecorded(t *testing.T) {
 	}
 }
 
-func TestRender_IncompleteCoverageDoesNotClaimQueriesFailedOrGiveClearance(t *testing.T) {
-	r := &ReviewResult{
-		Base:       Provenance{Origin: OriginSnapshot, Ref: "main"},
-		Head:       Provenance{Origin: OriginSnapshot, Ref: "feat"},
-		Incomplete: true,
-		Warnings:   []string{"neighbor orders has incomplete extraction coverage (1 file)"},
-	}
-	for _, clean := range []bool{false, true} {
-		r.Verdict.NoSystemChange = clean
-		md, err := RenderMarkdown(r, MarkdownOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(md, "Incomplete review") || !strings.Contains(md, r.Warnings[0]) ||
-			strings.Contains(md, "queries failed") || strings.Contains(md, "No systems appear") {
-			t.Fatalf("misleading coverage warning:\n%s", md)
-		}
-	}
-}
-
-// An incomplete review says so in both renderings, in every state that is not
-// the missing-graph page.
+// The JSON says Incomplete; the comment says which repositories it could not
+// ask, because that alone can hide a user of a removed endpoint.
 func TestRender_IncompleteIsExplicit(t *testing.T) {
 	r := &ReviewResult{
 		SchemaVersion: reviewSchemaVersion,
-		Base:          Provenance{Origin: OriginSnapshot, Ref: "main"},
-		Head:          Provenance{Origin: OriginSnapshot, Ref: "feat"},
+		Base:          Provenance{Origin: OriginSnapshot, Ref: "main", Commit: "a"},
+		Head:          Provenance{Origin: OriginSnapshot, Ref: "feat", Commit: "b"},
 		Incomplete:    true,
-		Warnings:      []string{"impact query failed: head QueryImpact (x): disk I/O"},
+		Unseen:        []string{"orders"},
+		Warnings:      []string{"neighbor orders: excluded"},
 	}
 	md, err := RenderMarkdown(r, MarkdownOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(md, "Incomplete review") || !strings.Contains(md, "impact query failed") {
-		t.Fatalf("markdown does not state incompleteness:\n%s", md)
+	if !strings.Contains(md, "Not checked for users: `orders`") {
+		t.Fatalf("markdown does not name the unread repository:\n%s", md)
+	}
+	r.Unseen, r.CrossingsError = nil, "disk I/O"
+	if md, _ = RenderMarkdown(r, MarkdownOptions{}); !strings.Contains(md, "could not be read") {
+		t.Fatalf("markdown hides that the calls were not read:\n%s", md)
 	}
 	js, err := RenderJSON(r)
 	if err != nil {
@@ -558,10 +543,5 @@ func TestRender_IncompleteIsExplicit(t *testing.T) {
 	}
 	if !strings.Contains(string(js), `"Incomplete": true`) {
 		t.Fatalf("JSON does not carry Incomplete: %s", js)
-	}
-	r.Incomplete = false
-	md, _ = RenderMarkdown(r, MarkdownOptions{})
-	if strings.Contains(md, "Incomplete review") {
-		t.Fatalf("complete review shows the banner:\n%s", md)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
@@ -81,6 +83,15 @@ type ReviewResult struct {
 	// explicitly in both outputs (JSON key "Incomplete"; Markdown banner), and
 	// the verdict is never NoSystemChange.
 	Incomplete bool
+	// Points is what the diff changes at the borders of the code, see Point.
+	// It is all the Markdown report is made of.
+	Points []Point
+	// Unseen are the repositories that could not be asked whether they use
+	// what this change takes away. Set by a caller that knows other
+	// repositories.
+	Unseen []string
+	// CrossingsError says why the uses between repositories could not be read.
+	CrossingsError string `json:",omitempty"`
 }
 
 // ChangedRelationships lists every Changed finding for the report's "Changed
@@ -284,8 +295,9 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 	delta := Diff(base, head, hunks)
 	codeDelta, learned := partitionLearned(delta, changedFiles)
 	var queryErrs []string
-	baseQ := wrapRecordingQuerier(makeQuerier(base), "base", &queryErrs)
-	headQ := wrapRecordingQuerier(makeQuerier(head), "head", &queryErrs)
+	rawBaseQ, rawHeadQ := makeQuerier(base), makeQuerier(head)
+	baseQ := wrapRecordingQuerier(rawBaseQ, "base", &queryErrs)
+	headQ := wrapRecordingQuerier(rawHeadQ, "head", &queryErrs)
 	codeDelta, moved := splitMovedIntegrations(codeDelta, changedFiles, baseQ, headQ)
 	codeDelta, sameTopic := splitSameSystemTopic(codeDelta, base.Export, baseQ, headQ)
 	changes := ClassifyDelta(codeDelta)
@@ -303,6 +315,11 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 		Delta:         delta,
 		ChangedFiles:  changedFiles,
 	}
+	if len(changedFiles) > 0 {
+		if err := result.addPoints(in.RepoRoot, base, head, hunks, rawBaseQ, rawHeadQ); err != nil {
+			return nil, err
+		}
+	}
 	for _, w := range base.Warnings {
 		result.Warnings = append(result.Warnings, "base graph: "+w)
 	}
@@ -316,6 +333,10 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 		}
 	}
 	result.Verdict = verdictFrom(findings)
+	if result.Incomplete {
+		result.Verdict.NoSystemChange = false
+		result.Warnings = append(result.Warnings, "calls between repositories not read: "+result.CrossingsError)
+	}
 	if len(queryErrs) > 0 {
 		result.Incomplete = true
 		result.Verdict.NoSystemChange = false
@@ -329,6 +350,82 @@ func Review(ctx context.Context, in ReviewInput) (*ReviewResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// addPoints computes the points of the diff. The uses between repositories are
+// asked of the queriers themselves; failing to read them makes the review
+// incomplete, not impossible.
+func (r *ReviewResult) addPoints(repoRoot string, base, head *VersionGraph, hunks []gitdiff.FileHunks, baseQ, headQ ImpactQuerier) error {
+	in := PointInput{Base: base.Export, Head: head.Export, Changed: r.ChangedFiles, Hunks: hunks, Service: serviceNames(headQ)}
+	if bq, ok := baseQ.(CrossingQuerier); ok {
+		if hq, ok := headQ.(CrossingQuerier); ok {
+			var err error
+			if in.BaseX, err = bq.Crossings(); err == nil {
+				in.HeadX, err = hq.Crossings()
+			}
+			if err != nil {
+				in.BaseX, in.HeadX = nil, nil
+				r.Incomplete, r.CrossingsError = true, err.Error()
+			}
+		}
+	}
+	var wordErr error
+	in.Words = func(atHead bool, path string, names []string) map[string]bool {
+		rev := base.Commit
+		if atHead {
+			rev = head.Commit
+		}
+		found, err := gitdiff.Words(repoRoot, rev, path, names)
+		if err != nil && wordErr == nil {
+			wordErr = err
+		}
+		return found
+	}
+	in.Text = func(atHead bool, path string) string {
+		side, changed := base, false
+		if atHead {
+			side = head
+		}
+		for _, c := range r.ChangedFiles { // a revision without the file is no error
+			changed = changed || atHead && c.Path == path && c.Status != "D" ||
+				!atHead && c.Status != "A" && (c.OldPath == path || c.OldPath == "" && c.Path == path)
+		}
+		if !changed {
+			return ""
+		}
+		var text []byte
+		var err error
+		if side.Commit == "" {
+			text, err = os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(path)))
+		} else {
+			text, err = gitdiff.Show(repoRoot, side.Commit, path)
+		}
+		if err != nil && wordErr == nil {
+			wordErr = err
+		}
+		return string(text)
+	}
+	r.Points = PointsOf(in)
+	if wordErr != nil {
+		return fmt.Errorf("review: Review: %w", wordErr)
+	}
+	return nil
+}
+
+// serviceNames names the service that owns a node.
+func serviceNames(q ImpactQuerier) func(string) string {
+	known := map[string]string{}
+	return func(key string) string {
+		if n, ok := known[key]; ok {
+			return n
+		}
+		name := ""
+		if ref, err := q.Collapse(key); err == nil && ref.Kind == kindService {
+			name = ref.Name
+		}
+		known[key] = name
+		return name
+	}
 }
 
 // recordingQuerier captures unexpected (non-ErrNotFound) query failures during

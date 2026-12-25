@@ -8,12 +8,13 @@ import (
 
 // TestRenderJSON_RoundTrips: RenderJSON -> json.Unmarshal into a fresh
 // ReviewResult reproduces every field of the original, using the same
-// mockup-derived fixture render_markdown_test.go builds (RenderJSON has no
+// fixture diagram_test.go builds (RenderJSON has no
 // business logic of its own beyond json.MarshalIndent — see render_json.go's
 // own doc comment — so this fixture is exercised for real richness: nested
 // Facts/Evidence/Downstream, not just a couple of scalar fields).
 func TestRenderJSON_RoundTrips(t *testing.T) {
-	r := mockupFixtureResult()
+	r := battleResultsReviewResult()
+	r.Points = []Point{{Kind: PointEndpoint, Action: ActionRemoved, Name: "GET /x", At: Place{File: "a.ts", Line: 1}, Users: []Place{{Repo: "shop"}}}}
 
 	data, err := RenderJSON(r)
 	if err != nil {

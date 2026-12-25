@@ -1,9 +1,7 @@
 package review
 
 import (
-	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/alexdx2/chronicle-core/gitdiff"
 	"github.com/alexdx2/chronicle-core/registry"
@@ -215,33 +213,4 @@ func (r *ReviewResult) MovedIntegrations() []ReviewFinding {
 		}
 	}
 	return out
-}
-
-// movedSection is the collapsed "Moved integrations" block.
-func movedSection(r *ReviewResult, maxRows int) string {
-	moved := r.MovedIntegrations()
-	if len(moved) == 0 {
-		return ""
-	}
-	rows := make([]mdRow, 0, len(moved))
-	for _, f := range moved {
-		var from, to string
-		if len(f.Facts) == 2 && f.Facts[0].Edge != nil && f.Facts[1].Edge != nil {
-			from, to = f.Facts[0].Edge.From, f.Facts[1].Edge.From // [removed, added]
-		}
-		if to == "" {
-			to = f.System.Name
-		}
-		rows = append(rows, mdRow{
-			escapeText(to) + " " + edgeVerb(factEdgeType(f)) + " " + escapeText(f.Counterpart),
-			"was " + escapeText(from),
-		})
-	}
-	var b strings.Builder
-	b.WriteString("<details>\n<summary>")
-	b.WriteString(fmt.Sprintf("%d", len(moved)) + " " + pluralize(len(moved), "integration moved", "integrations moved"))
-	b.WriteString(" inside this change (same target, different caller)</summary>\n\n")
-	b.WriteString(mdTable([]string{"Integration", "Before"}, rows, maxRows))
-	b.WriteString("\n</details>\n")
-	return b.String()
 }

@@ -181,6 +181,25 @@ func TestBuildPlan_Caps(t *testing.T) {
 	}
 }
 
+// A budget cuts the files that state the least: the schema of a change is read
+// before the tests of a directory that sorts earlier.
+func TestBuildPlan_CapKeepsTheSchemaAndDropsTests(t *testing.T) {
+	root := newRepo(t)
+	write(t, root, "app/__tests__/a.test.ts", "1")
+	write(t, root, "app/__tests__/b.test.ts", "1")
+	write(t, root, "app/a.css", "1")
+	write(t, root, "app/page.ts", "1")
+	write(t, root, "packages/db/schema.prisma", "model A { id Int @id }")
+	commitAll(t, root, "change")
+	p, err := BuildPlan(PlanInput{G: newGraph(t), RepoRoot: root, Domain: "d", Scan: scan(), Base: "HEAD~1", Head: "HEAD", MaxFiles: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"packages/db/schema.prisma", "app/page.ts", "app/__tests__/a.test.ts"}; !reflect.DeepEqual(p.Paths(), want) {
+		t.Fatalf("Paths = %v, want %v", p.Paths(), want)
+	}
+}
+
 // A neighbour node may store file_path without extension; the plan resolves it
 // to the single on-disk file with that stem.
 func TestBuildPlan_ExtensionlessNeighbor(t *testing.T) {

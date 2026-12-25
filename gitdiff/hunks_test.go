@@ -258,3 +258,56 @@ func TestDiffHunks_WorkingTree(t *testing.T) {
 		t.Errorf("unexpected hunk: %+v", h)
 	}
 }
+
+func TestDiffHunks_KeepsTheChangedLines(t *testing.T) {
+	dir := initRepo(t)
+	write := func(s string) {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one\n-- two\nthree\n")
+	runGit(t, dir, "commit", "-am", "c2")
+	write("one\n++ 2\nthree\nfour\n")
+	runGit(t, dir, "commit", "-am", "c3")
+	files, err := DiffHunks(dir, "HEAD~1", "HEAD")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("%+v, %v", files, err)
+	}
+	f := files[0]
+	if len(f.Removed) != 1 || f.Removed[0] != (Line{2, "-- two"}) {
+		t.Errorf("Removed = %+v", f.Removed)
+	}
+	if len(f.Added) != 2 || f.Added[0] != (Line{2, "++ 2"}) || f.Added[1] != (Line{4, "four"}) {
+		t.Errorf("Added = %+v", f.Added)
+	}
+}
+
+func TestWords(t *testing.T) {
+	dir := initRepo(t)
+	if err := os.MkdirAll(filepath.Join(dir, "p", "[id]"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "p", "[id]", "x.ts"), []byte("export { Card, ButtonGroup }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "commit", "-m", "c2")
+	for _, c := range []struct {
+		rev, path string
+		card      bool
+	}{{"HEAD", "p", true}, {"HEAD", "p/[id]", true}, {"", "p", true}, {"HEAD~1", "p", false}} {
+		got, err := Words(dir, c.rev, c.path, []string{"Card", "Button", "--all"})
+		if err != nil {
+			t.Fatalf("%+v: %v", c, err)
+		}
+		if got["Card"] != c.card || got["Button"] || got["--all"] {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+	for _, rev := range []string{"nosuch", "--open-files-in-pager=x"} {
+		if _, err := Words(dir, rev, "p", []string{"Card"}); err == nil {
+			t.Errorf("revision %q gave no error", rev)
+		}
+	}
+}
