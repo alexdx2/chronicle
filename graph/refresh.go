@@ -152,6 +152,13 @@ func (g *Graph) RefreshFromDiffAt(domainKey, headSHA string, changedFiles, delet
 		if _, err = g.SettleStemKeysOfDeleted(domainKey, deletedFiles, revID); err != nil {
 			return nil, fmt.Errorf("RefreshFromDiff: settle the keys of files that shared a stem with a deleted one: %w", err)
 		}
+		// A file that is gone owes no reading. Left in place, its coverage rows
+		// make every later sweep retire it again and every `graph status` name
+		// it as a gap of the published graph, for good (a full scan drops them
+		// the same way, scan.retireGoneFiles).
+		if err = g.store.DeleteCoverageFiles(domainKey, deletedFiles); err != nil {
+			return nil, fmt.Errorf("RefreshFromDiff: forget the coverage of deleted files: %w", err)
+		}
 	}
 
 	// What the retirements above left behind: an endpoint or a topic that only

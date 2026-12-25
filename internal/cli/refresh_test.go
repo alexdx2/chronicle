@@ -1206,6 +1206,60 @@ func TestRefresh_Sweep_DeletedCoverageMarked(t *testing.T) {
 	}
 }
 
+// A file that is gone owes no reading: the sweep that retires its facts drops
+// its coverage rows too, so the published graph does not name it as a gap in
+// every later run (`graph status` reports a coverage path the commit does not
+// carry as "deleted"), and the next sweep has nothing to retire again.
+func TestRefresh_Sweep_ForgetsTheCoverageOfADeletedFile(t *testing.T) {
+	dir, _ := structuralRepo(t)
+	const gone = "src/gone.service.ts"
+	seedEvidenceFor(t, dir, gone)
+	s := openRepoStore(t, dir)
+	for _, ex := range []string{"chronicle-scan", "chronicle-structural"} {
+		if err := s.UpsertCoverage(store.CoverageRow{
+			DomainKey: "d", FilePath: gone, ExtractorID: ex,
+			ExtractorVersion: "1", Status: "extracted", BlobSHA: "deadbeef",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	deletedFiles := func(out string) int {
+		t.Helper()
+		var res struct {
+			DeletedFiles int `json:"deleted_files"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("output is not JSON: %v\n%s", err, out)
+		}
+		return res.DeletedFiles
+	}
+	out := runRefreshIn(t, dir, "--sweep", "--structural-batch=-1")
+	if n := deletedFiles(out); n != 1 {
+		t.Fatalf("first sweep: deleted_files = %d, want 1:\n%s", n, out)
+	}
+
+	s = openRepoStore(t, dir)
+	cov, err := s.ListCoverage("d")
+	s.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cov {
+		if c.FilePath == gone {
+			t.Errorf("coverage row of the deleted file is still there: %s %s", c.ExtractorID, c.Status)
+		}
+	}
+
+	out = runRefreshIn(t, dir, "--sweep", "--structural-batch=-1")
+	if strings.HasPrefix(strings.TrimSpace(out), "{") {
+		if n := deletedFiles(out); n != 0 {
+			t.Errorf("second sweep: deleted_files = %d, want 0:\n%s", n, out)
+		}
+	}
+}
+
 // depsRows counts the dependency pass's rows of a file by evidence status.
 func depsRows(t *testing.T, dir, file string) map[string]int {
 	t.Helper()
